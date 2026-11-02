@@ -124,6 +124,8 @@ static ex_off_t total_scan_bytes;
 #define RW_LIO_WQ  2
 #define RW_LOCAL   3
 
+char *mode_text[2] = { "WRITE", "READ" };
+
 static int my_tbx_log_level = 10;
 
 //*************************************************************************
@@ -916,7 +918,7 @@ gop_op_generic_t *find_read_task(target_t *t, task_slot_t *tslot, int write_done
     flip = my_random_int(0, rwc.read_sigma-1);
 
     n = -1;
-    for (i=0; i< rwc.read_sigma; i++) {
+    for (i=0; i<rwc.read_sigma; i++) {
         j = (flip + i) % rwc.read_sigma;  //** Used to map the slot to the span range
         slot = (t->read_index.base_index + j) % rwc.read_sigma;
         log_printf(my_tbx_log_level, "[ti=%d] span i=%d j=%d flip=%d base=%d spanslot=%d span[slot]=%d\n", t->index, i, j, flip,  t->read_index.base_index, slot, t->read_index.span[slot]);
@@ -927,6 +929,7 @@ gop_op_generic_t *find_read_task(target_t *t, task_slot_t *tslot, int write_done
             tbx_log_flush();
 
             if ((t->wc_span[slot] == '1') && (t->last_nonhole_write >= slot)) {
+//            if (t->wc_span[slot] == '1') {
                 n = t->read_index.base_index + j;
                 break;
             }
@@ -937,8 +940,8 @@ gop_op_generic_t *find_read_task(target_t *t, task_slot_t *tslot, int write_done
     tbx_log_flush();
 
     if ((n<0) && (write_done >= total_scan_size)) {
-        log_printf(0, "[ti=%d] ERROR!! No viable taks found!! Printing wc_span table (READ base=%d curr=%d  ---- WRITE base=%d curr=%d\n",
-                   t->index, t->read_index.base_index, t->read_index.curr, t->write_index.base_index, t->write_index.curr);
+        log_printf(0, "[ti=%d] ERROR!! No viable taks found!! Printing wc_span table n=%d write_done=%d last_nonhole_write=%d total_scan_size=%d -- READ base=%d curr=%d  ---- WRITE base=%d curr=%d\n",
+                   t->index, n, write_done, t->last_nonhole_write, total_scan_size, t->read_index.base_index, t->read_index.curr, t->write_index.base_index, t->write_index.curr);
         for (i=0; i<rwc.read_sigma; i++) {
             slot = t->read_index.base_index + i;
             j = slot % rwc.read_sigma;
@@ -1053,7 +1056,7 @@ int complete_read_task(target_t *t, task_slot_t *tslot)
 void *rw_test_thread(apr_thread_t *th, void *arg)
 {
     target_t *t = (target_t *)arg;
-    int i, success, fail, compare_fail, j;
+    int i, success, fail, compare_fail, j, err;
     int write_done, read_done;
     double flip, dtask, dops;
     gop_op_generic_t *gop;
@@ -1127,7 +1130,7 @@ void *rw_test_thread(apr_thread_t *th, void *arg)
         tbx_log_flush();
 
         if (gop != NULL) {
-            log_printf(1, "[ti=%d] SUBMITTING i=%d gid=%d mode=%d global=%d off=" XOT " len=" XOT "\n", t->index, i, gop_id(gop), slot->type, slot->global_index, slot->iov.offset, slot->iov.len);
+            log_printf(1, "[ti=%d] SUBMITTING i=%d gid=%d mode=%s global=%d off=" XOT " len=" XOT "\n", t->index, i, gop_id(gop), mode_text[slot->type], slot->global_index, slot->iov.offset, slot->iov.len);
             i++;
             gop_opque_add(q, gop);
         } else {
@@ -1137,16 +1140,20 @@ void *rw_test_thread(apr_thread_t *th, void *arg)
 
         if ((tbx_stack_count(t->free_slots) == 0) || (gop == NULL)) {
             gop = opque_waitany(q);
+            if (gop == NULL) {
+                log_printf(0, "[ti=%d] OOPS: Kicking out most likely due to a hole gop=NULL free_slots=%d\n", t->index, tbx_stack_count(t->free_slots));
+                break;
+            }
 
             slot = gop_get_private(gop);
             status = gop_get_status(gop);
 
             if (!gop_completed_successfully(gop)) {
                 fail++;
-                log_printf(0, "[ti=%d] FINISHED ERROR gid=%d status=%d mode=%d global=%d off=" XOT " len=" XOT "\n", t->index, gop_id(gop), status.op_status, slot->type, slot->global_index, slot->iov.offset, slot->iov.len);
+                log_printf(0, "[ti=%d] FINISHED ERROR gid=%d status=%d mode=%s global=%d off=" XOT " len=" XOT "\n", t->index, gop_id(gop), status.op_status, mode_text[slot->type], slot->global_index, slot->iov.offset, slot->iov.len);
             } else {
                 success++;
-                log_printf(1, "[ti=%d] FINISHED SUCCESS gid=%d status=%d mode=%d global=%d off=" XOT " len=" XOT "\n", t->index, gop_id(gop), status.op_status, slot->type, slot->global_index, slot->iov.offset, slot->iov.len);
+                log_printf(1, "[ti=%d] FINISHED SUCCESS gid=%d status=%d mode=%s global=%d off=" XOT " len=" XOT "\n", t->index, gop_id(gop), status.op_status, mode_text[slot->type], slot->global_index, slot->iov.offset, slot->iov.len);
             }
 
             if (slot->type == 0) {
@@ -1227,6 +1234,17 @@ void *rw_test_thread(apr_thread_t *th, void *arg)
     log_printf(0,"[ti=%d] ----------------------------------------------------------\n", t->index);
 
     gop_opque_free(q, OP_DESTROY);
+
+    if (io_size(t) < t->total_bytes) {
+        log_printf(0, "[ti=%d] WARN adjusting size from holes got=" XOT " should be=" XOT "\n", t->index, io_size(t), t->total_bytes);
+        err = gop_sync_exec(io_truncate_gop(t, t->total_bytes));
+        if (err != OP_STATE_SUCCESS) {
+            printf("[ti=%d] ERROR truncating the remote file!\n", t->index);
+            tbx_log_flush();
+            fflush(stdout);
+            return(NULL);
+        }
+    }
 
     //** and the final verify if needed
     if (rwc.do_final_check > 0) fail += perform_final_verify(t);
