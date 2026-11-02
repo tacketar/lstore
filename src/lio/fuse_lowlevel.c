@@ -81,6 +81,9 @@ int ll_inode2path_from_os(lio_fuse_t *lfs, ex_id_t inode_target, char *path, int
 
     //** Kick out if nothing
     if (err != OP_STATE_SUCCESS) return(1);
+    if (v_size == 0) { //** Nothing returned
+        return(1);
+    }
 
     //** We got a valid object so parse and update the iLUT
     used = tbx_zigzag_decode((uint8_t *)blob, v_size, &v); n = v;
@@ -90,11 +93,13 @@ int ll_inode2path_from_os(lio_fuse_t *lfs, ex_id_t inode_target, char *path, int
     k = 0;
     parent = 0;  //** This is the root inode who's parent is always 0
     for (i=0; i<n; i++) {
+        inode = OS_INODE_MISSING;
         used += tbx_zigzag_decode((uint8_t *)blob + used, v_size, (int64_t *)&inode);
         used += tbx_zigzag_decode((uint8_t *)blob + used, v_size, &v); ftype = v;
         used += tbx_zigzag_decode((uint8_t *)blob + used, v_size, &v); len = v;
         de = blob + used;
         used += len;
+
         if (inode == OS_INODE_MISSING) { //** Uhoh this object is missing an inode so kick out with an error
             log_printf(0, "ERROR: MISSING_INODE! inode=" XIDT " parent=" XIDT " currrent path=%s de=%s\n", inode, parent, path, de);
             notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "ERROR: MISSING_INODE! inode=" XIDT " parent=" XIDT " currrent path=%s de=%s\n", inode, parent, path, de);
@@ -372,6 +377,7 @@ void ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
     if ((strcmp(".", name) == 0) || (strcmp("..", name) == 0)) goto direct_lookup;
 
     if (ll_new_object_prep(lfs, parent, name, path, &force_os) != 0) {
+        notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "WARN-LOOKUP: failed ll_new_object_prep parent=" XIDT " name=%s err=ENOENT force_os=%d\n", parent, name, force_os);
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -381,8 +387,10 @@ void ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 
 direct_lookup:
     //** If we made it here we are doing a direct lookup so we need to get the path and then split it
-    if ((ll_inode2path(lfs, parent, path, &ftype, &force_os) != 0) && (force_os == 1)) {
-        notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "WARN-LOOKUP: missing parent=" XIDT " name=%s err=ENOENT\n", parent, name);
+    err = ll_inode2path(lfs, parent, path, &ftype, &force_os);
+    if (err != 0) {
+        if (force_os == 0) { force_os = 1; goto direct_lookup; };  //** Retry using the LServer
+        notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "WARN-LOOKUP: missing parent=" XIDT " name=%s err=%d\n", parent, name, err);
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -390,6 +398,7 @@ direct_lookup:
     if (strcmp("..", name) == 0) { //** Looking up the directories parent's so peel off the last entry
         ptr = rindex(path, '/');
         if (!ptr) {  //** If not found throw an error
+            notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "WARN-LOOKUP: failed rindex search path=%s parent=" XIDT " name=%s err=ENOENT\n", path, parent, name);
             fuse_reply_err(req, ENOENT);
             return;
         }
