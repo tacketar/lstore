@@ -277,6 +277,24 @@ void lun_global_print_running_stats(void *unused, FILE *fd, int print_section_he
 
 
 //***********************************************************************
+// _slun_wait_for_inprogress - Waits until all in-flight R/W ops have
+//    completed.  R/W ops drop the segment lock while the I/O is executing
+//    but still hold references to the rows/blocks so anything that modifies
+//    or frees them must wait for the I/O to drain first.
+//   **NOTE: Assumes the segment is locked. The lock is released while waiting.
+//***********************************************************************
+
+void _slun_wait_for_inprogress(lio_segment_t *seg)
+{
+    lio_seglun_priv_t *s = (lio_seglun_priv_t *)seg->priv;
+
+    while (s->inprogress_count > 0) {
+        apr_thread_cond_wait(seg->cond, seg->lock);
+        log_printf(5, "sid=" XIDT " inprogress_count=%d\n", segment_id(seg), s->inprogress_count);
+    }
+}
+
+//***********************************************************************
 // _slun_perform_remap - Does a cap remap
 //   **NOTE: Assumes the segment is locked
 //***********************************************************************
@@ -1020,6 +1038,7 @@ gop_op_status_t seglun_truncate_func(void *arg, int id)
     gop_op_status_t err;
 
     segment_lock(st->seg);
+    _slun_wait_for_inprogress(st->seg);  //** Shrink frees rows that in-flight I/O may still reference
     err = _slun_truncate(st->seg, st->da, st->new_size, st->timeout);
     segment_unlock(st->seg);
 
@@ -1428,10 +1447,7 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
     if (s->map_version != s->notify.map_version) {
         apr_thread_mutex_unlock(s->notify.lock); //** DOn;t need this while waiting for ops to complete
 
-        while (s->inprogress_count > 0) {  //** Wait until all the current ops complete
-            apr_thread_cond_wait(seg->cond, seg->lock);
-            log_printf(5, "sid=" XIDT " inprogress_count=%d\n", segment_id(seg), s->inprogress_count);
-        }
+        _slun_wait_for_inprogress(seg);  //** Wait until all the current ops complete
 
         //** Do the remap unless someoue beat us to it while waiting
         apr_thread_mutex_lock(s->notify.lock);  //** Reacquire it
@@ -1938,6 +1954,7 @@ gop_op_status_t seglun_migrate_func(void *arg, int id)
     soft_error_fail = (si->inspect_mode & INSPECT_SOFT_ERROR_FAIL);
 
     segment_lock(si->seg);
+    _slun_wait_for_inprogress(si->seg);  //** Migration swaps data blocks that in-flight I/O may be using
 
     info_printf(si->fd, 1, XIDT ": jerase segment information: n_devices=%d n_shift=%d chunk_size=" XOT "  crypt_enabled=%d  used_size=" XOT " total_size=" XOT " mode=%d\n", segment_id(si->seg), s->n_devices, s->n_shift, s->chunk_size, s->crypt_enabled, s->used_size, s->total_size, si->inspect_mode);
 
@@ -2055,6 +2072,7 @@ gop_op_status_t seglun_inspect_func(void *arg, int id)
     if ((option == INSPECT_QUICK_REPAIR) || (option == INSPECT_SCAN_REPAIR) || (option == INSPECT_FULL_REPAIR)) force_repair = si->inspect_mode & INSPECT_FORCE_REPAIR;
 
     segment_lock(si->seg);
+    _slun_wait_for_inprogress(si->seg);  //** Repairs swap data blocks that in-flight I/O may be using
 
     //** Form the query to use
     query = rs_query_dup(s->rs, s->rsq);
