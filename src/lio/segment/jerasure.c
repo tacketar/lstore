@@ -365,6 +365,7 @@ gop_op_status_t segjerase_inspect_full_func(void *arg, int id)
     int magic_count[s->n_devs], match, index, magic_used;
     int magic_devs[s->n_devs*s->n_devs];
     int max_iov, skip, last_bad, tmp, oops;
+    int bad_count_start, erasure_errors_start, unrecoverable_count_start, n_empty_start;
     int badmap[s->n_devs], badmap_brute[s->n_devs], badmap_last[s->n_devs], bm_brute_used, used;
     int stripe_used[4], stripe_diag_size, stripe_buffer_size;
     int stripe_start_error[4], stripe_error[4], dstripe, base_stripe;
@@ -440,6 +441,12 @@ gop_op_status_t segjerase_inspect_full_func(void *arg, int id)
 
     for (stripe=0; stripe<total_stripes; stripe += bufstripes) {
         retry = 0;
+
+        //** Snapshot the counters so a retry of this batch doesn't double count stripes
+        bad_count_start = bad_count;
+        erasure_errors_start = erasure_errors;
+        unrecoverable_count_start = unrecoverable_count;
+        n_empty_start = n_empty;
 retry:
         dtt = apr_time_now();
         ex_read.offset = base_offset + (ex_off_t)stripe*s->stripe_size_with_magic;
@@ -547,6 +554,12 @@ retry:
                             segment_id(si->seg), stripe,i, good_magic, magic_count[index]);
                     }
                     apr_sleep(apr_time_from_sec(10));  //** Sleep just a bit to hopefully let things settle
+
+                    //** Roll back the counters since the whole batch gets reprocessed
+                    bad_count = bad_count_start;
+                    erasure_errors = erasure_errors_start;
+                    unrecoverable_count = unrecoverable_count_start;
+                    n_empty = n_empty_start;
                     goto retry;
                 }
                 unrecoverable_count++;
@@ -774,7 +787,7 @@ gop_op_generic_t *segjerase_inspect_full(segjerase_inspect_t *si, int do_print, 
 gop_op_status_t segjerase_inspect_scan(segjerase_inspect_t *si)
 {
     segjerase_priv_t *s = (segjerase_priv_t *)si->seg->priv;
-    gop_op_status_t status;
+    gop_op_status_t status, gstatus;
     gop_opque_t *q;
     gop_op_generic_t *gop;
     ex_off_t fsize, off, lo, hi;
@@ -784,7 +797,6 @@ gop_op_status_t segjerase_inspect_scan(segjerase_inspect_t *si)
     tbx_iovec_t *iov;
     ex_tbx_iovec_t *ex_iov;
     tbx_tbuf_t tbuf;
-    segjerase_full_t *sf;
     int error_code = 0;
 
     memset(empty_magic, 0, JE_MAGIC_SIZE);
@@ -882,12 +894,13 @@ gop_op_status_t segjerase_inspect_scan(segjerase_inspect_t *si)
                     status.op_status = OP_STATE_FAILURE;
                 }
 
-                //** Cycle through getting all the error code
+                //** Cycle through getting all the error code. Any failed repair fails the scan.
+                //** NOTE: The repaired stripes were already counted in bad_count by the magic scan above
+                //**       so don't add sf->bad_stripes or they get double counted.
                 while ((gop = opque_waitany(q)) != NULL) {
-                    status = gop_get_status(gop);
-                    error_code |= status.error_code;
-                    sf = gop_get_private(gop);
-                    bad_count += sf->bad_stripes;
+                    gstatus = gop_get_status(gop);
+                    error_code |= gstatus.error_code;
+                    if (gstatus.op_status != OP_STATE_SUCCESS) status.op_status = OP_STATE_FAILURE;
                     gop_free(gop, OP_DESTROY);
                 }
             }
@@ -925,6 +938,7 @@ gop_op_status_t segjerase_inspect_scan(segjerase_inspect_t *si)
     if ((do_fix == 0) && (bad_count > 0)) {
         status = gop_failure_status;
     }
+    status.error_code |= error_code;  //** Merge in the results from any repair tasks
 
     log_printf(0, "do_fix=%d bad_count=%d\n", do_fix, bad_count);
 
@@ -1127,7 +1141,10 @@ gop_op_status_t segjerase_inspect_func(void *arg, int id)
 
 fail:
     tbx_stack_free(ranges, 1);
-    if (si->args->bad_ranges) tbx_stack_free(si->args->bad_ranges, 1);
+    if (si->args->bad_ranges) {
+        tbx_stack_free(si->args->bad_ranges, 1);
+        si->args->bad_ranges = NULL;  //** The caller (lio_inspect) also frees any leftover ranges
+    }
 
     if (si->max_replaced > s->n_data_devs) {
         status.op_status = OP_STATE_FAILURE;
@@ -1732,7 +1749,7 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
     char parity_ptr[(parity_len > s->max_parity_on_stack) ? 1 : plen];
     if (parity_len > s->max_parity_on_stack) {
         log_printf(1, "seg=" XIDT " PARITY location: MALLOC... parity_len=" XOT " s->max_parity_on_stack=" XOT "\n", segment_id(sw->seg), parity_len, s->max_parity_on_stack);
-        tbx_type_malloc(parity, char, parity_len);
+        tbx_type_malloc(parity, char, plen);  //** Include the NULL page space used for error pages
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_JERASE_WRITE].submitted);
     } else {
         log_printf(1, "seg=" XIDT " PARITY location: STACK... parity_len=" XOT " s->max_parity_on_stack=" XOT "\n", segment_id(sw->seg), parity_len, s->max_parity_on_stack);
@@ -1863,6 +1880,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
                         }
                     } else { //** Got an error page
                         hard_error = 1;
+                        status.op_status = OP_STATE_FAILURE;  //** The stripe is written blank so the caller needs to know
                         empty = &(parity[parity_len + (ex_off_t)k*s->chunk_size]);   //** This points to an unused part of the buffer
                         memset(empty, 0, s->chunk_size);
                         //ptr[pstripe+k] = NULL;  //** Segfault for debugging QWERT
