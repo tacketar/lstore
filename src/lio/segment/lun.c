@@ -2467,6 +2467,14 @@ gop_op_status_t seglun_clone_func(void *arg, int id)
     dir = ((slc->mode & DS_PULL) > 0) ? DS_PULL : DS_PUSH;
 
     its = tbx_isl_iter_search(ss->isl, (tbx_sl_key_t *)NULL, (tbx_sl_key_t *)NULL);
+    //** The copy ops hold raw cap pointers from both segments and run after we drop the locks.
+    //** Flag them as in-progress I/O so truncate/inspect/migrate/remap wait for us to finish.
+    //** NOTE: This must come after the dseg truncates above since truncate waits on inprogress_count.
+    //**       Lock order is sseg -> dseg.
+    segment_lock(slc->dseg);
+    ss->inprogress_count++;
+    sd->inprogress_count++;
+
     itd = tbx_isl_iter_search(sd->isl, (tbx_sl_key_t *)NULL, (tbx_sl_key_t *)NULL);
     j = 0;
     n = 0;
@@ -2508,6 +2516,7 @@ gop_op_status_t seglun_clone_func(void *arg, int id)
         }
     }
 
+    segment_unlock(slc->dseg);
     segment_unlock(slc->sseg);
 
     log_printf(5, "Total number of tasks: %d\n", n);
@@ -2525,6 +2534,17 @@ gop_op_status_t seglun_clone_func(void *arg, int id)
     status = (gop_opque_tasks_failed(q) == 0) ? gop_success_status : gop_failure_status;
 
     gop_opque_free(q, OP_DESTROY);
+
+    //** Release the in-progress flags taken above
+    segment_lock(slc->sseg);
+    ss->inprogress_count--;
+    if (ss->inprogress_count == 0) apr_thread_cond_broadcast(slc->sseg->cond);
+    segment_unlock(slc->sseg);
+    segment_lock(slc->dseg);
+    sd->inprogress_count--;
+    if (sd->inprogress_count == 0) apr_thread_cond_broadcast(slc->dseg->cond);
+    segment_unlock(slc->dseg);
+
     tbx_free(max_index);
     for (i=0; i<n_rows*ss->n_devices; i++) tbx_stack_free(gop_stack[i], 0);
     tbx_free(gop_stack);
@@ -2562,6 +2582,8 @@ gop_op_generic_t *seglun_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_
     sd->n_shift = ss->n_shift;
 
     //** Handle the encryption keys.  If they just clone the structure don't copy the keys
+    //** The source lock keeps a concurrent truncate-to-0 from regenerating (freeing) the keys mid-copy
+    segment_lock(seg);
     sd->crypt_enabled = ss->crypt_enabled;
     if (sd->crypt_enabled) {
         sd->cinfo.chunk_size = ss->cinfo.chunk_size;
@@ -2577,6 +2599,7 @@ gop_op_generic_t *seglun_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_
             memcpy(sd->cinfo.crypt_nonce, ss->cinfo.crypt_nonce, SEGMENT_CRYPT_NONCE_LEN);
         }
     }
+    segment_unlock(seg);
 
     //** Copy the header
     if ((seg->header.name != NULL) && (use_existing == 0)) clone->header.name = tbx_stk_strdup(seg->header.name);
@@ -2758,6 +2781,9 @@ int seglun_serialize_text(lio_segment_t *seg, lio_exnode_exchange_t *exp)
     lio_exnode_exchange_t *cap_exp;
     int err;
 
+    //** Hold the lock so the rows, caps, and crypt keys can't be freed out from under us
+    //** by a concurrent truncate, remap, or inspect
+    segment_lock(seg);
     do {
         cap_exp = lio_exnode_exchange_create(EX_TEXT);
         err = seglun_serialize_text_try(seg, segbuf, bufsize, cap_exp);
@@ -2770,6 +2796,7 @@ int seglun_serialize_text(lio_segment_t *seg, lio_exnode_exchange_t *exp)
             log_printf(1, "Growing buffer bufsize=%d\n", bufsize);
         }
     } while (err == -1);
+    segment_unlock(seg);
 
     //** Merge everything together and return it
     exnode_exchange_append(exp, cap_exp);
