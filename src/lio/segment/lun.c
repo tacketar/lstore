@@ -829,7 +829,11 @@ gop_op_status_t _seglun_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_s
         hi = s->total_size;
         it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)&lo, (tbx_sl_key_t *)&hi);
         b = (seglun_row_t *)tbx_isl_next(&it);
-        if (b->row_len < s->max_row_size) {
+        if (b == NULL) {  //** No row covers the end of the segment (damaged exnode).  Just start new rows at the current end.
+            log_printf(0, "WARN: sid=" XIDT " No row found at end of segment! total_size=" XOT " nrows=%d. Adding new rows instead of extending.\n",
+                segment_id(seg), s->total_size, tbx_isl_count(s->isl));
+            lo = s->total_size;
+        } else if (b->row_len < s->max_row_size) {
             dsize = new_size - b->seg_offset;
             dsize /= s->n_devices;
             dsize += (dsize % s->chunk_size);  //** Round up to the nearest chunk
