@@ -28,6 +28,18 @@
 #include <apr_thread_mutex.h>
 #include <apr_time.h>
 #include <apr_atomic.h>
+
+//** Detect if we're built with ASan/LSan so we can tell LSan the global LUN lock is intentionally never freed
+#if defined(__SANITIZE_ADDRESS__)
+#define LUN_HAVE_LSAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+#define LUN_HAVE_LSAN 1
+#endif
+#endif
+#ifdef LUN_HAVE_LSAN
+#include <sanitizer/lsan_interface.h>
+#endif
 #include <gop/gop.h>
 #include <gop/opque.h>
 #include <gop/tp.h>
@@ -188,9 +200,16 @@ static apr_thread_mutex_t *_lun_global_lock_get(int do_create)
     lock = apr_atomic_casptr((volatile void **)&lun_global_lock, NULL, NULL);  //** Atomic read
     if ((lock != NULL) || (do_create == 0)) return(lock);
 
-    //** Make a candidate lock and try and install it
+    //** Make a candidate lock and try and install it.
+    //** The winner is intentionally never freed (see above) so keep LSan from flagging it as a leak on exit.
+#ifdef LUN_HAVE_LSAN
+    __lsan_disable();
+#endif
     assert_result(tbx_apr_pool_create(&mpool, NULL), APR_SUCCESS);
     apr_thread_mutex_create(&lock, APR_THREAD_MUTEX_DEFAULT, mpool);
+#ifdef LUN_HAVE_LSAN
+    __lsan_enable();
+#endif
     if (apr_atomic_casptr((volatile void **)&lun_global_lock, lock, NULL) == NULL) {
         lun_global_mpool = mpool;   //** We won so keep it
         return(lock);
