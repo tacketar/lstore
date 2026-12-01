@@ -27,6 +27,7 @@
 #include <apr_thread_cond.h>
 #include <apr_thread_mutex.h>
 #include <apr_time.h>
+#include <apr_atomic.h>
 #include <gop/gop.h>
 #include <gop/opque.h>
 #include <gop/tp.h>
@@ -161,15 +162,44 @@ typedef struct {   //** Retry entrt
 } lun_retry_t;
 
 typedef struct {
-    apr_pool_t *mpool;
-    apr_thread_mutex_t *lock;
     int n_max_retry;    //** Max number of slots
     int slot_retry;     //** Current slot
     int used_retry;
     lun_retry_t retry[];
 } lun_global_state_t;
 
-lun_global_state_t *lun_global = NULL;
+//** The lock protects the lun_global pointer itself as well as its contents so create/destroy
+//** can't race with the add/print routines.  It's created once, on the first state create, and
+//** is intentionally NEVER destroyed so it remains valid for anyone racing with a state destroy.
+static apr_pool_t *lun_global_mpool = NULL;
+static apr_thread_mutex_t * volatile lun_global_lock = NULL;
+static lun_global_state_t *lun_global = NULL;
+
+//***********************************************************************
+// _lun_global_lock_get - Returns the global lock creating it if needed.
+//    Returns NULL only if do_create=0 and it hasn't been made yet.
+//***********************************************************************
+
+static apr_thread_mutex_t *_lun_global_lock_get(int do_create)
+{
+    apr_pool_t *mpool;
+    apr_thread_mutex_t *lock;
+
+    lock = apr_atomic_casptr((volatile void **)&lun_global_lock, NULL, NULL);  //** Atomic read
+    if ((lock != NULL) || (do_create == 0)) return(lock);
+
+    //** Make a candidate lock and try and install it
+    assert_result(tbx_apr_pool_create(&mpool, NULL), APR_SUCCESS);
+    apr_thread_mutex_create(&lock, APR_THREAD_MUTEX_DEFAULT, mpool);
+    if (apr_atomic_casptr((volatile void **)&lun_global_lock, lock, NULL) == NULL) {
+        lun_global_mpool = mpool;   //** We won so keep it
+        return(lock);
+    }
+
+    //** Someone else beat us to it so use theirs
+    tbx_apr_pool_destroy(mpool);
+    return(apr_atomic_casptr((volatile void **)&lun_global_lock, NULL, NULL));
+}
 
 //***********************************************************************
 //  lun_global_state_create - Creates the global state structure
@@ -178,26 +208,25 @@ lun_global_state_t *lun_global = NULL;
 void lun_global_state_create(int n_max_retry)
 {
     lun_global_state_t *lg = NULL;
+    apr_thread_mutex_t *lock;
     int n;
 
-    if (lun_global != NULL) return;  //** Kick out if already set up
+    if (n_max_retry <= 0) return;  //** Nothing to track
 
     n = sizeof(lun_global_state_t) + n_max_retry*sizeof(lun_retry_t);
     tbx_malloc(lg, n);
     memset(lg, 0, n);
-
-    assert_result(tbx_apr_pool_create(&(lg->mpool), NULL), APR_SUCCESS);
-    apr_thread_mutex_create(&(lg->lock), APR_THREAD_MUTEX_DEFAULT, lg->mpool);
     lg->n_max_retry = n_max_retry;
-    lg->slot_retry = 0;
-    lg->used_retry = 0;
 
-    if (lun_global == NULL) lun_global = lg;
-
-    if (lun_global != lg) {  //** IF different then someone else beat us to it.
-        tbx_apr_pool_destroy(lg->mpool);
-        tbx_free(lg);
+    lock = _lun_global_lock_get(1);
+    apr_thread_mutex_lock(lock);
+    if (lun_global == NULL) {
+        lun_global = lg;
+        lg = NULL;
     }
+    apr_thread_mutex_unlock(lock);
+
+    if (lg) tbx_free(lg);  //** Someone else beat us to it
 }
 
 //***********************************************************************
@@ -206,22 +235,29 @@ void lun_global_state_create(int n_max_retry)
 
 void lun_global_state_destroy()
 {
+    lun_global_state_t *lg;
+    apr_thread_mutex_t *lock;
     int i, n;
 
-    if (lun_global == NULL) return;
+    lock = _lun_global_lock_get(0);
+    if (lock == NULL) return;  //** Never created
+
+    //** Detach it under the lock so no one else can see it after this
+    //** NOTE: The lock itself is kept around on purpose.  See above.
+    apr_thread_mutex_lock(lock);
+    lg = lun_global;
+    lun_global = NULL;
+    apr_thread_mutex_unlock(lock);
+
+    if (lg == NULL) return;
 
     //** Cleanup the caps
-    apr_thread_mutex_lock(lun_global->lock);
-    n = (lun_global->used_retry >= lun_global->n_max_retry) ? lun_global->n_max_retry : lun_global->used_retry;
+    n = (lg->used_retry >= lg->n_max_retry) ? lg->n_max_retry : lg->used_retry;
     for (i=0; i<n; i++) {
-        if (lun_global->retry[i].cap) tbx_free(lun_global->retry[i].cap);
+        if (lg->retry[i].cap) tbx_free(lg->retry[i].cap);
     }
-    apr_thread_mutex_unlock(lun_global->lock);
 
-    //** Free the emmory
-    tbx_apr_pool_destroy(lun_global->mpool);
-    tbx_free(lun_global);
-    lun_global = NULL;
+    tbx_free(lg);
 }
 
 //***********************************************************************
@@ -231,21 +267,35 @@ void lun_global_state_destroy()
 void lun_global_retry_add(ex_id_t sid, char *cap)
 {
     int n;
+    apr_thread_mutex_t *lock;
+    char *old_cap = NULL;
+    char *new_cap;
 
-    if (lun_global == NULL) return;
+    lock = _lun_global_lock_get(0);
+    if (lock == NULL) return;  //** Never set up
 
-    apr_thread_mutex_lock(lun_global->lock);
+    new_cap = (cap) ? tbx_stk_strdup(cap) : NULL;
+
+    apr_thread_mutex_lock(lock);
+    if (lun_global == NULL) {
+        apr_thread_mutex_unlock(lock);
+        if (new_cap) tbx_free(new_cap);
+        return;
+    }
+
     n = lun_global->slot_retry;
-    if (lun_global->retry[n].cap) tbx_free(lun_global->retry[n].cap);
+    old_cap = lun_global->retry[n].cap;
     lun_global->retry[n].t = apr_time_now();
     lun_global->retry[n].sid = sid;
-    lun_global->retry[n].cap = tbx_stk_strdup(cap);
+    lun_global->retry[n].cap = new_cap;
 
     n++;
     lun_global->used_retry++;
     lun_global->slot_retry = n % lun_global->n_max_retry;
 
-    apr_thread_mutex_unlock(lun_global->lock);
+    apr_thread_mutex_unlock(lock);
+
+    if (old_cap) tbx_free(old_cap);
 }
 
 //***********************************************************************
@@ -255,12 +305,19 @@ void lun_global_print_running_stats(void *unused, FILE *fd, int print_section_he
 {
     int i, j, k, n;
     lun_retry_t *r;
+    apr_thread_mutex_t *lock;
 
     char pptime[128];
 
-    if (lun_global == NULL) return;
+    lock = _lun_global_lock_get(0);
+    if (lock == NULL) return;  //** Never set up
 
-    apr_thread_mutex_lock(lun_global->lock);
+    apr_thread_mutex_lock(lock);
+    if (lun_global == NULL) {
+        apr_thread_mutex_unlock(lock);
+        return;
+    }
+
     fprintf(fd, "LUN retry stats...  n_max_retry=%d used_retry=%d slot_retry=%d now=%s\n", lun_global->n_max_retry,
         lun_global->used_retry, lun_global->slot_retry, tbx_stk_pretty_print_time(apr_time_now(), 1, pptime));
 
@@ -278,7 +335,7 @@ void lun_global_print_running_stats(void *unused, FILE *fd, int print_section_he
         fprintf(fd, "   i=%d time=%s sid=" XIDT " cap=%s\n", i, tbx_stk_pretty_print_time(r->t, 1, pptime), r->sid, r->cap);
     }
     fprintf(fd, "\n");
-    apr_thread_mutex_unlock(lun_global->lock);
+    apr_thread_mutex_unlock(lock);
 }
 
 
