@@ -1882,7 +1882,9 @@ gop_op_status_t seglun_rw_func(void *arg, int id)
             log_printf(2, "%s:END " XOT " : " XOT " " XOT " " XOT " %lf\n", label, t2, t1, t2, t3, dt);
         }
     }
-    if ((sw->rw_mode == 1) && (s->used_size <= maxpos)) s->used_size = maxpos+1;
+    //** Only extend the used size if the write actually succeeded.  Otherwise a failed append
+    //** would make the file look bigger and reads of the new range would return zeros.
+    if ((sw->rw_mode == 1) && (status.op_status == OP_STATE_SUCCESS) && (s->used_size <= maxpos)) s->used_size = maxpos+1;
 
     if (status.op_status != OP_STATE_SUCCESS) {
         s->hard_errors++;
