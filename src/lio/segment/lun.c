@@ -855,7 +855,7 @@ gop_op_status_t _seglun_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_s
         } else if (b->row_len < s->max_row_size) {
             dsize = new_size - b->seg_offset;
             dsize /= s->n_devices;
-            dsize += (dsize % s->chunk_size);  //** Round up to the nearest chunk
+            if ((dsize % s->chunk_size) > 0) dsize += s->chunk_size - (dsize % s->chunk_size);  //** Round up to the nearest chunk
             if (dsize > s->max_block_size) dsize = s->max_block_size;
 
             log_printf(15, "sid=" XIDT " increasing existing row seg_offset=" XOT " curr seg_end=" XOT " newmax=" XOT "\n", segment_id(seg), b->seg_offset, b->seg_end, new_size);
@@ -1021,7 +1021,7 @@ gop_op_status_t _seglun_shrink(lio_segment_t *seg, data_attr_t *da, ex_off_t new
         log_printf(15, "_sl_shrink: sid=" XIDT " shrinking  seg_off=" XOT " to=" XOT "\n", segment_id(seg), b->seg_offset, dsize);
         bstart_block_size = dsize / s->n_devices;
         for (i=0; i < s->n_devices; i++) {
-            gop = ds_truncate(b->block[i].data->ds, da, ds_get_cap(b->block[i].data->ds, b->block[i].data->cap, DS_CAP_MANAGE), bstart_block_size, timeout);
+            gop = ds_truncate(b->block[i].data->ds, da, ds_get_cap(b->block[i].data->ds, b->block[i].data->cap, DS_CAP_MANAGE), b->block[i].cap_offset + bstart_block_size, timeout);
             gop_opque_add(q, gop);
         }
         start_b = b;
@@ -1210,7 +1210,7 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
                 nbytes = end - begin + 1;
 
                 if (offset[i] == -1) { //** 1st time it's used so set the offset
-                    offset[i] = ss * s->chunk_size + begin;
+                    offset[i] = b->block[i].cap_offset + ss * s->chunk_size + begin;  //** Offset is relative to the start of the block in the allocation
                     lun_offset[i] = b->seg_offset + chunk_off;
                 }
                 len[i] += nbytes;
@@ -2584,7 +2584,7 @@ gop_op_status_t seglun_clone_func(void *arg, int id)
 
         n_gops = bs->block_len / slc->max_transfer;
         if ((bs->block_len % slc->max_transfer) > 0) n_gops++;
-        for (j=0; j<ss->n_devices; j++) max_index[i+j] = n_gops;
+        for (j=0; j<ss->n_devices; j++) max_index[i*ss->n_devices + j] = n_gops;
         if (n_gops > max_gops) max_gops = n_gops;
         i++;
     }
