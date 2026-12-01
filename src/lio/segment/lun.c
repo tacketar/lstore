@@ -2498,7 +2498,7 @@ gop_op_status_t seglun_clone_func(void *arg, int id)
     lio_seglun_priv_t *ss = (lio_seglun_priv_t *)slc->sseg->priv;
     lio_seglun_priv_t *sd = (lio_seglun_priv_t *)slc->dseg->priv;
     tbx_isl_iter_t its, itd;
-    seglun_row_t *bd, *bs;
+    seglun_row_t *bd, *bs, *bs_last;
     ex_off_t row_size, max_gops, n_gops, offset, d_offset, len, end;
     int err, dir, i, j, k, *max_index, n_rows, n;
     tbx_stack_t **gop_stack;
@@ -2535,9 +2535,11 @@ gop_op_status_t seglun_clone_func(void *arg, int id)
     its = tbx_isl_iter_search(ss->isl, (tbx_sl_key_t *)NULL, (tbx_sl_key_t *)NULL);
     row_size = -1;
     bs = NULL;
+    bs_last = NULL;
     i = 0;
     max_gops = 0;
     while ((bs = (seglun_row_t *)tbx_isl_next(&its)) != NULL) {
+        bs_last = bs;  //** bs is always NULL after the loop so track the last row for the final grow
         row_size = bs->row_len;
         if (bs->row_len != ss->max_row_size) {
             //** grow the destination to the same size as the source
@@ -2564,12 +2566,12 @@ gop_op_status_t seglun_clone_func(void *arg, int id)
 
     //** Do the final grow if needed
     if (row_size != -1) {
-        if (bs) {
-            log_printf(15, "dseg=" XIDT " Growing dest to " XOT "\n", segment_id(slc->dseg), bs->seg_end+1);
-            err = gop_sync_exec(lio_segment_truncate(slc->dseg, slc->da, bs->seg_end+1, slc->timeout));
-        } else {
+        if (bs_last) {
+            log_printf(15, "dseg=" XIDT " Growing dest to " XOT "\n", segment_id(slc->dseg), bs_last->seg_end+1);
+            err = gop_sync_exec(lio_segment_truncate(slc->dseg, slc->da, bs_last->seg_end+1, slc->timeout));
+        } else {  //** Can't happen since row_size is only set inside the loop but be safe
             err = OP_STATE_FAILURE;
-            log_printf(15, "dseg=" XIDT " Growing dest to " XOT "\n", segment_id(slc->dseg), bs->seg_end+1);
+            log_printf(1, "ERROR: No source rows for the final grow! dseg=" XIDT "\n", segment_id(slc->dseg));
         }
         if (err != OP_STATE_SUCCESS) {
             log_printf(15, "Error growing destination! dseg=" XIDT "\n", segment_id(slc->dseg));
