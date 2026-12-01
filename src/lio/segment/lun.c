@@ -2958,6 +2958,48 @@ int seglun_serialize(lio_segment_t *seg, lio_exnode_exchange_t *exp)
 }
 
 //***********************************************************************
+// _slun_next_off/_slun_next_id - Parse the next ':' separated field from a row
+//    line.  Returns 0 on success and non-zero if the field is missing or bad.
+//    The tokenizer returns "" when out of fields and sscanf would leave the
+//    value unchanged so this has to be checked explicitly.
+//***********************************************************************
+
+static int _slun_next_off(char *str, char **bstate, ex_off_t *val)
+{
+    int fin;
+    char *t = tbx_stk_escape_string_token(str, ":", '\\', 0, bstate, &fin);
+    if ((t == NULL) || (t[0] == '\0')) return(1);
+    return((sscanf(t, XOT, val) == 1) ? 0 : 1);
+}
+
+static int _slun_next_id(char *str, char **bstate, ex_id_t *val)
+{
+    int fin;
+    char *t = tbx_stk_escape_string_token(str, ":", '\\', 0, bstate, &fin);
+    if ((t == NULL) || (t[0] == '\0')) return(1);
+    return((sscanf(t, XIDT, val) == 1) ? 0 : 1);
+}
+
+//***********************************************************************
+// _slun_row_free - Frees a row that was never added to the ISL
+//***********************************************************************
+
+static void _slun_row_free(lio_seglun_priv_t *s, seglun_row_t *b)
+{
+    int i, cnt;
+
+    for (i=0; i<s->n_devices; i++) {
+        if (b->block[i].data != NULL) {
+            cnt = tbx_atomic_get(b->block[i].data->ref_count);
+            if (cnt > 0) tbx_atomic_dec(b->block[i].data->ref_count);
+            data_block_destroy(b->block[i].data);
+        }
+    }
+    tbx_free(b->block);
+    tbx_free(b);
+}
+
+//***********************************************************************
 // seglun_deserialize_text -Read the text based segment
 //***********************************************************************
 
@@ -2967,7 +3009,8 @@ int seglun_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
     int bufsize=1024;
     char seggrp[bufsize];
     char *text, *etext, *token, *bstate, *key, *value;
-    int fin, i, fail;
+    int i, fail, bad;
+    ex_id_t bid;
     seglun_row_t *b;
     seglun_block_t *block;
     tbx_inip_file_t *fd;
@@ -3011,6 +3054,13 @@ int seglun_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
     s->chunk_size = tbx_inip_get_integer(fd, seggrp, "chunk_size", 16*1024);
     s->n_shift = tbx_inip_get_integer(fd, seggrp, "n_shift", 1);
 
+    //** Sanity check the geometry.  These are used as divisors/modulus and array sizes everywhere.
+    if ((s->n_devices <= 0) || (s->chunk_size <= 0) || (s->max_block_size <= 0) || (s->n_shift < 0)) {
+        log_printf(0, "ERROR: Invalid LUN geometry! sid=" XIDT " n_devices=%d chunk_size=" XOT " max_block_size=" XOT " n_shift=%d\n",
+            segment_id(seg), s->n_devices, s->chunk_size, s->max_block_size, s->n_shift);
+        return(1);
+    }
+
     //** Make sure the mac block size is a mulitple of the chunk size
     s->max_block_size = (s->max_block_size / s->chunk_size);
     if (s->max_block_size == 0) s->max_block_size = 1;
@@ -3041,29 +3091,37 @@ int seglun_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
             //** Parse the segment line
             value = tbx_inip_ele_get_value(ele);
             token = tbx_stk_strdup(value);
-            sscanf(tbx_stk_escape_string_token(token, ":", '\\', 0, &bstate, &fin), XOT, &(b->seg_offset));
-            sscanf(tbx_stk_escape_string_token(NULL, ":", '\\', 0, &bstate, &fin), XOT, &(b->seg_end));
-            sscanf(tbx_stk_escape_string_token(NULL, ":", '\\', 0, &bstate, &fin), XOT, &(b->row_len));
+            bad = _slun_next_off(token, &bstate, &(b->seg_offset));
+            bad |= _slun_next_off(NULL, &bstate, &(b->seg_end));
+            bad |= _slun_next_off(NULL, &bstate, &(b->row_len));
+            if ((bad == 0) && ((b->row_len <= 0) || (b->seg_offset < 0) || (b->seg_end < b->seg_offset))) bad = 1;
             b->block_len = b->row_len / s->n_devices;
 
-            for (i=0; i< s->n_devices; i++) {
-                sscanf(tbx_stk_escape_string_token(NULL, ":", '\\', 0, &bstate, &fin), XIDT, &id);
-                sscanf(tbx_stk_escape_string_token(NULL, ":", '\\', 0, &bstate, &fin), XOT, &(block[i].cap_offset));
+            for (i=0; (i < s->n_devices) && (bad == 0); i++) {
+                if (_slun_next_id(NULL, &bstate, &bid) || _slun_next_off(NULL, &bstate, &(block[i].cap_offset))) {
+                    bad = 1;
+                    break;
+                }
 
                 //** Find the cooresponding cap
-                block[i].data = data_block_deserialize(seg->ess, id, exp);
+                block[i].data = data_block_deserialize(seg->ess, bid, exp);
                 if (block[i].data == NULL) {
-                    log_printf(0, "Missing data block!  block id=" XIDT " seg=" XIDT "\n", id, segment_id(seg));
-                    fail = 1;
+                    log_printf(0, "Missing data block!  block id=" XIDT " seg=" XIDT "\n", bid, segment_id(seg));
+                    bad = 1;
                 } else {
                     tbx_atomic_inc(block[i].data->ref_count);
                 }
-
             }
             tbx_free(token);
 
-            //** Finally add it to the ISL
-            tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
+            if (bad) {  //** Don't add a partial/garbled row.  Just flag the failure.
+                log_printf(0, "ERROR: Bad row! sid=" XIDT " n_devices=%d row=%s\n", segment_id(seg), s->n_devices, value);
+                _slun_row_free(s, b);
+                fail = 1;
+            } else {
+                //** Finally add it to the ISL
+                tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
+            }
         }
 
         ele = tbx_inip_ele_next(ele);
