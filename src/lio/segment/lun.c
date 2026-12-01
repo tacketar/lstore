@@ -1473,10 +1473,12 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
     gop_op_status_t blacklist_status = {OP_STATE_FAILURE, -1234};
     gop_opque_t *q;
 
-    //** For small I/O we use the stack
-    int isl_size = 100;
-    seglun_row_t *bused_ptr[isl_size];
-    lun_rw_row_t rwb_table_ptr[isl_size];
+    //** For small I/O we use the stack.  The rwb_table has n_devices entries per row so
+    //** isl_size is the number of ROWS the stack tables can hold, not the number of entries.
+    #define LUN_RW_STACK_ENTRIES 100
+    seglun_row_t *bused_ptr[LUN_RW_STACK_ENTRIES];
+    lun_rw_row_t rwb_table_ptr[LUN_RW_STACK_ENTRIES];
+    int isl_size = LUN_RW_STACK_ENTRIES / s->n_devices;  //** Can be 0 if n_devices > LUN_RW_STACK_ENTRIES.  Then we go straight to the heap
     seglun_row_t **bused = bused_ptr;
     lun_rw_row_t *rwb_table = rwb_table_ptr;
 
@@ -1559,8 +1561,9 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
                     if (bused == bused_ptr) {
                         tbx_type_malloc(rwb_table, lun_rw_row_t, s->n_devices * isl_size);
                         tbx_type_malloc(bused, seglun_row_t *, isl_size);
-                        memcpy(rwb_table, rwb_table_ptr, sizeof(rwb_table_ptr));
-                        memcpy(bused, bused_ptr, sizeof(bused_ptr));
+                        //** Only copy what's been used.  The current row (n_bslots-1) gets initialized below
+                        memcpy(rwb_table, rwb_table_ptr, sizeof(lun_rw_row_t) * (n_bslots-1) * s->n_devices);
+                        memcpy(bused, bused_ptr, sizeof(seglun_row_t *) * n_bslots);
                     } else {
                         tbx_type_realloc(rwb_table, lun_rw_row_t, s->n_devices * isl_size);
                         tbx_type_realloc(bused, seglun_row_t *, isl_size);
