@@ -61,7 +61,11 @@ lio_segment_t *segment_dynfile_load(void *arg, ex_id_t id, lio_exnode_exchange_t
 
     log_printf(0, "START\n");
     lio_segment_t *seg = segment_dynfile_create(arg);
-    segment_deserialize(seg, id, ex);
+    if (segment_deserialize(seg, id, ex) != 0) {
+        log_printf(0, "END ERROR: Failed to deserialize segment " XIDT "\n", id);
+        tbx_obj_put(&seg->obj);  //** Destroy it.  Same as segment_file_load()
+        return(NULL);
+    }
     seg->header.type = SEGMENT_TYPE_DYNFILE;
     log_printf(0, "END\n");
 
