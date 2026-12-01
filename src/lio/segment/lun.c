@@ -2374,6 +2374,23 @@ gop_op_generic_t *seglun_flush(lio_segment_t *seg, data_attr_t *da, ex_off_t lo,
 }
 
 //***********************************************************************
+// _slun_copy_crypt_keys - Copies the source encryption keys to the destination.
+//   **NOTE: Assumes both segments are locked
+//***********************************************************************
+
+void _slun_copy_crypt_keys(lio_seglun_priv_t *ss, lio_seglun_priv_t *sd)
+{
+    if (!sd->cinfo.crypt_key) {
+        tbx_type_malloc_clear(sd->cinfo.crypt_key, char, SEGMENT_CRYPT_KEY_LEN);
+    }
+    memcpy(sd->cinfo.crypt_key, ss->cinfo.crypt_key, SEGMENT_CRYPT_KEY_LEN);
+    if (!sd->cinfo.crypt_nonce) {
+        tbx_type_malloc_clear(sd->cinfo.crypt_nonce, char, SEGMENT_CRYPT_NONCE_LEN);
+    }
+    memcpy(sd->cinfo.crypt_nonce, ss->cinfo.crypt_nonce, SEGMENT_CRYPT_NONCE_LEN);
+}
+
+//***********************************************************************
 // seglun_clone_func - Clone data from the segment
 //***********************************************************************
 
@@ -2395,6 +2412,16 @@ gop_op_status_t seglun_clone_func(void *arg, int id)
     //** See if we are using an old seg.  If so we need to trunc it first
     if (slc->trunc == 1) {
         gop_sync_exec(lio_segment_truncate(slc->dseg, slc->da, 0, slc->timeout));
+
+        //** Truncating to 0 regenerates the dest's encryption keys but we copy the raw
+        //** (encrypted) data so the dest has to use the source's keys.  Re-copy them.
+        if (sd->crypt_enabled) {
+            segment_lock(slc->sseg);
+            segment_lock(slc->dseg);
+            _slun_copy_crypt_keys(ss, sd);
+            segment_unlock(slc->dseg);
+            segment_unlock(slc->sseg);
+        }
     }
 
     if (ss->total_size == 0) return(gop_success_status);  //** No data to clone
@@ -2589,14 +2616,9 @@ gop_op_generic_t *seglun_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_
         sd->cinfo.chunk_size = ss->cinfo.chunk_size;
         sd->cinfo.stripe_size = ss->cinfo.stripe_size;
         if (mode != CLONE_STRUCTURE) {
-            if (!sd->cinfo.crypt_key) {
-                tbx_type_malloc_clear(sd->cinfo.crypt_key, char, SEGMENT_CRYPT_KEY_LEN);
-            }
-            memcpy(sd->cinfo.crypt_key, ss->cinfo.crypt_key, SEGMENT_CRYPT_KEY_LEN);
-            if (!sd->cinfo.crypt_nonce) {
-                tbx_type_malloc_clear(sd->cinfo.crypt_nonce, char, SEGMENT_CRYPT_NONCE_LEN);
-            }
-            memcpy(sd->cinfo.crypt_nonce, ss->cinfo.crypt_nonce, SEGMENT_CRYPT_NONCE_LEN);
+            //** NOTE: If use_existing=1 the clone_func truncates the dest which regenerates the keys
+            //**       so they get copied again there.
+            _slun_copy_crypt_keys(ss, sd);
         }
     }
     segment_unlock(seg);
