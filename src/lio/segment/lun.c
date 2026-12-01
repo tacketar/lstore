@@ -104,6 +104,12 @@ typedef struct {
 typedef struct {
     lio_segment_t *seg;
     data_attr_t *da;
+    int timeout;
+} seglun_remove_t;
+
+typedef struct {
+    lio_segment_t *seg;
+    data_attr_t *da;
     tbx_log_fd_t *fd;
     lio_inspect_args_t *args;
     ex_off_t bufsize;
@@ -1895,18 +1901,19 @@ gop_op_generic_t *seglun_read(lio_segment_t *seg, data_attr_t *da, lio_segment_r
 
 
 //***********************************************************************
-// seglun_remove - DECrements the ref counts for the segment which could
-//     result in the data being removed.
+// seglun_remove_func - Issues the removes for all the allocations
 //***********************************************************************
 
-gop_op_generic_t *seglun_remove(lio_segment_t *seg, data_attr_t *da, int timeout)
+gop_op_status_t seglun_remove_func(void *arg, int id)
 {
+    seglun_remove_t *sr = (seglun_remove_t *)arg;
+    lio_segment_t *seg = sr->seg;
     lio_seglun_priv_t *s = (lio_seglun_priv_t *)seg->priv;
     gop_op_generic_t *gop;
     gop_opque_t *q;
     seglun_row_t *b;
     tbx_isl_iter_t it;
-    int i, j, n;
+    int i, j, n, err;
 
     q = gop_opque_new();
 
@@ -1916,18 +1923,49 @@ gop_op_generic_t *seglun_remove(lio_segment_t *seg, data_attr_t *da, int timeout
     for (i=0; i<n; i++) {
         b = (seglun_row_t *)tbx_isl_next(&it);
         for (j=0; j < s->n_devices; j++) {
-            gop = ds_remove(b->block[j].data->ds, da, ds_get_cap(b->block[j].data->ds, b->block[j].data->cap, DS_CAP_MANAGE), timeout);
+            gop = ds_remove(b->block[j].data->ds, sr->da, ds_get_cap(b->block[j].data->ds, b->block[j].data->cap, DS_CAP_MANAGE), sr->timeout);
             gop_opque_add(q, gop);
         }
     }
+
+    //** The remove ops hold raw cap pointers and execute after we drop the lock.  Flag them as
+    //** in-progress I/O so truncate/inspect/migrate/remap wait until they complete.
+    if (n > 0) s->inprogress_count++;
     segment_unlock(seg);
 
     log_printf(15, "seg=" XIDT " qid=%d ntasks=%d\n", segment_id(seg), gop_id(opque_get_gop(q)), gop_opque_task_count(q));
     if (n == 0) {
         gop_opque_free(q, OP_DESTROY);
-        return(gop_dummy(gop_success_status));
+        return(gop_success_status);
     }
-    return(opque_get_gop(q));
+
+    err = opque_waitall(q);
+    gop_opque_free(q, OP_DESTROY);
+
+    segment_lock(seg);
+    s->inprogress_count--;
+    if (s->inprogress_count == 0) apr_thread_cond_broadcast(seg->cond);
+    segment_unlock(seg);
+
+    return((err == OP_STATE_SUCCESS) ? gop_success_status : gop_failure_status);
+}
+
+//***********************************************************************
+// seglun_remove - DECrements the ref counts for the segment which could
+//     result in the data being removed.
+//***********************************************************************
+
+gop_op_generic_t *seglun_remove(lio_segment_t *seg, data_attr_t *da, int timeout)
+{
+    lio_seglun_priv_t *s = (lio_seglun_priv_t *)seg->priv;
+    seglun_remove_t *sr;
+
+    tbx_type_malloc_clear(sr, seglun_remove_t, 1);
+    sr->seg = seg;
+    sr->da = da;
+    sr->timeout = timeout;
+
+    return(gop_tp_op_new(s->tpc, NULL, seglun_remove_func, (void *)sr, tbx_free, 1));
 }
 
 //***********************************************************************
