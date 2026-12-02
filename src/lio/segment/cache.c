@@ -2657,7 +2657,8 @@ int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, 
             if (p->access_pending[CACHE_FLUSH] > 0) {  //Got a flush op in progress so see if we can do a copy-on-write
                 skip_mode = 1;
                 flush_skip = 1;
-                if (p->access_pending[CACHE_WRITE] == 0) {
+                //** Only COW if the flush actually holds the current buffer.  See the matching check below for why.
+                if ((p->access_pending[CACHE_WRITE] == 0) && (p->curr_data->usage_count > 0)) {
                     if ((s->c->write_temp_overflow_used+s->page_size) < s->c->write_temp_overflow_size) {
                         i = (p->current_index+1) % 2;
                         if (p->data[i].ptr == NULL) {  //** We can use the COW space
@@ -2695,7 +2696,13 @@ int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, 
             can_get = 0;
             flush_skip = 3;
             if (skip_mode == 0) {  //** See if we can do a COW to access it
-                if (p->access_pending[CACHE_WRITE] == 0) {
+                //** A flusher blocked in cache_dirty_pages_get() waiting for a writer bumps access_pending[CACHE_FLUSH]
+                //** but holds no handle on the page data.  If we COW then, nobody ever releases the old buffer, so
+                //** cache_release_pages() never frees it or gives back its write_temp_overflow_used space, and the page
+                //** can never COW again.  No handle on the current buffer means no flush is actually using it, so just
+                //** wait for the pending flush like we do when COW isn't possible.  Nothing else can hold a handle here
+                //** since a reader or writer would show up in access_pending.
+                if ((p->access_pending[CACHE_WRITE] == 0) && (p->curr_data->usage_count > 0)) {
                     if ((s->c->write_temp_overflow_used+s->page_size) < s->c->write_temp_overflow_size) {
                         i = (p->current_index+1) % 2;
                         if (p->data[i].ptr == NULL) {  //** We can use the COW space
