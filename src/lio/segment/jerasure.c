@@ -1372,7 +1372,7 @@ gop_op_status_t segjerase_read_func(void *arg, int id)
     segjerase_rw_t *sw = (segjerase_rw_t *)arg;
     segjerase_priv_t *s = (segjerase_priv_t *)sw->seg->priv;
     gop_op_status_t status, op_status, check_status;
-    ex_off_t lo, boff, poff, len, parity_len, parity_used, curr_bytes;
+    ex_off_t lo, boff, poff, len, parity_len, parity_used, curr_bytes, pneed;
     int i, j, k, m, stripe, magic_used, slot, n_iov, nstripes, curr_stripe, iov_start, magic_stripe, magic_off, quick;
 
     //** These are made on the stack instead of mallocing for small ops.  Large ops malloc them.
@@ -1431,8 +1431,8 @@ gop_op_status_t segjerase_read_func(void *arg, int id)
         for (i=0; i < sw->n_iov; i++) {
             len = sw->iov[i].len;
             nstripes = len / s->data_size;
-            j = nstripes*s->parity_size;
-            if (j > parity_len) parity_len = j;
+            pneed = (ex_off_t)nstripes*s->parity_size;
+            if (pneed > parity_len) parity_len = pneed;
         }
 
         if (parity_len > s->max_parity) {
@@ -1496,12 +1496,12 @@ tryagain:  //** We first try allowing blacklisting to proceed as normal and then
             lo = lo * s->stripe_size_with_magic;
             len = sw->iov[i].len;
             nstripes = len / s->data_size;
-            j = nstripes*s->parity_size;
+            pneed = (ex_off_t)nstripes*s->parity_size;
         } else {
-            j = 0;
+            pneed = 0;
         }
 
-        if (((j+parity_used) > parity_len) || (i==sw->n_iov)) {  //** Filled the buffer so wait for the current tasks to complete
+        if (((pneed+parity_used) > parity_len) || (i==sw->n_iov)) {  //** Filled the buffer so wait for the current tasks to complete
             while ((gop = opque_waitany(q)) != NULL) {
                 slot = gop_get_myid(gop);
                 check_status = gop_get_status(gop);
@@ -1819,7 +1819,7 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
     lio_segment_rw_hints_t *rw_hints;
 
     gop_op_status_t status, op_status;
-    ex_off_t lo, boff, poff, len, parity_len, plen, parity_used, curr_bytes;
+    ex_off_t lo, boff, poff, len, parity_len, plen, parity_used, curr_bytes, pneed;
     int i, j, k, n_iov, nstripes, curr_stripe, pstripe, iov_start, quick;
     int soft_error, hard_error, null_page, null_error;
     char **straddle_buffer, *straddle_ptr;
@@ -1853,8 +1853,8 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
         for (i=0; i < sw->n_iov; i++) {
             len = sw->iov[i].len;
             nstripes = len / s->data_size;
-            j = nstripes*s->parity_size;
-            if (j > parity_len) parity_len = j;
+            pneed = (ex_off_t)nstripes*s->parity_size;
+            if (pneed > parity_len) parity_len = pneed;
         }
 
         if (parity_len > s->max_parity) {
@@ -1916,12 +1916,12 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
             lo = lo * s->stripe_size_with_magic;
             len = sw->iov[i].len;
             nstripes = len / s->data_size;
-            j = nstripes*s->parity_size;
+            pneed = (ex_off_t)nstripes*s->parity_size;
         } else {
-            j = 0;
+            pneed = 0;
         }
 
-        if (((j+parity_used) > parity_len) || (i==sw->n_iov)) {  //** Filled the buffer so wait for the current tasks to complete
+        if (((pneed+parity_used) > parity_len) || (i==sw->n_iov)) {  //** Filled the buffer so wait for the current tasks to complete
             while ((gop = opque_waitany(q)) != NULL) {
                 j = gop_get_myid(gop);
                 if (!gop_completed_successfully(gop)) {
