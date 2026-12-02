@@ -426,6 +426,11 @@ gop_op_status_t segjerase_inspect_full_func(void *arg, int id)
     log_printf(0, "lo=" XOT " hi= " XOT " nbytes=" XOT " total_stripes=%d data_size=%d\n", sf->lo, sf->hi, nbytes, total_stripes, s->data_size);
     bufsize = (ex_off_t)total_stripes * (ex_off_t)s->stripe_size_with_magic;
     if (bufsize > si->bufsize) bufsize = si->bufsize;
+    if ((total_stripes > 0) && (bufsize < s->stripe_size_with_magic)) {
+        //** Buffer can't hold a single stripe which would give bufstripes=0 and an infinite loop below so bump it to 1 stripe
+        log_printf(1, "seg=" XIDT " bufsize=" XOT " too small for a stripe. Using stripe_size_with_magic=%d\n", segment_id(si->seg), si->bufsize, s->stripe_size_with_magic);
+        bufsize = s->stripe_size_with_magic;
+    }
     tbx_type_malloc(buffer, char, bufsize);
     bufstripes = bufsize / s->stripe_size_with_magic;
 
