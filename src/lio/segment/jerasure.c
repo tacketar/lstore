@@ -70,6 +70,23 @@
 
 #define JE_MAGIC_SIZE 4
 
+//** Read/write ops with fewer stripes (and iovs) than this keep their per-op work arrays on the stack.
+//** Larger ops malloc them so a big I/O can't blow out a thread pool thread's stack.
+#define JE_STACK_MAX_STRIPES 2000
+
+//** Size to use for a VLA that is only used when on_stack is set.  Never 0 since a 0 length VLA is UB.
+#define JE_VLA_SIZE(on_stack, n) ((((on_stack) != 0) && ((n) > 0)) ? (n) : 1)
+
+//** Points ptr at the stack array if on_stack is set otherwise mallocs n elements
+#define JE_STACK_OR_MALLOC(on_stack, ptr, stack_array, type, n) \
+    do { \
+        if (on_stack) { \
+            ptr = stack_array; \
+        } else { \
+            tbx_type_malloc(ptr, type, ((n) > 0) ? (n) : 1); \
+        } \
+    } while (0)
+
 // Forward declaration
 const lio_segment_vtable_t lio_jeraseseg_vtable;
 
@@ -1316,13 +1333,20 @@ gop_op_status_t segjerase_read_func(void *arg, int id)
     ex_off_t lo, boff, poff, len, parity_len, parity_used, curr_bytes;
     int i, j, k, m, stripe, magic_used, slot, n_iov, nstripes, curr_stripe, iov_start, magic_stripe, magic_off, quick;
 
-    //** These are made on the stack instead of mallocing
-    char magic[JE_MAGIC_SIZE*s->n_devs*sw->nstripes];
-    ex_tbx_iovec_t ex_iov[sw->n_iov];
-    tbx_iovec_t iov[2*sw->nstripes*s->n_devs];
-    tbx_tbuf_t tbuf[sw->n_iov];
-    lio_segment_rw_hints_t rw_hints[sw->n_iov];
-    segjerase_io_t info[sw->n_iov];
+    //** These are made on the stack instead of mallocing for small ops.  Large ops malloc them.
+    int on_stack = ((sw->nstripes < JE_STACK_MAX_STRIPES) && (sw->n_iov < JE_STACK_MAX_STRIPES)) ? 1 : 0;
+    char magic_stack[JE_VLA_SIZE(on_stack, JE_MAGIC_SIZE*s->n_devs*sw->nstripes)];
+    ex_tbx_iovec_t ex_iov_stack[JE_VLA_SIZE(on_stack, sw->n_iov)];
+    tbx_iovec_t iov_stack[JE_VLA_SIZE(on_stack, 2*sw->nstripes*s->n_devs)];
+    tbx_tbuf_t tbuf_stack[JE_VLA_SIZE(on_stack, sw->n_iov)];
+    lio_segment_rw_hints_t rw_hints_stack[JE_VLA_SIZE(on_stack, sw->n_iov)];
+    segjerase_io_t info_stack[JE_VLA_SIZE(on_stack, sw->n_iov)];
+    char *magic;
+    ex_tbx_iovec_t *ex_iov;
+    tbx_iovec_t *iov;
+    tbx_tbuf_t *tbuf;
+    lio_segment_rw_hints_t *rw_hints;
+    segjerase_io_t *info;
 
     char *parity, *ptr[s->n_devs], *eptr[s->n_devs];
     char pbuff[s->n_parity_devs*s->chunk_size];
@@ -1343,6 +1367,13 @@ gop_op_status_t segjerase_read_func(void *arg, int id)
 
     loop = 0;
     memset(empty_magic, 0, JE_MAGIC_SIZE);
+
+    JE_STACK_OR_MALLOC(on_stack, magic, magic_stack, char, (ex_off_t)JE_MAGIC_SIZE*s->n_devs*sw->nstripes);
+    JE_STACK_OR_MALLOC(on_stack, ex_iov, ex_iov_stack, ex_tbx_iovec_t, sw->n_iov);
+    JE_STACK_OR_MALLOC(on_stack, iov, iov_stack, tbx_iovec_t, (ex_off_t)2*sw->nstripes*s->n_devs);
+    JE_STACK_OR_MALLOC(on_stack, tbuf, tbuf_stack, tbx_tbuf_t, sw->n_iov);
+    JE_STACK_OR_MALLOC(on_stack, rw_hints, rw_hints_stack, lio_segment_rw_hints_t, sw->n_iov);
+    JE_STACK_OR_MALLOC(on_stack, info, info_stack, segjerase_io_t, sw->n_iov);
 
     // Init vals with garbage since Alan didn't
     status = gop_success_status;
@@ -1700,6 +1731,15 @@ tryagain:  //** We first try allowing blacklisting to proceed as normal and then
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_JERASE_READ].finished);
     }
 
+    if (!on_stack) {
+        tbx_free(magic);
+        tbx_free(ex_iov);
+        tbx_free(iov);
+        tbx_free(tbuf);
+        tbx_free(rw_hints);
+        tbx_free(info);
+    }
+
     if ((soft_error+hard_error) > 0) {
         segment_lock(sw->seg);
         if (soft_error > 0) s->soft_errors++;
@@ -1722,13 +1762,19 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
     segjerase_rw_t *sw = (segjerase_rw_t *)arg;
     segjerase_priv_t *s = (segjerase_priv_t *)sw->seg->priv;
 
-    //** These are made on the stack instead of mallocing
-    char magic[JE_MAGIC_SIZE*s->n_devs*sw->nstripes];
-    char *ptr[sw->nstripes*s->n_devs];
-    ex_tbx_iovec_t ex_iov[sw->n_iov];
-    tbx_iovec_t iov[2*sw->nstripes*s->n_devs];
-    tbx_tbuf_t tbuf[sw->n_iov];
-    lio_segment_rw_hints_t rw_hints[sw->n_iov];
+    //** These are made on the stack instead of mallocing for small ops.  Large ops malloc them.
+    int on_stack = ((sw->nstripes < JE_STACK_MAX_STRIPES) && (sw->n_iov < JE_STACK_MAX_STRIPES)) ? 1 : 0;
+    char magic_stack[JE_VLA_SIZE(on_stack, JE_MAGIC_SIZE*s->n_devs*sw->nstripes)];
+    char *ptr_stack[JE_VLA_SIZE(on_stack, sw->nstripes*s->n_devs)];
+    ex_tbx_iovec_t ex_iov_stack[JE_VLA_SIZE(on_stack, sw->n_iov)];
+    tbx_iovec_t iov_stack[JE_VLA_SIZE(on_stack, 2*sw->nstripes*s->n_devs)];
+    tbx_tbuf_t tbuf_stack[JE_VLA_SIZE(on_stack, sw->n_iov)];
+    lio_segment_rw_hints_t rw_hints_stack[JE_VLA_SIZE(on_stack, sw->n_iov)];
+    char *magic, **ptr;
+    ex_tbx_iovec_t *ex_iov;
+    tbx_iovec_t *iov;
+    tbx_tbuf_t *tbuf;
+    lio_segment_rw_hints_t *rw_hints;
 
     gop_op_status_t status, op_status;
     ex_off_t lo, boff, poff, len, parity_len, plen, parity_used, curr_bytes;
@@ -1745,6 +1791,13 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
     int loop;
 
     loop = 0;
+
+    JE_STACK_OR_MALLOC(on_stack, magic, magic_stack, char, (ex_off_t)JE_MAGIC_SIZE*s->n_devs*sw->nstripes);
+    JE_STACK_OR_MALLOC(on_stack, ptr, ptr_stack, char *, (ex_off_t)sw->nstripes*s->n_devs);
+    JE_STACK_OR_MALLOC(on_stack, ex_iov, ex_iov_stack, ex_tbx_iovec_t, sw->n_iov);
+    JE_STACK_OR_MALLOC(on_stack, iov, iov_stack, tbx_iovec_t, (ex_off_t)2*sw->nstripes*s->n_devs);
+    JE_STACK_OR_MALLOC(on_stack, tbuf, tbuf_stack, tbx_tbuf_t, sw->n_iov);
+    JE_STACK_OR_MALLOC(on_stack, rw_hints, rw_hints_stack, lio_segment_rw_hints_t, sw->n_iov);
 
     // Give some garbage initial values since Alan didn't give any
     nstripes = INT_MIN;
@@ -1988,6 +2041,15 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
     if (parity_len > s->max_parity_on_stack) {
         tbx_free(parity);
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_JERASE_WRITE].finished);
+    }
+
+    if (!on_stack) {
+        tbx_free(magic);
+        tbx_free(ptr);
+        tbx_free(ex_iov);
+        tbx_free(iov);
+        tbx_free(tbuf);
+        tbx_free(rw_hints);
     }
 
     if ((soft_error+hard_error) > 0) {
