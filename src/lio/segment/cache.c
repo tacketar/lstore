@@ -3417,11 +3417,12 @@ int _cache_ppages_flush(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off
 
     log_printf(5, "Flushing ppages seg=" XIDT " ppages_used=%d\n", segment_id(seg), s->ppages_used);
 
-    //** Cycle through the pages makng the write map for each page
+    //** Cycle through the pages makng the write map for each page.  Partial pages are keyed by page start
+    //** so test the whole page against the range.  Otherwise a page starting before an unaligned lo is missed.
     tbx_stack_init(&pp_list);
     it = tbx_sl_iter_search(s->partial_pages, NULL, 0);
     while (tbx_sl_next(&it, (tbx_sl_key_t **)&ppoff, (tbx_sl_data_t **)&pp) == 0) {
-        if ((hi == -1) || ((lo <= pp->page_start) && (pp->page_start <= hi))) {
+        if ((hi == -1) || ((lo < pp->page_start + s->page_size) && (pp->page_start <= hi))) {
             log_printf(5, "ppoff=" XOT " RSTACK=%p size=%d flags=%d\n", pp->page_start, pp->range_stack, tbx_stack_count(pp->range_stack), pp->flags);
             tbx_log_flush();
             tbx_stack_insert_below(&pp_list, pp);
@@ -4250,7 +4251,7 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
         if ((cop->iov_single.len == -1) || (cop->iov_single.len == -2)) {
             pp_lo = 0; pp_hi = -1;  //** Whole file
         } else {
-            pp_lo = (cop->iov_single.offset / s->page_size) * s->page_size;  //** Partial pages are keyed by page start
+            pp_lo = cop->iov_single.offset;
             pp_hi = cop->iov_single.offset + cop->iov_single.len - 1;
         }
         cache_lock(s->c);
