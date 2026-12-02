@@ -1146,7 +1146,7 @@ fail:
         si->args->bad_ranges = NULL;  //** The caller (lio_inspect) also frees any leftover ranges
     }
 
-    if (si->max_replaced > s->n_data_devs) {
+    if (si->max_replaced > s->n_parity_devs) {  //** Can only recover from n_parity_devs lost devices
         status.op_status = OP_STATE_FAILURE;
     } else if (((child_replaced > 0) && ((si->inspect_mode & INSPECT_FORCE_REPAIR) == 0)) || (migrate_errors != 0)) {
         status.op_status = OP_STATE_FAILURE;
