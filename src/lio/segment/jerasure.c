@@ -1313,7 +1313,18 @@ gop_op_generic_t *segjerase_clone(lio_segment_t *seg, data_attr_t *da, lio_segme
     }
     *sd = *ss;
 
-    if (mode == CLONE_STRUCTURE) sd->magic_cksum = 1;  //** If only cloning the structure we always enble storing a cksum for the magic
+    //** The soft/hard error counters are runtime stats for the source segment so don't inherit them
+    sd->soft_errors = 0;
+    sd->hard_errors = 0;
+
+    if (mode == CLONE_STRUCTURE) {
+        sd->magic_cksum = 1;  //** If only cloning the structure we always enble storing a cksum for the magic
+
+        //** No data is copied so there's nothing that could have been written badly.
+        //** NOTE: For CLONE_STRUCT_AND_DATA the data, and any bad stripes, are copied so write_errors carries over.
+        //**       paranoid_check is always inherited.
+        sd->write_errors = 0;
+    }
 
     log_printf(15, "use_existing=%d sseg=" XIDT " dseg=" XIDT "\n", use_existing, segment_id(seg), segment_id(clone));
     if (use_existing == 1) {
