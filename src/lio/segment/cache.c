@@ -109,6 +109,7 @@ typedef struct {
     int skip_ppages;
     int timeout;
     int flush_stat_index;
+    int durable;     //** Flush only: caller needs all data written before the call on disk
 } cache_rw_op_t;
 
 typedef struct {
@@ -4134,7 +4135,7 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
     lio_cache_range_t *curr, *r;
     int progress, full_flush, wait_pending;
     int mode, err, rerr;
-    ex_off_t lo, hi, hi_got;
+    ex_off_t lo, hi, hi_got, pp_lo, pp_hi;
     ex_off_t dtt, dtp;
     double dt;
     apr_time_t now;
@@ -4151,6 +4152,25 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
     log_printf(15, "COP seg=" XIDT " offset=" XOT " len=" XOT " size=" XOT "\n", segment_id(cop->seg), cop->iov_single.offset, cop->iov_single.len, segment_size(cop->seg));
     tbx_monitor_obj_message(&(cop->seg->header.mo), "cache_flush_range_gop: offset=" XOT " len=" XOT " size=" XOT, cop->iov_single.offset, cop->iov_single.len, segment_size(cop->seg));
     tbx_log_flush();
+
+    //** A durable flush has to make sure any partial page data written before it was called lands in the
+    //** cache pages before we scan them for dirty data.  A partial page flush already in flight has removed its
+    //** pages from s->partial_pages but may not have copied them into the cache pages yet, so we can't just skip
+    //** it like the background flushes do.  This is done before claiming full_flush_in_progress or any range
+    //** locks so that the dirty flush thread can still flush this segment to free up space if the in-flight
+    //** partial page flush is blocked waiting for cache pages.
+    if (cop->durable) {
+        if ((cop->iov_single.len == -1) || (cop->iov_single.len == -2)) {
+            pp_lo = 0; pp_hi = -1;  //** Whole file
+        } else {
+            pp_lo = (cop->iov_single.offset / s->page_size) * s->page_size;  //** Partial pages are keyed by page start
+            pp_hi = cop->iov_single.offset + cop->iov_single.len - 1;
+        }
+        cache_lock(s->c);
+        _cache_ppages_wait_for_flush_to_complete(s);
+        _cache_ppages_flush(cop->seg, cop->da, pp_lo, pp_hi);
+        cache_unlock(s->c);
+    }
 
     full_flush = wait_pending = 0;
     if ((cop->iov_single.offset == 0) && ((cop->iov_single.len == -1) || cop->iov_single.len == -2)) { //** Got a full flush so see is another flush is in progress
@@ -4187,11 +4207,14 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
         goto finished;
     }
 
-    //** Flush the partial pages first if needed. Don't it automatically because if the cache is under
-    //** lots of pressure this is the vent to keep from deadlocking
-    cache_lock(s->c);
-    if (s->ppages_flushing == 0) _cache_ppages_flush(cop->seg, cop->da, lo, hi);
-    cache_unlock(s->c);
+    //** Flush the partial pages first if needed. Don't wait on an in-flight ppage flush for background flushes
+    //** because if the cache is under lots of pressure this is the vent to keep from deadlocking.
+    //** Durable flushes already handled this above.
+    if (!cop->durable) {
+        cache_lock(s->c);
+        if (s->ppages_flushing == 0) _cache_ppages_flush(cop->seg, cop->da, lo, hi);
+        cache_unlock(s->c);
+    }
 
     //** Push myself on the flush stack
     segment_lock(cop->seg);
@@ -4328,10 +4351,13 @@ finished:
 }
 
 //***********************************************************************
-// cache_flush_range_gop - Flush dirty pages to disk
+// _cache_flush_range_gop - Flush dirty pages to disk
+//    If durable=1 the flush waits for any in-flight partial page flush so
+//    everything written before the call is covered.  Background/pressure
+//    flushes must use durable=0 so they never block on a ppage flush.
 //***********************************************************************
 
-gop_op_generic_t *cache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t hi, int timeout, int flush_stat_index)
+static gop_op_generic_t *_cache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t hi, int timeout, int flush_stat_index, int durable)
 {
     cache_rw_op_t *cop;
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
@@ -4340,6 +4366,7 @@ gop_op_generic_t *cache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_
 
     tbx_type_malloc(cop, cache_rw_op_t, 1);
     cop->flush_stat_index = flush_stat_index;
+    cop->durable = durable;
     cop->seg = seg;
     cop->da = da;
     cop->rw_hints = NULL;
@@ -4364,12 +4391,24 @@ gop_op_generic_t *cache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_
 }
 
 //***********************************************************************
+// cache_flush_range_gop - Flush dirty pages to disk.  Used by the cache
+//    internals (dirty thread, page release) so it never waits on an
+//    in-flight partial page flush.
+//***********************************************************************
+
+gop_op_generic_t *cache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t hi, int timeout, int flush_stat_index)
+{
+    return(_cache_flush_range_gop(seg, da, lo, hi, timeout, flush_stat_index, 0));
+}
+
+//***********************************************************************
 // segcache_flush_range_gop - Flush dirty pages to disk.   This is for the segment interface
+//    so it's durable: everything written before the call is flushed.
 //***********************************************************************
 
 gop_op_generic_t *segcache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t hi, int timeout)
 {
-    return(cache_flush_range_gop(seg, da, lo, hi,timeout, CACHE_OP_SLOT_FLUSH_PARENT_CALL));
+    return(_cache_flush_range_gop(seg, da, lo, hi, timeout, CACHE_OP_SLOT_FLUSH_PARENT_CALL, 1));
 }
 
 
