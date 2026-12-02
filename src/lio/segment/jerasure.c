@@ -1810,7 +1810,7 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
     gop_op_status_t status, op_status;
     ex_off_t lo, boff, poff, len, parity_len, plen, parity_used, curr_bytes;
     int i, j, k, n_iov, nstripes, curr_stripe, pstripe, iov_start, quick;
-    int soft_error, hard_error;
+    int soft_error, hard_error, null_page;
     char **straddle_buffer, *straddle_ptr;
     ex_off_t *straddle_offset;
     int straddle_size, straddle_used;
@@ -1953,10 +1953,22 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
             for (j=0; j<nstripes; j++) {
                 tbv.nbytes = s->data_size;
                 tbx_tbuf_next(sw->buffer, boff, &tbv);
+
+                //** Check every page in the stripe for an error page (NULL iov_base). Not just the 1st since
+                //** the straddle copy below silently zero fills NULL source pages which would then get a valid
+                //** parity and cksum and look like good data.
+                null_page = 0;
+                for (k=0; k<tbv.n_iov; k++) {
+                    if (tbv.buffer[k].iov_base == NULL) {
+                        null_page = 1;
+                        break;
+                    }
+                }
+
                 quick = 1;
                 if ((tbv.n_iov != 1) || ((int)tbv.nbytes < s->data_size)) {
                     quick = 0;
-                    log_printf(0, "OOPS n_iov=%d nbytes=%d boff=" XOT " iov=%d straddle_size=%d straddle_used=%d\n", tbv.n_iov, (int)tbv.nbytes, boff, i, straddle_size, straddle_used);
+                    log_printf(0, "OOPS n_iov=%d nbytes=%d boff=" XOT " iov=%d straddle_size=%d straddle_used=%d null_page=%d\n", tbv.n_iov, (int)tbv.nbytes, boff, i, straddle_size, straddle_used, null_page);
                     tbx_log_flush();
                     straddle_used++;
                     if (straddle_used >= straddle_size) {
@@ -1979,7 +1991,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
                 poff = 0;
                 empty = NULL;
                 for (k=0; k<s->n_data_devs; k++) {
-                    if (tbv.buffer[0].iov_base != NULL) {
+                    if (null_page == 0) {
                         if (quick == 1) {
 	                        ptr[pstripe + k] = tbv.buffer[0].iov_base + poff;
                         } else {
