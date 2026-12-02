@@ -2420,6 +2420,24 @@ int segjerase_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchan
     //** Make the segment section name
     snprintf(seggrp, bufsize, "segment-" XIDT, id);
 
+    //** Release anything from a previous load so deserializing an already loaded segment doesn't leak.
+    //** This is done before the monitor object below is possibly recreated so the child is ungrouped from the right one.
+    if (seg->header.name != NULL) {
+        tbx_free(seg->header.name);
+        seg->header.name = NULL;
+    }
+    if (s->child_seg != NULL) {
+        tbx_mon_object_t old_cmo;
+        tbx_monitor_object_fill(&old_cmo, MON_INDEX_SEG, segment_id(s->child_seg));
+        tbx_monitor_obj_ungroup(&(seg->header.mo), &old_cmo);
+        tbx_obj_put(&s->child_seg->obj);
+        s->child_seg = NULL;
+    }
+    if (s->plan != NULL) {
+        et_destroy_plan(s->plan);
+        s->plan = NULL;
+    }
+
     if (id != seg->header.id) {
         tbx_monitor_obj_destroy(&(seg->header.mo));
         tbx_monitor_object_fill(&(seg->header.mo), MON_INDEX_SEG, id);
@@ -2444,6 +2462,7 @@ int segjerase_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchan
 
     s->child_seg = load_segment(seg->ess, id, exp);
     if (s->child_seg == NULL) {
+        tbx_monitor_obj_ungroup(&(seg->header.mo), &cmo);  //** Destroy only ungroups when there's a child so undo the reference here
         return(-2);
     }
 
