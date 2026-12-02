@@ -389,6 +389,11 @@ gop_op_status_t segjerase_inspect_full_func(void *arg, int id)
     ex_off_t nbytes, bufsize, boff, base_offset;
     tbx_tbuf_t tbuf_read, tbuf;
     char stripe_msg[4][2048], *stripe_msg_label[4];
+
+    //** Snapshot of the diagnostic/recovery state at the start of a batch so a retry reprocesses it from the same state
+    int badmap_brute_start[s->n_devs], badmap_last_start[s->n_devs], bm_brute_used_start, last_bad_start;
+    int stripe_used_start[4], stripe_start_error_start[4], stripe_error_start[4];
+    char stripe_msg_start[4][2048];
     char *buffer, *ptr[s->n_devs], parity[s->n_parity_devs*s->chunk_size];
     char *eptr[s->n_devs], *pwork[s->n_parity_devs], *stripe_magic, *check_magic;
     char empty_magic[JE_MAGIC_SIZE];
@@ -440,6 +445,8 @@ gop_op_status_t segjerase_inspect_full_func(void *arg, int id)
 
     for (i=0; i < s->n_parity_devs; i++) pwork[i] = &(parity[i*s->chunk_size]);
     memset(badmap_last, 0, sizeof(int)*s->n_devs);
+    memset(badmap, 0, sizeof(int)*s->n_devs);  //** The diag code can compare it before any stripe sets it
+    memset(badmap_brute, 0, sizeof(int)*s->n_devs);
 
     repair_errors = 0;
     bad_count = 0;
@@ -469,6 +476,14 @@ gop_op_status_t segjerase_inspect_full_func(void *arg, int id)
         erasure_errors_start = erasure_errors;
         unrecoverable_count_start = unrecoverable_count;
         n_empty_start = n_empty;
+        bm_brute_used_start = bm_brute_used;
+        last_bad_start = last_bad;
+        memcpy(badmap_brute_start, badmap_brute, sizeof(badmap_brute_start));
+        memcpy(badmap_last_start, badmap_last, sizeof(badmap_last_start));
+        memcpy(stripe_used_start, stripe_used, sizeof(stripe_used_start));
+        memcpy(stripe_start_error_start, stripe_start_error, sizeof(stripe_start_error_start));
+        memcpy(stripe_error_start, stripe_error, sizeof(stripe_error_start));
+        memcpy(stripe_msg_start, stripe_msg, sizeof(stripe_msg_start));
 retry:
         dtt = apr_time_now();
         ex_read.offset = base_offset + (ex_off_t)stripe*s->stripe_size_with_magic;
@@ -507,6 +522,7 @@ retry:
         }
         for (i=0; i<nstripes; i++) {  //** Now check everything
             magic_used = 0;
+            tmp = bad_count;  //** Set before the empty stripe check since it can jump straight to the diag code at next:
             boff = (ex_off_t)i*s->stripe_size_with_magic;
 
             for (k=0; k < s->n_devs; k++) {
@@ -557,6 +573,7 @@ retry:
                     if (magic_count[index] == s->n_devs) { //** Completely empty stripe so skip to the next loop
                         used = 0;
                         n_empty++;
+                        stripe_error[0] = 0;  //** Counted as empty not bad so don't leak the flag into the next bad stripe's diag
                         goto next;
                     }
                 }
@@ -564,7 +581,6 @@ retry:
 
             if (magic_used > 1) log_printf(5, "n_magic=%d stripe=%d\n", magic_used, stripe+i);
             skip = 0;
-            tmp = bad_count;
             used = 0;
 
             if (((good_magic == 0) && (magic_count[index] != s->n_devs)) || (magic_count[index] < s->n_data_devs)) {
@@ -577,11 +593,20 @@ retry:
                     }
                     apr_sleep(apr_time_from_sec(10));  //** Sleep just a bit to hopefully let things settle
 
-                    //** Roll back the counters since the whole batch gets reprocessed
+                    //** Roll back the counters and diag state since the whole batch gets reprocessed
+                    //** NOTE: Anything already printed for this batch will be printed again after the RETRY line
                     bad_count = bad_count_start;
                     erasure_errors = erasure_errors_start;
                     unrecoverable_count = unrecoverable_count_start;
                     n_empty = n_empty_start;
+                    bm_brute_used = bm_brute_used_start;
+                    last_bad = last_bad_start;
+                    memcpy(badmap_brute, badmap_brute_start, sizeof(badmap_brute_start));
+                    memcpy(badmap_last, badmap_last_start, sizeof(badmap_last_start));
+                    memcpy(stripe_used, stripe_used_start, sizeof(stripe_used_start));
+                    memcpy(stripe_start_error, stripe_start_error_start, sizeof(stripe_start_error_start));
+                    memcpy(stripe_error, stripe_error_start, sizeof(stripe_error_start));
+                    memcpy(stripe_msg, stripe_msg_start, sizeof(stripe_msg_start));
                     goto retry;
                 }
                 unrecoverable_count++;
@@ -1276,8 +1301,6 @@ gop_op_generic_t *segjerase_clone(lio_segment_t *seg, data_attr_t *da, lio_segme
     ex_off_t nbytes;
     int use_existing = (*clone_seg != NULL) ? 1 : 0;
 
-    tbx_type_malloc(cop, segjerase_clone_t, 1);
-
     //** Make the base segment
     if (use_existing == 0) *clone_seg = segment_jerasure_create(seg->ess);
     clone = *clone_seg;
@@ -1314,6 +1337,9 @@ gop_op_generic_t *segjerase_clone(lio_segment_t *seg, data_attr_t *da, lio_segme
         if (seg->header.name != NULL) clone->header.name = tbx_stk_strdup(seg->header.name);
     }
 
+    //** Only allocate this once nothing above can fail so it isn't leaked.
+    //** NOTE: On failure *clone_seg is left for the caller to destroy (plan and child_seg are NULL so that's safe)
+    tbx_type_malloc(cop, segjerase_clone_t, 1);
     cop->sseg = seg;
     cop->dseg = clone;
     //** Jerase doesn't manage any data.  The child does so clone it
@@ -1433,7 +1459,7 @@ tryagain:  //** We first try allowing blacklisting to proceed as normal and then
     if (sw->rw_hints == NULL) {
         match = (loop == 0) ? s->n_parity_devs : 0;
     } else {
-        log_printf(5, "rw_hints->lun_max_blacklist=%d loop=%d\n", rw_hints->lun_max_blacklist, loop);
+        log_printf(5, "rw_hints->lun_max_blacklist=%d loop=%d\n", sw->rw_hints->lun_max_blacklist, loop);
 
         if (loop == 0) {
             match = (sw->rw_hints->lun_max_blacklist > s->n_parity_devs) ? s->n_parity_devs : sw->rw_hints->lun_max_blacklist;
@@ -1855,7 +1881,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
     if (sw->rw_hints == NULL) {
         k = (loop == 0) ? s->n_parity_devs : 0;
     } else {
-        log_printf(0, "rw_hints->lun_max_blacklist=%d loop=%d\n", rw_hints->lun_max_blacklist, loop);
+        log_printf(0, "rw_hints->lun_max_blacklist=%d loop=%d\n", sw->rw_hints->lun_max_blacklist, loop);
 
         if (loop == 0) {
             k = (sw->rw_hints->lun_max_blacklist > s->n_parity_devs) ? s->n_parity_devs : sw->rw_hints->lun_max_blacklist;
@@ -2410,6 +2436,13 @@ int segjerase_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchan
     s->w = tbx_inip_get_integer(fd, seggrp, "w", -1);
     s->max_parity = tbx_inip_get_integer(fd, seggrp, "max_parity", 16*1024*1024);
     s->chunk_size = tbx_inip_get_integer(fd, seggrp, "chunk_size", 16*1024);
+
+    //** Sanity check the geometry.  A 0 data_size would cause a divide by zero on the 1st I/O
+    if ((s->n_data_devs <= 0) || (s->n_parity_devs <= 0) || (s->chunk_size <= 0)) {
+        log_printf(0, "seg=" XIDT " Invalid geometry! n_data_devs=%d n_parity_devs=%d chunk_size=%d\n", segment_id(seg),s->n_data_devs, s->n_parity_devs, s->chunk_size);
+        return(-8);
+    }
+
     s->stripe_size = s->chunk_size * s->n_devs;
     s->data_size = s->chunk_size * s->n_data_devs;
     s->parity_size = s->chunk_size * s->n_parity_devs;
