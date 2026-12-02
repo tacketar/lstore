@@ -4266,8 +4266,13 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
             cop->iov_single.len = -1;
         }
 
+        //** Background flushes can skip if a full flush is already running since the dirty thread comes back around.
+        //** A durable flush can't: the running flush may already have scanned past pages dirtied before this call,
+        //** and pages dirtied behind it aren't picked up until the next flush, so waiting for it isn't enough
+        //** either.  Do our own pass instead.  Pages the other flush is holding are skipped by
+        //** cache_dirty_pages_get() but it's on the flush stack ahead of us, so flush_wait() covers them.
         segment_lock(cop->seg);
-        if (s->full_flush_in_progress) {
+        if ((s->full_flush_in_progress) && (cop->durable == 0)) {
             s->flushing_count--;
             segment_unlock(cop->seg);
             tbx_monitor_obj_message(&(cop->seg->header.mo), "cache_flush_range_gop full_flush_in_progress. Kicking out");
