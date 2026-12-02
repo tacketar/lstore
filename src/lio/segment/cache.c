@@ -974,7 +974,7 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
     ex_tbx_iovec_t ex_iov, lo_ex_iov, hi_ex_iov;
     dio_tbuf_t tdio;
     tbx_tbuf_t dbuf, lo_tb, hi_tb;
-    ex_off_t lo_page, hi_page, total_len, lo_start, hi_start, curr_size, grow;
+    ex_off_t lo_page, hi_page, total_len, lo_start, hi_start, curr_size, grow, new_last;
     gop_op_generic_t *gop, *gop2;
 
     tdio.page_size = s->page_size;
@@ -993,17 +993,30 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
 
     //** Grow things if needed
     if (rw_mode == CACHE_WRITE) {
+        new_last = -1;
         segment_lock(seg);
         grow = hi+1;
         if ((s->total_size < grow) || ((s->child_last_page + s->page_size) < grow)) {
             grow = hi + 1;
             if (s->total_size < grow) s->total_size = grow;
-            s->child_last_page = (s->total_size-1) / s->page_size;
-            s->child_last_page *= s->page_size;
+            new_last = (s->total_size-1) / s->page_size;
+            new_last *= s->page_size;
             gop_sync_exec(lio_segment_truncate(s->child_seg, da, s->total_size, s->c->timeout));
             if (s->recovery_seg) gop_sync_exec(lio_segment_truncate(s->recovery_seg, da, s->total_size, s->c->timeout));
         }
         segment_unlock(seg);
+
+        //** Only advertise the new pages once the child has them.  Otherwise a truncate checking the child's size
+        //** in between could set child_last_page below pages we're about to write, and they'd get zero-filled
+        //** when loaded later.  Changing child_last_page needs both locks, in order, so we can't do it above
+        //** without holding the global cache lock across the child truncate.
+        if (new_last >= 0) {
+            cache_lock(s->c);
+            segment_lock(seg);
+            if (new_last > s->child_last_page) s->child_last_page = new_last;
+            segment_unlock(seg);
+            cache_unlock(s->c);
+        }
     }
 
     if (rw_mode == CACHE_READ) {  //** Performing a read operation
@@ -1596,7 +1609,9 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
 
         cache_lock(s->c);
         if ((rw_mode != CACHE_READ) && (last_page > s->child_last_page)) {
+            segment_lock(seg);  //** Changing child_last_page needs both locks
             s->child_last_page = last_page;
+            segment_unlock(seg);
              s->last_page_buffer_offset = s->child_last_page;
              _safe_page_copy(seg, cio->page[cio->n_iov-1].p, 1, s->last_page_buffer,cio->page[cio->n_iov-1].p->curr_data->ptr, s->page_size);
         }
@@ -1746,7 +1761,7 @@ gop_op_status_t cache_advise_fn(void *arg, int id)
     cache_advise_op_t *ca = (cache_advise_op_t *)arg;
     lio_segment_t *seg = ca->seg;
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
-    ex_off_t lo_row, hi_row, *poff, coff, poff2, io_size;
+    ex_off_t lo_row, hi_row, *poff, coff, poff2, io_size, new_last;
     lio_cache_page_t *p, *p2, *np;
     tbx_sl_iter_t it;
     int err, max_pages;
@@ -1778,8 +1793,9 @@ gop_op_status_t cache_advise_fn(void *arg, int id)
     if (segment_size(s->child_seg) < segment_size(seg)) {
         cache_lock(s->c);
         segment_lock(seg);
-        s->child_last_page = (s->total_size-1) / s->page_size;
-        s->child_last_page *= s->page_size;
+        new_last = (s->total_size-1) / s->page_size;
+        new_last *= s->page_size;
+        if (new_last > s->child_last_page) s->child_last_page = new_last;  //** Growing so never lower it
         gop_sync_exec(lio_segment_truncate(s->child_seg, s->c->da, s->total_size, s->c->timeout));
         if (s->recovery_seg) gop_sync_exec(lio_segment_truncate(s->recovery_seg, s->c->da, s->total_size, s->c->timeout));
         cache_unlock(s->c);
@@ -4896,14 +4912,18 @@ gop_op_status_t segcache_truncate_func(void *arg, int id)
         recovery_seg_put(rseg);
     }
 
+    //** The child's size is checked with the cache lock held so a page write that finishes and raises
+    //** child_last_page can't land between checking the size and setting it here.
     cache_lock(s->c);
     old_size = segment_size(s->child_seg);
+    segment_lock(cop->seg);  //** Changing child_last_page needs both locks
     if (old_size > 0) {
         s->child_last_page = (old_size-1) / s->page_size;
         s->child_last_page *= s->page_size;
     } else {
         s->child_last_page = -1;
     }
+    segment_unlock(cop->seg);
     cache_unlock(s->c);
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_SEGMENT_TRUNCATE].finished);
