@@ -91,6 +91,7 @@ typedef struct {
     ex_off_t bufsize;
     int inspect_mode;
     int timeout;
+    lio_segment_t *rseg;  //** Reference to the recovery log taken when the op was made
 } cache_inspect_t;
 
 typedef struct {
@@ -110,6 +111,7 @@ typedef struct {
     int timeout;
     int flush_stat_index;
     int durable;     //** Flush only: caller needs all data written before the call on disk
+    lio_segment_t *rseg;  //** recovery_read/write only: Reference to the recovery log or NULL
 } cache_rw_op_t;
 
 typedef struct {
@@ -140,6 +142,7 @@ typedef struct {
     lio_segment_t *dseg;
     gop_op_generic_t *gop;
     gop_op_generic_t *recovery_gop;
+    lio_segment_t *rseg;  //** Reference to the recovery log being cloned or NULL
 } cache_clone_t;
 
 #define DIO_PRIORITY_MAX ((ex_off_t)(1)<<40)
@@ -152,6 +155,65 @@ gop_op_status_t cache_rw_func(void *arg, int id);
 int _cache_ppages_flush(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t hi);
 
 int cache_direct_pages_merge(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, dio_range_lock_t *rng, ex_off_t *lo_hole, ex_off_t *hi_hole, tbx_tbuf_t *buf, ex_off_t bpos_start, int *dirty_interior);
+
+//*******************************************************************************
+// Recovery log references
+//
+//  cache_recovery_repair() drops s->recovery_seg and its reference under the
+//  segment lock.  Anyone using the log after dropping that lock needs their own
+//  reference, from recovery_seg_get(), or it could be freed out from under them.
+//  Release it with recovery_seg_put() without the segment lock held since
+//  dropping the last reference destroys the log.  Code that only uses the log
+//  while holding the segment lock can use s->recovery_seg directly.
+//*******************************************************************************
+
+//** NOTE: Assumes the segment lock is held
+static lio_segment_t *_recovery_seg_get(lio_cache_segment_t *s)
+{
+    if (s->recovery_seg) tbx_obj_get(&(s->recovery_seg->obj));
+    return(s->recovery_seg);
+}
+
+static lio_segment_t *recovery_seg_get(lio_segment_t *seg)
+{
+    lio_segment_t *rseg;
+
+    segment_lock(seg);
+    rseg = _recovery_seg_get((lio_cache_segment_t *)seg->priv);
+    segment_unlock(seg);
+
+    return(rseg);
+}
+
+static void recovery_seg_put(lio_segment_t *rseg)
+{
+    if (rseg) tbx_obj_put(&(rseg->obj));
+}
+
+//** Free functions for ops that can hold a recovery log reference
+static void cache_rw_op_free(void *arg)
+{
+    cache_rw_op_t *cop = (cache_rw_op_t *)arg;
+
+    recovery_seg_put(cop->rseg);
+    tbx_free(cop);
+}
+
+static void cache_inspect_free(void *arg)
+{
+    cache_inspect_t *ci = (cache_inspect_t *)arg;
+
+    recovery_seg_put(ci->rseg);
+    tbx_free(ci);
+}
+
+static void cache_clone_free(void *arg)
+{
+    cache_clone_t *cop = (cache_clone_t *)arg;
+
+    recovery_seg_put(cop->rseg);
+    tbx_free(cop);
+}
 
 
 //*******************************************************************************
@@ -647,7 +709,7 @@ gop_op_status_t recovery_read_func(void *arg, int id)
     lio_segment_hint_add(&h, segment_id(seg), &bypass_mode);
 
     //** Do the recovery read
-    status = gop_sync_exec_status(segment_read(s->recovery_seg, cop->da, &h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
+    status = gop_sync_exec_status(segment_read(cop->rseg, cop->da, &h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_CHILD_READ_OP].finished);
     TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_CHILD_READ_PAGES].finished, cop->n_iov);
@@ -723,13 +785,12 @@ gop_op_generic_t *recovery_read(lio_segment_t *seg, data_attr_t *da, lio_segment
     cop->nbytes = nbytes;
 
     //** check if we have a recovery log, if not just return the child read op
-    segment_lock(seg);
-    if ((s->recovery_seg == NULL) || (bypass_mode == 1)) {
-        gop = gop_tp_op_new(s->tpc_unlimited, s->qname, normal_read_func, (void *)cop, tbx_free, 1);
+    if (bypass_mode == 0) cop->rseg = recovery_seg_get(seg);
+    if (cop->rseg == NULL) {
+        gop = gop_tp_op_new(s->tpc_unlimited, s->qname, normal_read_func, (void *)cop, cache_rw_op_free, 1);
     } else {
-        gop = gop_tp_op_new(s->tpc_unlimited, s->qname, recovery_read_func, (void *)cop, tbx_free, 1);
+        gop = gop_tp_op_new(s->tpc_unlimited, s->qname, recovery_read_func, (void *)cop, cache_rw_op_free, 1);
     }
-    segment_unlock(seg);
 
     return(gop);
 }
@@ -783,7 +844,7 @@ gop_op_status_t recovery_write_func(void *arg, int id)
     } else {
         h.log_write_update = 1;
     }
-    status = gop_sync_exec_status(segment_write(s->recovery_seg, cop->da, &h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
+    status = gop_sync_exec_status(segment_write(cop->rseg, cop->da, &h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_CHILD_WRITE_OP].finished);
     TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_CHILD_WRITE_PAGES].finished, cop->n_iov);
@@ -822,6 +883,9 @@ gop_op_status_t rlog_create(cache_rw_op_t *cop)
     } else {
         status = gop_success_status;
     }
+
+    //** Give the op its own reference for recovery_write_func()
+    if ((status.op_status == OP_STATE_SUCCESS) && (cop->rseg == NULL)) cop->rseg = _recovery_seg_get(s);
     segment_unlock(seg);
 
     return(status);
@@ -888,13 +952,12 @@ gop_op_generic_t *recovery_write(lio_segment_t *seg, data_attr_t *da, lio_segmen
     cop->timeout = timeout;
     cop->nbytes = nbytes;
 
-    segment_lock(seg);
-    if (s->recovery_seg) {
-        gop = gop_tp_op_new(s->tpc_unlimited, s->qname, recovery_write_func, (void *)cop, tbx_free, 1);
+    cop->rseg = recovery_seg_get(seg);
+    if (cop->rseg) {
+        gop = gop_tp_op_new(s->tpc_unlimited, s->qname, recovery_write_func, (void *)cop, cache_rw_op_free, 1);
     } else {
-        gop = gop_tp_op_new(s->tpc_unlimited, s->qname, normal_write_func, (void *)cop, tbx_free, 1);
+        gop = gop_tp_op_new(s->tpc_unlimited, s->qname, normal_write_func, (void *)cop, cache_rw_op_free, 1);
     }
-    segment_unlock(seg);
 
     return(gop);
 }
@@ -4142,6 +4205,7 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
     lio_cache_range_t *curr, *r;
     int progress, full_flush, wait_pending;
     int mode, err, rerr;
+    lio_segment_t *rseg;
     ex_off_t lo, hi, hi_got, pp_lo, pp_hi;
     ex_off_t dtt, dtp;
     double dt;
@@ -4302,12 +4366,10 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
     }
 
     //** Do a recovery flush as well
-    segment_lock(cop->seg);
-    if (s->recovery_seg) {
-        segment_unlock(cop->seg);
-        rerr = gop_sync_exec(segment_flush(s->recovery_seg, cop->da, cop->iov_single.offset, cop->hi, cop->timeout));
-    } else {
-        segment_unlock(cop->seg);
+    rseg = recovery_seg_get(cop->seg);
+    if (rseg) {
+        rerr = gop_sync_exec(segment_flush(rseg, cop->da, cop->iov_single.offset, cop->hi, cop->timeout));
+        recovery_seg_put(rseg);
     }
 
     //** Wait for underlying flushed to complete
@@ -4565,7 +4627,7 @@ gop_op_status_t cache_recovery_repair(cache_inspect_t *ci)
     again = 1;
 retry:
     //**Smash the log into the base but don't destroy the log
-    status = gop_sync_exec_status(lio_slog_merge_with_base_gop(s->recovery_seg, ci->da, ci->bufsize, buffer, 0, ci->timeout));
+    status = gop_sync_exec_status(lio_slog_merge_with_base_gop(ci->rseg, ci->da, ci->bufsize, buffer, 0, ci->timeout));
     if (status.op_status == OP_STATE_FAILURE) { //** Got an error
         //** Do a slow copy instead
         //** 1st clone myself without the recovery log.  This used to NULL s->recovery_seg around the clone, which let a
@@ -4583,14 +4645,14 @@ retry:
         if (status.op_status == OP_STATE_FAILURE) { //** That failed so try and repair the underlying log
             rargs = *ci->args;
             rargs.log_skip_base = 1;
-            status = gop_sync_exec_status(segment_inspect(s->recovery_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, &rargs, ci->timeout));
+            status = gop_sync_exec_status(segment_inspect(ci->rseg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, &rargs, ci->timeout));
             if (status.op_status == OP_STATE_SUCCESS) { //** That worked so try again
                 if (again) {
                     info_printf(ci->fd, 1, XIDT ": Recovery inspect was successful. So try merging log with base.\n", segment_id(ci->seg));
                     again = 0;
                     goto retry;
                 } else {
-                    info_printf(ci->fd, 1, XIDT ": ERROR with recovery log:" XIDT "\n", segment_id(ci->seg), segment_id(s->recovery_seg));
+                    info_printf(ci->fd, 1, XIDT ": ERROR with recovery log:" XIDT "\n", segment_id(ci->seg), segment_id(ci->rseg));
                     status = gop_failure_status;
                     goto done;
                 }
@@ -4615,8 +4677,11 @@ retry:
             old_child = s->child_seg;
             s->child_seg = ds->child_seg;
             ds->child_seg = NULL;
-            rseg = s->recovery_seg;
-            s->recovery_seg = NULL;
+            rseg = NULL;
+            if (s->recovery_seg == ci->rseg) {  //** Drop the segment's reference to the log we merged
+                rseg = s->recovery_seg;
+                s->recovery_seg = NULL;
+            }
             segment_unlock(ci->seg);
 
             tbx_obj_put(&dseg->obj);
@@ -4681,7 +4746,7 @@ gop_op_status_t cache_inspect_func(void *arg, int id)
         memset(&rargs, 0, sizeof(rargs));
         if (ci->args) rargs = *ci->args;
         rargs.log_skip_base = 1;
-        gop1 = segment_inspect(s->recovery_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, &rargs, ci->timeout); gop_opque_add(q, gop1);
+        gop1 = segment_inspect(ci->rseg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, &rargs, ci->timeout); gop_opque_add(q, gop1);
         gop2 = segment_inspect(s->child_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, ci->args, ci->timeout); gop_opque_add(q, gop2);
         opque_waitall(q);
 
@@ -4696,8 +4761,8 @@ gop_op_status_t cache_inspect_func(void *arg, int id)
         memset(&rargs, 0, sizeof(rargs));
         if (ci->args) rargs = *ci->args;
         rargs.log_skip_base = 1;
-        status = gop_sync_exec_status(segment_inspect(s->recovery_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, &rargs, ci->timeout));
-log_printf(0, "RLOG: psid=" XIDT " rsid=" XIDT " inspect rlog status.op_status=%d\n", segment_id(ci->seg), segment_id(s->recovery_seg), status.op_status); tbx_log_flush();
+        status = gop_sync_exec_status(segment_inspect(ci->rseg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, &rargs, ci->timeout));
+log_printf(0, "RLOG: psid=" XIDT " rsid=" XIDT " inspect rlog status.op_status=%d\n", segment_id(ci->seg), segment_id(ci->rseg), status.op_status); tbx_log_flush();
 //gop_sync_exec(gop1);
 
         //** We expect hard errors in the base which should be handled in the recovery_seg so don't probe it for hard errors
@@ -4705,14 +4770,14 @@ log_printf(0, "RLOG: psid=" XIDT " rsid=" XIDT " inspect rlog status.op_status=%
             gs = gop_sync_exec_status(segment_inspect(s->child_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, ci->args, ci->timeout));
             status.error_code += gs.error_code;
             if (gs.op_status == OP_STATE_FAILURE) status.op_status = OP_STATE_FAILURE;
-log_printf(0, "RLOG: psid=" XIDT " rsid=" XIDT " inspect child gs.op_status=%d\n", segment_id(ci->seg), segment_id(s->recovery_seg), gs.op_status); tbx_log_flush();
+log_printf(0, "RLOG: psid=" XIDT " rsid=" XIDT " inspect child gs.op_status=%d\n", segment_id(ci->seg), segment_id(ci->rseg), gs.op_status); tbx_log_flush();
         }
         break;
     case (INSPECT_WRITE_ERRORS):
         memset(&rargs, 0, sizeof(rargs));
         if (ci->args) rargs = *ci->args;
         rargs.log_skip_base = 1;
-        gop1 = segment_inspect(s->recovery_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, &rargs, ci->timeout); gop_opque_add(q, gop1);
+        gop1 = segment_inspect(ci->rseg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, &rargs, ci->timeout); gop_opque_add(q, gop1);
         gop2 = segment_inspect(s->child_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, ci->args, ci->timeout); gop_opque_add(q, gop2);
         opque_waitall(q);
 
@@ -4737,20 +4802,24 @@ gop_op_generic_t *segcache_inspect(lio_segment_t *seg, data_attr_t *da, tbx_log_
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     lio_ex3_inspect_command_t cmd = mode & INSPECT_COMMAND_BITS;
     cache_inspect_t *ci;
+    lio_segment_t *rseg;
+
+    rseg = recovery_seg_get(seg);  //** The inspect op keeps this reference until it's freed
 
     if ((cmd != INSPECT_SOFT_ERRORS) && (cmd != INSPECT_HARD_ERRORS) && (cmd != INSPECT_WRITE_ERRORS)) {
         info_printf(fd, 1, XIDT ":MAP: Cache segment maps to child " XIDT "\n", segment_id(seg), segment_id(s->child_seg));
-        if (s->recovery_seg) { info_printf(fd, 1, XIDT ":MAP: Cache segment maps to recovery child " XIDT "\n", segment_id(seg), segment_id(s->recovery_seg)); }
+        if (rseg) { info_printf(fd, 1, XIDT ":MAP: Cache segment maps to recovery child " XIDT "\n", segment_id(seg), segment_id(rseg)); }
         info_printf(fd, 1, XIDT ": segment information: cache used_size=" XIDT "\n", segment_id(seg), segment_size(seg));
 
         //** Check the file size first
         if (segment_size(s->child_seg) < segment_size(seg)) {
             info_printf(fd, 1, XIDT ": ERROR Cache segment size(" XOT ") > child segment size(" XOT ")!\n", segment_id(seg), segment_size(seg), segment_size(s->child_seg));
+            recovery_seg_put(rseg);
             return(gop_dummy(gop_failure_status));
         }
     }
 
-    if (s->recovery_seg) {
+    if (rseg) {
         tbx_type_malloc_clear(ci, cache_inspect_t, 1);
         ci->seg = seg;
         ci->da = da;
@@ -4759,8 +4828,9 @@ gop_op_generic_t *segcache_inspect(lio_segment_t *seg, data_attr_t *da, tbx_log_
         ci->bufsize = bufsize;
         ci->args = args;
         ci->timeout = timeout;
+        ci->rseg = rseg;
 
-        return(gop_tp_op_new(s->tpc_unlimited, NULL, cache_inspect_func, (void *)ci, tbx_free, 1));
+        return(gop_tp_op_new(s->tpc_unlimited, NULL, cache_inspect_func, (void *)ci, cache_inspect_free, 1));
     }
 
     return(segment_inspect(s->child_seg, da, fd, mode, bufsize, args, timeout));
@@ -4774,6 +4844,7 @@ gop_op_status_t segcache_truncate_func(void *arg, int id)
 {
     lio_cache_truncate_op_t *cop = (lio_cache_truncate_op_t *)arg;
     lio_cache_segment_t *s = (lio_cache_segment_t *)cop->seg->priv;
+    lio_segment_t *rseg;
     ex_off_t old_size;
     int err1, err2, err3;
     gop_op_status_t status;
@@ -4818,13 +4889,11 @@ gop_op_status_t segcache_truncate_func(void *arg, int id)
     err2 = gop_sync_exec(lio_segment_truncate(s->child_seg, cop->da, cop->new_size, cop->timeout));
 
     //** And also the recovery log
-    segment_lock(cop->seg);
-    if (s->recovery_seg) {
-        segment_unlock(cop->seg);
-        err3 = gop_sync_exec(lio_segment_truncate(s->recovery_seg, cop->da, cop->new_size, cop->timeout));
+    rseg = recovery_seg_get(cop->seg);
+    if (rseg) {
+        err3 = gop_sync_exec(lio_segment_truncate(rseg, cop->da, cop->new_size, cop->timeout));
         if (err3 != OP_STATE_SUCCESS) err2 = OP_STATE_FAILURE;
-    } else {
-        segment_unlock(cop->seg);
+        recovery_seg_put(rseg);
     }
 
     cache_lock(s->c);
@@ -4957,16 +5026,13 @@ static gop_op_generic_t *_segcache_clone(lio_segment_t *seg, data_attr_t *da, li
     cop->dseg = clone;
     cop->gop = segment_clone(ss->child_seg, da, &(sd->child_seg), mode, arg, timeout);
 
-    segment_lock(seg);
-    if ((with_recovery) && (ss->recovery_seg)) {   //** Check if we also need to clone the recovery log
-        segment_unlock(seg);
-        cop->recovery_gop = segment_clone(ss->recovery_seg, da, &(sd->recovery_seg), mode, arg, timeout);
-    } else {
-        segment_unlock(seg);
-    }
+    //** Check if we also need to clone the recovery log.  The recovery clone runs later so hold a reference
+    //** to the log until the op is freed.
+    if (with_recovery) cop->rseg = recovery_seg_get(seg);
+    if (cop->rseg) cop->recovery_gop = segment_clone(cop->rseg, da, &(sd->recovery_seg), mode, arg, timeout);
 
     log_printf(5, "child_clone gid=%d\n", gop_id(cop->gop));
-    return(gop_tp_op_new(ss->tpc_unlimited, NULL, segcache_clone_func, (void *)cop, tbx_free, 1));
+    return(gop_tp_op_new(ss->tpc_unlimited, NULL, segcache_clone_func, (void *)cop, cache_clone_free, 1));
 }
 
 
@@ -5079,8 +5145,7 @@ int segcache_serialize_text(lio_segment_t *seg, lio_exnode_exchange_t *exp)
     segment_lock(seg);
     child_seg = s->child_seg;
     tbx_obj_get(&child_seg->obj);
-    recovery_seg = s->recovery_seg;
-    if (recovery_seg) tbx_obj_get(&recovery_seg->obj);
+    recovery_seg = _recovery_seg_get(s);
     segment_unlock(seg);
 
     segbuf[0] = 0;
@@ -5123,7 +5188,7 @@ int segcache_serialize_text(lio_segment_t *seg, lio_exnode_exchange_t *exp)
         exnode_exchange_append(exp, recovery_exp);
         lio_exnode_exchange_destroy(recovery_exp);
 
-        tbx_obj_put(&recovery_seg->obj);
+        recovery_seg_put(recovery_seg);
     }
 
     exnode_exchange_append_text(exp, segbuf);
