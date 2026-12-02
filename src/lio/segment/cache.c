@@ -750,9 +750,17 @@ gop_op_status_t recovery_write_func(void *arg, int id)
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     lio_segment_rw_hints_t *h;
     lio_segment_rw_hints_t my_hint;
-    int direct_io, log_write_mode;
+    int direct_io, log_write_mode, relax_lock;
     gop_op_status_t status;
     ex_off_t dt;
+
+    //** Only a Direct I/O WRITE range lock needs to be relaxed to a WRITE_HOLD while we block on the child.
+    //** Flushes come through here holding a READ range lock on pio_execing.  Readers already coexist with that
+    //** so there's nothing to relax, and "restoring" it via dio_range_hold2write_lock() would turn it into a
+    //** WRITE lock that waits on dio_execing.  That deadlocks against a Direct I/O write sitting in its own
+    //** hold2write waiting for this flush to leave pio_execing.
+    //** NOTE: "r" is owned by the thread that issued this op so probing rw_mode outside the lock is safe.
+    relax_lock = ((cop->r != NULL) && (cop->r->rw_mode == CACHE_WRITE)) ? 1 : 0;
 
     //** Make the new hint and set things up
     memset(&my_hint, 0, sizeof(my_hint));
@@ -767,9 +775,9 @@ gop_op_status_t recovery_write_func(void *arg, int id)
     dt = apr_time_now();
 
     //** Try and write to the base, i.e. child segment
-    dio_range_write2hold_lock(seg, cop->r);
+    if (relax_lock) dio_range_write2hold_lock(seg, cop->r);
     status = gop_sync_exec_status(segment_write(s->child_seg, cop->da, h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
-    dio_range_hold2write_lock(seg, cop->r);
+    if (relax_lock) dio_range_hold2write_lock(seg, cop->r);
     if ((status.op_status == OP_STATE_FAILURE) || (status.error_code > 2)) {
         h->log_write_update = 0;
     } else {
