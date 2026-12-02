@@ -198,7 +198,6 @@ struct lio_cache_segment_t {
     char *ppages_buffer;
     char *last_page_buffer;
     int direct_io;
-    int skip_serializing;
     int dirty_flush_in_progress;
     int cache_check_in_progress;
     int full_flush_in_progress;

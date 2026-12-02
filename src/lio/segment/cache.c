@@ -4539,8 +4539,15 @@ int lio_cache_stats_get_print(lio_cache_stats_get_t *cs, char *buffer, int *used
 }
 
 
+static gop_op_generic_t *_segcache_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_t **clone_seg, int mode, void *arg, int timeout, int with_recovery);
+
 //***********************************************************************
 // cache_recovery_repair - Does the full repair when a recovery log exists
+//
+//  NOTE: This still assumes nothing else is doing I/O on the segment, which
+//     is how the inspect tools use it.  A write that lands during the slow
+//     copy wouldn't make it into the new child, and an op that already
+//     picked up the old child could still be using it when it's released.
 //***********************************************************************
 
 gop_op_status_t cache_recovery_repair(cache_inspect_t *ci)
@@ -4551,7 +4558,7 @@ gop_op_status_t cache_recovery_repair(cache_inspect_t *ci)
     lio_inspect_args_t rargs;
     char *buffer;
     int again;
-    lio_segment_t *dseg, *rseg;
+    lio_segment_t *dseg, *rseg, *old_child;
 
     tbx_type_malloc(buffer, char, ci->bufsize);  //** Make the buffer
 
@@ -4561,10 +4568,11 @@ retry:
     status = gop_sync_exec_status(lio_slog_merge_with_base_gop(s->recovery_seg, ci->da, ci->bufsize, buffer, 0, ci->timeout));
     if (status.op_status == OP_STATE_FAILURE) { //** Got an error
         //** Do a slow copy instead
-        //** 1st clone myself
-        rseg = s->recovery_seg; s->recovery_seg = NULL;  //** Remove the recovery for the clone
-        status = gop_sync_exec_status(segment_clone(ci->seg, ci->da, &dseg, CLONE_STRUCTURE, NULL, ci->timeout));
-        s->recovery_seg = rseg;  //** And put it back
+        //** 1st clone myself without the recovery log.  This used to NULL s->recovery_seg around the clone, which let a
+        //** failing write in that window create a second log that then got overwritten, and let a concurrent
+        //** serialize leave the log out of the exnode.
+        dseg = NULL;  //** A non-NULL dseg means clone into an existing segment
+        status = gop_sync_exec_status(_segcache_clone(ci->seg, ci->da, &dseg, CLONE_STRUCTURE, NULL, ci->timeout, 0));
         if (status.op_status == OP_STATE_FAILURE) {
             info_printf(ci->fd, 1, XIDT ": ERROR cloning to perform a slow copy!\n", segment_id(ci->seg));
             goto done;
@@ -4600,14 +4608,20 @@ retry:
             }
 
             //** We need to copy over the child segment only.  We're just going to let the original child and recovery log expire naturally
+            //** Swap them under the lock so anyone reading them with it held, like serialize, sees a consistent pair.
+            //** The old references are dropped after unlocking since that can destroy them.
             ds = (lio_cache_segment_t *)dseg->priv;
-            tbx_obj_put(&s->child_seg->obj);
+            segment_lock(ci->seg);
+            old_child = s->child_seg;
             s->child_seg = ds->child_seg;
             ds->child_seg = NULL;
-            tbx_obj_put(&dseg->obj);
-
-            tbx_obj_put(&s->recovery_seg->obj);
+            rseg = s->recovery_seg;
             s->recovery_seg = NULL;
+            segment_unlock(ci->seg);
+
+            tbx_obj_put(&dseg->obj);
+            tbx_obj_put(&old_child->obj);
+            if (rseg) tbx_obj_put(&rseg->obj);
             info_printf(ci->fd, 1, XIDT ":MAP: Cache segment remaps from slow copy to child " XIDT "\n", segment_id(ci->seg), segment_id(s->child_seg));
         }
 
@@ -4902,6 +4916,17 @@ int segcache_signature(lio_segment_t *seg, char *buffer, int *used, int bufsize)
 
 gop_op_generic_t *segcache_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_t **clone_seg, int mode, void *arg, int timeout)
 {
+    return(_segcache_clone(seg, da, clone_seg, mode, arg, timeout, 1));
+}
+
+//***********************************************************************
+// _segcache_clone - Does the clone.  If with_recovery is 0 the recovery log
+//     isn't cloned.  cache_recovery_repair() needs that, and getting it this
+//     way avoids changing s->recovery_seg underneath everyone else.
+//***********************************************************************
+
+static gop_op_generic_t *_segcache_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_t **clone_seg, int mode, void *arg, int timeout, int with_recovery)
+{
     lio_segment_t *clone;
     lio_cache_segment_t *ss, *sd;
     cache_clone_t *cop;
@@ -4933,7 +4958,7 @@ gop_op_generic_t *segcache_clone(lio_segment_t *seg, data_attr_t *da, lio_segmen
     cop->gop = segment_clone(ss->child_seg, da, &(sd->child_seg), mode, arg, timeout);
 
     segment_lock(seg);
-    if (ss->recovery_seg) {   //** Check if we also need to clone the recovery log
+    if ((with_recovery) && (ss->recovery_seg)) {   //** Check if we also need to clone the recovery log
         segment_unlock(seg);
         cop->recovery_gop = segment_clone(ss->recovery_seg, da, &(sd->recovery_seg), mode, arg, timeout);
     } else {
@@ -5013,6 +5038,23 @@ gop_op_generic_t *segcache_tool(lio_segment_t *seg, data_attr_t *da, ex_id_t sid
 }
 
 //***********************************************************************
+// Recursion guard for serializing a recovery log.  The log's base is the cache
+// segment itself, so serializing the log calls back into
+// segcache_serialize_text() for the same segment on the same thread, and that
+// inner call has to skip it.  The guard is per thread: a flag in the segment
+// also made a concurrent serialize from another thread skip the cache section.
+// It's a list kept on the stack to handle nesting.
+//***********************************************************************
+
+typedef struct cache_serialize_guard_s cache_serialize_guard_t;
+struct cache_serialize_guard_s {
+    lio_segment_t *seg;
+    cache_serialize_guard_t *prev;
+};
+
+static _Thread_local cache_serialize_guard_t *cache_serialize_guard_top = NULL;
+
+//***********************************************************************
 // segcache_serialize_text -Convert the segment to a text based format
 //***********************************************************************
 
@@ -5024,8 +5066,22 @@ int segcache_serialize_text(lio_segment_t *seg, lio_exnode_exchange_t *exp)
     char *etext;
     int sused;
     lio_exnode_exchange_t *child_exp, *recovery_exp;
+    lio_segment_t *child_seg, *recovery_seg;
+    cache_serialize_guard_t guard, *g;
 
-    if (s->skip_serializing == 1) return(0);
+    //** Skip it if this is our recovery log serializing its base.  The outer call writes the cache section.
+    for (g = cache_serialize_guard_top; g != NULL; g = g->prev) {
+        if (g->seg == seg) return(0);
+    }
+
+    //** Snapshot the child and recovery log with references under the lock.  This way we get a consistent pair and
+    //** a concurrent cache_recovery_repair() swapping them out can't free them while we're using them.
+    segment_lock(seg);
+    child_seg = s->child_seg;
+    tbx_obj_get(&child_seg->obj);
+    recovery_seg = s->recovery_seg;
+    if (recovery_seg) tbx_obj_get(&recovery_seg->obj);
+    segment_unlock(seg);
 
     segbuf[0] = 0;
 
@@ -5044,29 +5100,35 @@ int segcache_serialize_text(lio_segment_t *seg, lio_exnode_exchange_t *exp)
     tbx_append_printf(segbuf, &sused, bufsize, "used_size=" XOT "\n", s->total_size);
 
     //** And the child segment link
-    tbx_append_printf(segbuf, &sused, bufsize, "segment=" XIDT "\n", segment_id(s->child_seg));
+    tbx_append_printf(segbuf, &sused, bufsize, "segment=" XIDT "\n", segment_id(child_seg));
 
     //** Serialize the child as well
     child_exp = lio_exnode_exchange_create(EX_TEXT);
-    segment_serialize(s->child_seg, child_exp);
+    segment_serialize(child_seg, child_exp);
 
     //** And merge everything together
     exnode_exchange_append(exp, child_exp);
     lio_exnode_exchange_destroy(child_exp);
 
     //** Serialize the recovery log
-    if (s->recovery_seg) {
-        s->skip_serializing = 1;
+    if (recovery_seg) {
+        guard.seg = seg;
+        guard.prev = cache_serialize_guard_top;
+        cache_serialize_guard_top = &guard;
         recovery_exp = lio_exnode_exchange_create(EX_TEXT);
-        segment_serialize(s->recovery_seg, recovery_exp);
-        s->skip_serializing = 0;
+        segment_serialize(recovery_seg, recovery_exp);
+        cache_serialize_guard_top = guard.prev;
 
         //** And merge everything together
         exnode_exchange_append(exp, recovery_exp);
         lio_exnode_exchange_destroy(recovery_exp);
+
+        tbx_obj_put(&recovery_seg->obj);
     }
 
     exnode_exchange_append_text(exp, segbuf);
+
+    tbx_obj_put(&child_seg->obj);
 
     return(0);
 }
