@@ -220,6 +220,18 @@ void _amp_free_page_push(lio_cache_t *c, lio_cache_page_t *p)
     lio_cache_amp_t *cp = (lio_cache_amp_t *)c->fn.priv;
     lio_cache_segment_t *s = (lio_cache_segment_t *)p->seg->priv;
     lio_page_amp_t *lp;
+    int i;
+
+    //** A page only holds both buffers while a flush has a handle on the old one, and by now nobody has a handle.
+    //** If both are still here the non-current one was orphaned by a copy-on-write.  Free it and give its
+    //** space back to the COW overflow budget so it isn't carried into the page's next use.
+    if (p->data[0].ptr && p->data[1].ptr) {
+        i = (p->current_index + 1) % 2;
+        tbx_free(p->data[i].ptr);
+        p->data[i].ptr = NULL;
+        c->write_temp_overflow_used -= s->page_size;
+        log_printf(1, "seg=" XIDT " p->offset=" XOT " freed orphaned COW buffer used=" XOT "\n", segment_id(p->seg), p->offset, c->write_temp_overflow_used);
+    }
 
     p->offset = s->page_size;
     p->curr_data = &(p->data[0]);
