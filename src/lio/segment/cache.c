@@ -748,9 +748,8 @@ gop_op_status_t recovery_write_func(void *arg, int id)
     cache_rw_op_t *cop = (cache_rw_op_t *)arg;
     lio_segment_t *seg = cop->seg;
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
-    lio_segment_rw_hints_t *h;
-    lio_segment_rw_hints_t my_hint;
-    int direct_io, log_write_mode, relax_lock;
+    lio_segment_rw_hints_t h;
+    int relax_lock;
     gop_op_status_t status;
     ex_off_t dt;
 
@@ -762,12 +761,12 @@ gop_op_status_t recovery_write_func(void *arg, int id)
     //** NOTE: "r" is owned by the thread that issued this op so probing rw_mode outside the lock is safe.
     relax_lock = ((cop->r != NULL) && (cop->r->rw_mode == CACHE_WRITE)) ? 1 : 0;
 
-    //** Make the new hint and set things up
-    memset(&my_hint, 0, sizeof(my_hint));
-    h = (cop->rw_hints) ? cop->rw_hints : &my_hint;
-    log_write_mode = h->log_write_update;
-    direct_io = h->direct_io;
-    h->direct_io = 1;
+    //** Make a private copy of the hints to tweak.  The caller's hints can be shared by concurrent ops
+    //** so modifying them in place lets one write pick up another's log_write_update and skip
+    //** adding its log transaction.
+    memset(&h, 0, sizeof(h));
+    if (cop->rw_hints) h = *cop->rw_hints;
+    h.direct_io = 1;
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_CHILD_WRITE_OP].submitted);
     TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_CHILD_WRITE_PAGES].submitted, cop->n_iov);
@@ -776,17 +775,14 @@ gop_op_status_t recovery_write_func(void *arg, int id)
 
     //** Try and write to the base, i.e. child segment
     if (relax_lock) dio_range_write2hold_lock(seg, cop->r);
-    status = gop_sync_exec_status(segment_write(s->child_seg, cop->da, h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
+    status = gop_sync_exec_status(segment_write(s->child_seg, cop->da, &h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
     if (relax_lock) dio_range_hold2write_lock(seg, cop->r);
     if ((status.op_status == OP_STATE_FAILURE) || (status.error_code > 2)) {
-        h->log_write_update = 0;
+        h.log_write_update = 0;
     } else {
-        h->log_write_update = 1;
+        h.log_write_update = 1;
     }
-    status = gop_sync_exec_status(segment_write(s->recovery_seg, cop->da, h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
-
-    h->direct_io = direct_io;  //** Restore the hints
-    h->log_write_update = log_write_mode;
+    status = gop_sync_exec_status(segment_write(s->recovery_seg, cop->da, &h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_CHILD_WRITE_OP].finished);
     TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_CHILD_WRITE_PAGES].finished, cop->n_iov);
