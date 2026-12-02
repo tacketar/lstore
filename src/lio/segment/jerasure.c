@@ -793,7 +793,7 @@ gop_op_status_t segjerase_inspect_scan(segjerase_inspect_t *si)
     ex_off_t fsize, off, lo, hi;
     int maxstripes, curr_stripe, i, j, moff, magic_stripe, n_iov, start_stripe, stripe, total_stripes, n_empty;
     char *magic, empty_magic[JE_MAGIC_SIZE];
-    int start_bad, do_fix, err, bad_count, empty, bufsize;
+    int start_bad, do_fix, err, bad_count, empty, bufsize, read_failed;
     tbx_iovec_t *iov;
     ex_tbx_iovec_t *ex_iov;
     tbx_tbuf_t tbuf;
@@ -834,15 +834,22 @@ gop_op_status_t segjerase_inspect_scan(segjerase_inspect_t *si)
             info_printf(si->fd, 1, XIDT ": checking stripes: (%d, %d)\n", segment_id(si->seg), start_stripe, start_stripe+curr_stripe-1);
 
             log_printf(0, "i=%d n_iov=%d size=%d\n", i, n_iov, n_iov*JE_MAGIC_SIZE);
-            tbx_tbuf_vec(&tbuf, n_iov*JE_MAGIC_SIZE, n_iov, iov);
-            gop_sync_exec(segment_read(s->child_seg, si->da, NULL, n_iov, ex_iov, &tbuf, 0, si->timeout));
+            read_failed = 0;
+            if (n_iov > 0) {
+                memset(magic, 0, n_iov*JE_MAGIC_SIZE);  //** Don't let a failed or partial read reuse the last batch's magics
+                tbx_tbuf_vec(&tbuf, n_iov*JE_MAGIC_SIZE, n_iov, iov);
+                if (gop_sync_exec(segment_read(s->child_seg, si->da, NULL, n_iov, ex_iov, &tbuf, 0, si->timeout)) != OP_STATE_SUCCESS) {
+                    read_failed = 1;  //** Can't trust the magics so flag every stripe in the batch as bad
+                    info_printf(si->fd, 1, XIDT ": ERROR reading the magic for stripes (%d, %d).  Flagging them all as bad.\n", segment_id(si->seg), start_stripe, start_stripe+curr_stripe-1);
+                }
+            }
 
             //** Check for errors and fire off repairs
             moff = 0;
             start_bad = -1;
             for (i=0; i<curr_stripe; i++) {
-                err = 0;
-                for (j=1; j < s->n_devs; j++) {
+                err = read_failed;
+                for (j=1; (err == 0) && (j < s->n_devs); j++) {
                     if (memcmp(&(magic[moff]), &(magic[moff+j*JE_MAGIC_SIZE]), JE_MAGIC_SIZE) != 0) {
                         err = 1;
                         break;
@@ -1324,7 +1331,7 @@ gop_op_status_t segjerase_read_func(void *arg, int id)
     int magic_count[s->n_devs], data_ok, match, index;
     int magic_devs[s->n_devs*s->n_devs];
     int badmap[s->n_devs], badmap_brute[s->n_devs], bm_brute_used;
-    int soft_error, hard_error, do_recover, paranoid_mode;
+    int soft_error, hard_error, do_recover, paranoid_mode, null_page;
     char **straddle_buffer, *straddle_ptr;
     ex_off_t *straddle_offset;
     int straddle_size, straddle_used, straddle_count;
@@ -1590,10 +1597,26 @@ tryagain:  //** We first try allowing blacklisting to proceed as normal and then
             for (j=0; j<nstripes; j++) {
                 tbv.nbytes = s->data_size;
                 tbx_tbuf_next(sw->buffer, boff, &tbv);
+
+                //** Check for error pages (NULL iov_base).  We can't read into them so the stripe is read into a scratch
+                //** buffer via the straddle path below.  The copy back skips NULL pages.  The caller still needs to know.
+                null_page = 0;
+                for (k=0; k<tbv.n_iov; k++) {
+                    if (tbv.buffer[k].iov_base == NULL) {
+                        null_page = 1;
+                        break;
+                    }
+                }
+                if (null_page) {
+                    status.op_status = OP_STATE_FAILURE;
+                    log_printf(0, "seg=" XIDT " ERROR NULL page in read buffer! off=" XOT " delta_stripe=%d\n", segment_id(sw->seg), lo, j);
+                    if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "ERROR: jerasure:segjerase_read_func NULL page in read buffer! seg=" XIDT " off=" XOT " delta_stripe=%d\n", segment_id(sw->seg), lo, j);
+                }
+
                 quick = 1;
-                if ((tbv.n_iov != 1) || ((int)tbv.nbytes < s->data_size)) {
+                if ((tbv.n_iov != 1) || ((int)tbv.nbytes < s->data_size) || (null_page == 1)) {
                     quick = 0;
-                    log_printf(0, "OOPS n_iov=%d nbytes=%d boff=" XOT " iov=%d\n", tbv.n_iov, (int)tbv.nbytes, boff, i);
+                    log_printf(0, "OOPS n_iov=%d nbytes=%d boff=" XOT " iov=%d null_page=%d\n", tbv.n_iov, (int)tbv.nbytes, boff, i, null_page);
                     straddle_used++;
                     if (straddle_used >= straddle_size) {
                         straddle_size = 2*straddle_size + 10;
