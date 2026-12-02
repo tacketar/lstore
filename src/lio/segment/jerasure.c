@@ -1821,7 +1821,7 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
     gop_op_status_t status, op_status;
     ex_off_t lo, boff, poff, len, parity_len, plen, parity_used, curr_bytes;
     int i, j, k, n_iov, nstripes, curr_stripe, pstripe, iov_start, quick;
-    int soft_error, hard_error, null_page;
+    int soft_error, hard_error, null_page, null_error;
     char **straddle_buffer, *straddle_ptr;
     ex_off_t *straddle_offset;
     int straddle_size, straddle_used;
@@ -1881,6 +1881,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
     status = gop_success_status;
     soft_error = 0;
     hard_error = 0;
+    null_error = 0;  //** Error pages from the caller.  Tracked separately since retrying won't help.
 
     straddle_buffer = NULL;
     straddle_offset = NULL;
@@ -2009,7 +2010,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
 	                        ptr[pstripe + k] = straddle_ptr + poff;
                         }
                     } else { //** Got an error page
-                        hard_error = 1;
+                        null_error = 1;  //** Not hard_error since the page will still be NULL on a retry
                         status.op_status = OP_STATE_FAILURE;  //** The stripe is written blank so the caller needs to know
                         empty = &(parity[parity_len + (ex_off_t)k*s->chunk_size]);   //** This points to an unused part of the buffer
                         memset(empty, 0, s->chunk_size);
@@ -2083,6 +2084,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
     gop_opque_free(q, OP_DESTROY);
 
     //** See if we need to retry because of a hard error or an almost hard_error (soft_error=2)
+    //** NOTE: null_error (error pages from the caller) doesn't trigger a retry since it would just fail again
     if (((soft_error > 1) || (hard_error > 0)) && (loop < s->retry_max)) {
         log_printf(5, "sid=" XIDT " RETRY Looks like we failed to write with blacklisting enabled so trying again wait=" TT "us\n", segment_id(sw->seg), s->retry_wait);
         if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "HARD_ERROR: sid=" XIDT " RETRY Looks like we failed to write with blacklisting enabled so trying again\n", segment_id(sw->seg));
@@ -2106,12 +2108,12 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
         tbx_free(rw_hints);
     }
 
-    if ((soft_error+hard_error) > 0) {
+    if ((soft_error+hard_error+null_error) > 0) {
         segment_lock(sw->seg);
         s->write_errors = 1;
         s->paranoid_check = 1;
         if (soft_error > 0) s->soft_errors++;
-        if (hard_error > 0) s->hard_errors++;
+        if ((hard_error > 0) || (null_error > 0)) s->hard_errors++;
         segment_unlock(sw->seg);
     }
 
