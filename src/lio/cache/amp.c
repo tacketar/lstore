@@ -715,10 +715,10 @@ gop_op_status_t amp_prefetch_fn(void *arg, int id)
     //** Update the stats
     offset = nloaded * s->page_size;
     log_printf(15, "seg=" XIDT " additional system read bytes=" XOT "\n", segment_id(ap->seg), offset);
-    segment_lock(seg);
+    apr_thread_mutex_lock(s->stats_lock);
     s->stats.system.read_count++;
     s->stats.system.read_bytes += offset;
-    segment_unlock(seg);
+    apr_thread_mutex_unlock(s->stats_lock);
 
     //** Update the count
     cache_lock(s->c);

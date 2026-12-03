@@ -1114,10 +1114,10 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
         if (_dio_read_merge(&tdio) > 0) status = gop_failure_status;
 
         //** Update the stats
-        segment_lock(seg);
+        apr_thread_mutex_lock(s->stats_lock);
         s->stats.direct.read_count++;
         s->stats.direct.read_bytes += len;
-        segment_unlock(seg);
+        apr_thread_mutex_unlock(s->stats_lock);
     } else { //Got a write operation
         //** Need to preload the partial pages
         gop = gop2 = NULL;
@@ -1195,10 +1195,10 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
         }
 
         //** Update the stats
-        segment_lock(seg);
+        apr_thread_mutex_lock(s->stats_lock);
         s->stats.direct.write_count++;
         s->stats.direct.write_bytes += len;
-        segment_unlock(seg);
+        apr_thread_mutex_unlock(s->stats_lock);
     }
 fail:
     return((status.op_status == OP_STATE_SUCCESS) ? 0 : 1);
@@ -4319,26 +4319,29 @@ gop_op_status_t cache_rw_func(void *arg, int id)
     }
     if (cache_missed != cache_missed_table) tbx_free(cache_missed);
 
+    //** Update the size if needed
+    if (cop->rw_mode == CACHE_WRITE) {
+        segment_lock(seg);
+        if (s->total_size < new_size) s->total_size = new_size;
+        segment_unlock(seg);
+    }
+
     //** Update the counters
-    segment_lock(seg);
+    apr_thread_mutex_lock(s->stats_lock);
     if (cop->rw_mode == CACHE_READ) {
         s->stats.user.read_count++;
         s->stats.user.read_bytes += ngot;
     } else {
         s->stats.user.write_count++;
         s->stats.user.write_bytes += ngot;
-
-        //** Update the size if needed
-        if ((s->total_size < new_size) && (cop->rw_mode == CACHE_WRITE)) s->total_size = new_size;
     }
     s->stats.hit_bytes += hit_bytes;
     s->stats.miss_bytes += total_bytes - hit_bytes;
     s->stats.hit_time += hit_time;
     s->stats.miss_time += miss_time;
+    apr_thread_mutex_unlock(s->stats_lock);
 
-    log_printf(15, "END size=" XOT " tb_err=%d\n", s->total_size, tb_err);
-
-    segment_unlock(seg);
+    log_printf(15, "END new_size=" XOT " tb_err=%d\n", new_size, tb_err);
 
     if (tb_err > 0) {  //** We got some tbuf erros which mean hte underlying cache pages were bad
         TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].errors);
@@ -4756,16 +4759,18 @@ lio_cache_stats_get_t segment_lio_cache_stats_get(lio_segment_t *seg)
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     lio_cache_stats_get_t cs;
 
-    segment_lock(seg);
+    apr_thread_mutex_lock(s->stats_lock);
     cs = s->stats;
-    segment_unlock(seg);
+    apr_thread_mutex_unlock(s->stats_lock);
 
     return(cs);
 }
 
 //***********************************************************************
-// lio_cache_stats_get - Returns the overal cache stats
-//   Returns the number of skipped segments due to locking
+// lio_cache_stats_get - Returns the overall cache stats
+//   Every segment is counted.  The return value used to be the number of
+//   segments skipped because their lock was busy.  Nothing is skipped now,
+//   since the stats have their own lock, so it's always 0.
 //***********************************************************************
 
 int lio_cache_stats_get(lio_cache_t *c, lio_cache_stats_get_t *cs)
@@ -4785,39 +4790,38 @@ int lio_cache_stats_get(lio_cache_t *c, lio_cache_stats_get_t *cs)
         tbx_list_next(&it, (tbx_list_key_t **)&sid2, (tbx_list_data_t **)&seg2);
 
         if (seg2 != NULL) {
-            if (apr_thread_mutex_trylock(seg2->lock) == APR_SUCCESS) {
-                s = (lio_cache_segment_t *)seg2->priv;
-                cs->system.read_count += s->stats.system.read_count;
-                cs->system.write_count += s->stats.system.write_count;
-                cs->system.read_bytes += s->stats.system.read_bytes;
-                cs->system.write_bytes += s->stats.system.write_bytes;
+            //** Only the stats lock is needed.  It's never held for long, unlike the segment lock which can be
+            //** held across I/O, so waiting on it here with the cache lock held doesn't stall the cache.
+            s = (lio_cache_segment_t *)seg2->priv;
+            apr_thread_mutex_lock(s->stats_lock);
+            cs->system.read_count += s->stats.system.read_count;
+            cs->system.write_count += s->stats.system.write_count;
+            cs->system.read_bytes += s->stats.system.read_bytes;
+            cs->system.write_bytes += s->stats.system.write_bytes;
 
-                cs->user.read_count += s->stats.user.read_count;
-                cs->user.write_count += s->stats.user.write_count;
-                cs->user.read_bytes += s->stats.user.read_bytes;
-                cs->user.write_bytes += s->stats.user.write_bytes;
+            cs->user.read_count += s->stats.user.read_count;
+            cs->user.write_count += s->stats.user.write_count;
+            cs->user.read_bytes += s->stats.user.read_bytes;
+            cs->user.write_bytes += s->stats.user.write_bytes;
 
-                cs->direct.read_count += s->stats.direct.read_count;
-                cs->direct.write_count += s->stats.direct.write_count;
-                cs->direct.read_bytes += s->stats.direct.read_bytes;
-                cs->direct.write_bytes += s->stats.direct.write_bytes;
+            cs->direct.read_count += s->stats.direct.read_count;
+            cs->direct.write_count += s->stats.direct.write_count;
+            cs->direct.read_bytes += s->stats.direct.read_bytes;
+            cs->direct.write_bytes += s->stats.direct.write_bytes;
 
-                cs->hit_time += s->stats.hit_time;
-                cs->miss_time += s->stats.miss_time;
-                cs->hit_bytes += s->stats.hit_bytes;
-                cs->miss_bytes += s->stats.miss_bytes;
-                cs->unused_bytes += s->stats.unused_bytes;
-                segment_unlock(seg2);
-            } else {
-                n++;
-            }
+            cs->hit_time += s->stats.hit_time;
+            cs->miss_time += s->stats.miss_time;
+            cs->hit_bytes += s->stats.hit_bytes;
+            cs->miss_bytes += s->stats.miss_bytes;
+            cs->unused_bytes += s->stats.unused_bytes;
+            apr_thread_mutex_unlock(s->stats_lock);
         }
 
     }
 
     cache_unlock(c);
 
-    return(n);
+    return(0);
 }
 
 //***********************************************************************
@@ -5884,6 +5888,7 @@ finished:
     if (s->dio_execing) tbx_stack_free(s->dio_execing, 0);
     if (s->pio_execing) tbx_stack_free(s->pio_execing, 0);
 
+    apr_thread_mutex_destroy(s->stats_lock);
     apr_thread_mutex_destroy(seg->lock);
     apr_thread_cond_destroy(seg->cond);
     tbx_apr_pool_destroy(seg->mpool);
@@ -5918,6 +5923,7 @@ lio_segment_t *segment_cache_create(void *arg)
     assert_result(tbx_apr_pool_create(&(seg->mpool), NULL), APR_SUCCESS);
     apr_thread_mutex_create(&(seg->lock), APR_THREAD_MUTEX_DEFAULT, seg->mpool);
     apr_thread_cond_create(&(seg->cond), seg->mpool);
+    apr_thread_mutex_create(&(s->stats_lock), APR_THREAD_MUTEX_DEFAULT, seg->mpool);
 
     generate_ex_id(&(seg->header.id));
     seg->header.type = SEGMENT_TYPE_CACHE;

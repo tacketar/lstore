@@ -216,6 +216,8 @@ struct lio_cache_segment_t {
                                   //** locks held.  Reading it needs either.  Only truncate may lower it.
     ex_off_t total_size;
     lio_cache_stats_get_t stats;
+    apr_thread_mutex_t *stats_lock;  //** Protects stats.  Nothing else is locked while it's held, so it can be taken
+                                     //** under any other lock.  lio_cache_stats_get() takes it under the cache lock.
 };
 
 struct lio_data_page_t {
