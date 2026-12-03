@@ -142,6 +142,9 @@ typedef struct {
     gop_op_generic_t *gop;
     gop_op_generic_t *recovery_gop;
     lio_segment_t *rseg;  //** Reference to the recovery log being cloned or NULL
+    data_attr_t *da;
+    int mode;
+    int timeout;
 } cache_clone_t;
 
 #define DIO_PRIORITY_MAX ((ex_off_t)(1)<<40)
@@ -5278,7 +5281,35 @@ gop_op_generic_t *segcache_truncate(lio_segment_t *seg, data_attr_t *da, ex_off_
 gop_op_status_t segcache_clone_func(void *arg, int id)
 {
     cache_clone_t *cop = (cache_clone_t *)arg;
+    lio_cache_segment_t *ss = (lio_cache_segment_t *)cop->sseg->priv;
+    lio_cache_segment_t *sd = (lio_cache_segment_t *)cop->dseg->priv;
     gop_op_status_t status;
+    ex_off_t ssize, csize;
+
+    //** A data clone copies what the child has, so get the dirty pages down to it first.  Otherwise they're left
+    //** out of the copy, and if the file grew in the cache the size check below fails the clone.
+    if (cop->mode != CLONE_STRUCTURE) {
+        status = gop_sync_exec_status(segment_flush(cop->sseg, cop->da, 0, -1, cop->timeout));
+        if (status.op_status != OP_STATE_SUCCESS) {
+            log_printf(0, "seg=" XIDT " ERROR flushing before the clone failed\n", segment_id(cop->sseg));
+            return(gop_failure_status);  //** cache_clone_free() frees the ops that didn't run
+        }
+
+        ssize = segment_size(cop->sseg);
+        csize = segment_size(ss->child_seg);
+        if (csize < ssize) {
+            log_printf(0, XIDT ": ERROR Cache segment size(" XOT ") > child segment size(" XOT ") after flushing!\n", segment_id(cop->sseg), ssize, csize);
+            return(gop_failure_status);
+        }
+
+        //** Pick up the size as of the flush.  It may have grown since the op was made.
+        segment_lock(cop->sseg);
+        ssize = ss->total_size;
+        segment_unlock(cop->sseg);
+        segment_lock(cop->dseg);
+        sd->total_size = ssize;
+        segment_unlock(cop->dseg);
+    }
 
     //** Clone the child segment.  The sync exec frees the op.
     status = gop_sync_exec_status(cop->gop);
@@ -5336,8 +5367,8 @@ static gop_op_generic_t *_segcache_clone(lio_segment_t *seg, data_attr_t *da, li
 
     ss = (lio_cache_segment_t *)seg->priv;
 
-    //** Sanity check the child first
-    if (segment_size(ss->child_seg) < segment_size(seg)) {
+    //** Sanity check the child first.  A data clone does this when it runs, after flushing the dirty pages.
+    if ((mode == CLONE_STRUCTURE) && (segment_size(ss->child_seg) < segment_size(seg))) {
         log_printf(0, XIDT ": ERROR Cache segment size(" XOT ") > child segment size(" XOT ")!\n", segment_id(seg), segment_size(seg), segment_size(ss->child_seg));
         return(gop_dummy(gop_failure_status));
     }
@@ -5357,6 +5388,9 @@ static gop_op_generic_t *_segcache_clone(lio_segment_t *seg, data_attr_t *da, li
     tbx_type_malloc_clear(cop, cache_clone_t, 1);
     cop->sseg = seg;
     cop->dseg = clone;
+    cop->da = da;
+    cop->mode = mode;
+    cop->timeout = timeout;
     cop->gop = segment_clone(ss->child_seg, da, &(sd->child_seg), mode, arg, timeout);
 
     //** Check if we also need to clone the recovery log.  The recovery clone runs later so hold a reference
