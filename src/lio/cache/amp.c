@@ -622,7 +622,7 @@ gop_op_status_t amp_prefetch_fn(void *arg, int id)
     lio_amp_page_stream_t *ps;
     ex_off_t offset, *poff, trigger_offset, nbytes;
     tbx_sl_iter_t it;
-    int n_pages, i, nloaded, pending_read;
+    int n_pages, i, pending_read;
     dio_range_lock_t drng;
 
     nbytes = ap->hi + s->page_size - ap->lo;
@@ -631,7 +631,6 @@ gop_op_status_t amp_prefetch_fn(void *arg, int id)
     log_printf(_amp_logging, "seg=" XIDT " initial lo=" XOT " hi=" XOT " trigger=" XOT " start_trigger=%d start_prefetch=%d\n", segment_id(ap->seg), ap->lo, ap->hi, trigger_offset, ap->start_trigger, ap->start_prefetch);
 
     pending_read = 0;
-    nloaded = 0;
     offset = ap->lo;
     while (offset <= ap->hi) {
         n_pages = CACHE_MAX_PAGES_RETURNED;
@@ -672,7 +671,6 @@ gop_op_status_t amp_prefetch_fn(void *arg, int id)
             cache_unlock(s->c);
         } else {  //** Process the pages just loaded
             cache_lock(s->c);
-            nloaded += n_pages;
             for (i=0; i<n_pages; i++) {
                 if (page[i].p->access_pending[CACHE_READ] > 1) pending_read++;
 
@@ -712,13 +710,7 @@ gop_op_status_t amp_prefetch_fn(void *arg, int id)
 
 
 
-    //** Update the stats
-    offset = nloaded * s->page_size;
-    log_printf(15, "seg=" XIDT " additional system read bytes=" XOT "\n", segment_id(ap->seg), offset);
-    apr_thread_mutex_lock(s->stats_lock);
-    s->stats.system.read_count++;
-    s->stats.system.read_bytes += offset;
-    apr_thread_mutex_unlock(s->stats_lock);
+    //** The pages loaded are counted in the system stats by cache_rw_pages()
 
     //** Update the count
     cache_lock(s->c);

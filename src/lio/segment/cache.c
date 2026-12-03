@@ -1744,6 +1744,16 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
     //** And final clean up
     gop_opque_free(q, OP_DESTROY);
 
+    //** Count what moved between the cache and the child.  These are the "system" stats: the cache's own I/O, as
+    //** opposed to the "user" I/O callers asked for.  Every page load, prefetches included, and every flush comes
+    //** through here, so nothing else counts them.  Failed I/O is counted too since it was still sent.
+    apr_thread_mutex_lock(s->stats_lock);
+    s->stats.system.read_count += cc.read_count;
+    s->stats.system.read_bytes += cc.read_bytes;
+    s->stats.system.write_count += cc.write_count;
+    s->stats.system.write_bytes += cc.write_bytes;
+    apr_thread_mutex_unlock(s->stats_lock);
+
     log_printf(15, "END error_count=%d blank_count=%d rw_mode=%d\n", error_count, blank_count, rw_mode);
     return(error_count);
 }
