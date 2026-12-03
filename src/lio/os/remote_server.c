@@ -935,7 +935,7 @@ void osrs_remove_regex_object_cb(void *arg, gop_mq_task_t *task)
     if (n < 0)  goto fail;
     bpos += n;
 
-    if ((bpos+len) > fsize) goto fail;
+    if ((len < 0) || ((bpos+len) > fsize)) goto fail;
     tbx_type_malloc(spin.key, char, len+1);
     memcpy(spin.key, &(buffer[bpos]), len);
     spin.key[len] = 0;
@@ -2226,7 +2226,7 @@ void osrs_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
     if (n < 0)  goto fail;
     bpos += n;
 
-    if ((bpos+len) > fsize) goto fail;
+    if ((len < 0) || ((bpos+len) > fsize)) goto fail;
     tbx_type_malloc(spin.key, char, len+1);
     memcpy(spin.key, &(buffer[bpos]), len);
     spin.key[len] = 0;
@@ -2275,7 +2275,7 @@ void osrs_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
         if (n < 0)  goto fail;
         bpos += n;
 
-        if ((bpos+len) > fsize) goto fail;
+        if ((len < 0) || ((bpos+len) > fsize)) goto fail;
         tbx_type_malloc(key[i], char, len+1);
         memcpy(key[i], &(buffer[bpos]), len);
         key[i][len] = 0;
@@ -2285,16 +2285,18 @@ void osrs_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
         if (n < 0)  goto fail;
         bpos += n;
 
+        //** A size of -1 removes the attribute and no value bytes follow.  Only skip over bytes that are there.
+        //** Adding the -1 used to back up a byte, so the next key's length was misread as -1 and the copy aborted.
         v_size[i] = len;
         if ((len > 0) && ((bpos+len) > fsize)) goto fail;
         if (len > 0) {
             tbx_type_malloc(val[i], char, len+1);
             memcpy(val[i], &(buffer[bpos]), len);
             val[i][len] = 0;
+            bpos += len;
         } else {
             val[i] = NULL;
         }
-        bpos += len;
         log_printf(15, "i=%d key=%s val=%s bpos=%d\n", i, key[i], val[i], bpos);
     }
 
@@ -2946,7 +2948,7 @@ void osrs_object_iter_alist_cb(void *arg, gop_mq_task_t *task)
         if (n < 0)  goto fail;
         bpos += n;
 
-        if ((bpos+len) > fsize) goto fail;
+        if ((len < 0) || ((bpos+len) > fsize)) goto fail;
         tbx_type_malloc(key[i], char, len+1);
         memcpy(key[i], &(buffer[bpos]), len);
         key[i][len] = 0;
