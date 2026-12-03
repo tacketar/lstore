@@ -1213,7 +1213,7 @@ gop_op_status_t cache_direct_rw_func(void *arg, int id)
     gop_op_status_t status;
     int i, err, tb_err;
     dio_range_lock_t drng;
-    ex_off_t dt, nbytes;
+    ex_off_t dt, nbytes, bpos;
     TBX_STATS_CODE(int stat_index;)
     TBX_STATS_CODE(stat_index = (cop->rw_mode == CACHE_READ) ? CACHE_OP_SLOT_DIRECT_READ_OP : CACHE_OP_SLOT_DIRECT_WRITE_OP; )
 
@@ -1226,11 +1226,13 @@ gop_op_status_t cache_direct_rw_func(void *arg, int id)
     TBX_STATS_ADD(s->c->stats.op_stats.op[stat_index+1].submitted, nbytes);
 
     tb_err = err = 0;
+    bpos = cop->boff;  //** Each iov's data follows the previous one's in the buffer, same as cache_rw_func()
     for (i=0; i<cop->n_iov; i++) {
         dio_range_lock_set(&drng, cop->rw_mode, cop->iov[i].offset, cop->iov[i].offset+cop->iov[i].len-1, s->dio_execing, s->page_size);
         dio_range_lock(seg, &drng);
-        err += cache_direct_rw_op(seg, cop->da, cop->rw_hints, cop->rw_mode, cop->iov[i].offset, cop->iov[i].offset+cop->iov[i].len-1, cop->iov[i].len, cop->boff, cop->buf, &tb_err, &drng);
+        err += cache_direct_rw_op(seg, cop->da, cop->rw_hints, cop->rw_mode, cop->iov[i].offset, cop->iov[i].offset+cop->iov[i].len-1, cop->iov[i].len, bpos, cop->buf, &tb_err, &drng);
         dio_range_unlock(seg, &drng);
+        bpos += cop->iov[i].len;
     }
 
     TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].finished);
@@ -1708,8 +1710,10 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
             segment_lock(seg);  //** Changing child_last_page needs both locks
             s->child_last_page = last_page;
             segment_unlock(seg);
-             s->last_page_buffer_offset = s->child_last_page;
-             _safe_page_copy(seg, cio->page[cio->n_iov-1].p, 1, s->last_page_buffer,cio->page[cio->n_iov-1].p->curr_data->ptr, s->page_size);
+            //** Copy the buffer we just wrote, which is what the child has.  After a copy-on-write curr_data is the
+            //** writer's new buffer, which it changes without the cache lock.
+            s->last_page_buffer_offset = s->child_last_page;
+            _safe_page_copy(seg, cio->page[cio->n_iov-1].p, 1, s->last_page_buffer, cio->page[cio->n_iov-1].data->ptr, s->page_size);
         }
         for (j=0; j<cio->n_iov; j++) {
             if ((cio->page[j].p->bit_fields & C_EMPTY) > 0) {
@@ -2920,6 +2924,14 @@ int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, 
                 if (skip_mode == 0) {
                     if (!p->curr_data->ptr) { //** Got a NULL page so see if we need to fetch it
                         _cache_fix_null_page(s->c, p, s->page_size);
+
+                        //** The new buffer doesn't hold the page's data yet.  Flag it empty like a new page so other
+                        //** readers and writers wait until it does.  Writers don't exclude each other, so without this
+                        //** another one could write into it during the reload below and be overwritten by it, or still be
+                        //** writing when a failed reload frees the buffer.  cache_rw_pages() clears it once the reload is
+                        //** done, and our write release clears it otherwise.
+                        p->bit_fields |= C_EMPTY;
+
                         if (full_page_overlap(p->offset, s->page_size, lo, hi) == 0) {
                             if (s->child_last_page >= p->offset) {  //** Only load the page if not a write beyond the current EOF
                                 log_printf(15, "NULL_PAGE seg=" XIDT " adding page for reading p->offset=" XOT " current child_last_page=" XOT "\n", segment_id(seg), p->offset, s->child_last_page);
