@@ -527,7 +527,7 @@ gop_op_status_t osrc_regex_object_set_multiple_attrs_func(void *arg, int id)
 {
     osrc_set_regex_t *op = (osrc_set_regex_t *)arg;
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)op->os->priv;
-    int bpos, bufsize, again, n, i, len;
+    int bpos, bufsize, again, n, i, len, attr_bytes;
     unsigned char *buffer;
     mq_msg_t *msg, *spin;
     gop_op_generic_t *gop, *g;
@@ -546,7 +546,16 @@ gop_op_status_t osrc_regex_object_set_multiple_attrs_func(void *arg, int id)
         gop_mq_msg_append_mem(msg, op->id, strlen(op->id)+1, MQF_MSG_KEEP_DATA);
     }
 
-    bufsize = 4096;
+    //** Room for the attributes.  Nothing checks the space left while they're packed, so it's reserved up front and
+    //** kept away from the regex tables.  A value over the old fixed 4KB buffer used to overrun it.  A zigzag encoded
+    //** integer takes at most 10 bytes.
+    attr_bytes = 10;  //** n_attrs
+    for (i=0; i<op->n_attrs; i++) {
+        attr_bytes += 20 + strlen(op->key[i]);  //** Both lengths and the key
+        if (op->v_size[i] > 0) attr_bytes += op->v_size[i];
+    }
+
+    bufsize = 4096 + attr_bytes;
     tbx_type_malloc(buffer, unsigned char, bufsize);
     do {
         again = 0;
@@ -589,22 +598,22 @@ gop_op_status_t osrc_regex_object_set_multiple_attrs_func(void *arg, int id)
         }
         bpos += n;
 
-        n = os_regex_table_pack(op->path, &(buffer[(again==0) ? bpos : 0]), bufsize-bpos);
+        n = os_regex_table_pack(op->path, &(buffer[(again==0) ? bpos : 0]), bufsize-attr_bytes-bpos);
         if (n < 0) {
             again = 1;
             n = -n;
         }
         bpos += n;
 
-        n = os_regex_table_pack(op->object_regex, &(buffer[(again==0) ? bpos : 0]), bufsize-bpos);
+        n = os_regex_table_pack(op->object_regex, &(buffer[(again==0) ? bpos : 0]), bufsize-attr_bytes-bpos);
         if (n < 0) {
             again = 1;
             n = -n;
         }
         bpos += n;
 
-        if (again == 1) {
-            bufsize = bpos + 10;
+        if (again == 1) {  //** The regex tables didn't fit.  bpos is their size plus the header, so add the attributes.
+            bufsize = bpos + attr_bytes + 10;
             tbx_free(buffer);
             tbx_type_malloc(buffer, unsigned char, bufsize);
         }
