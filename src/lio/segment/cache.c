@@ -5664,8 +5664,15 @@ int segcache_deserialize_text(lio_segment_t *seg, ex_id_t myid, lio_exnode_excha
         }
     }
 
-    //** If total_size is -1 or child is smaller use the size from child
+    //** Without a recorded size (no used_size) use the child's.  Otherwise every read is past the end and the file
+    //** looks empty.  The child's size is in whole pages, so this can be up to a page past the data that was written.
+    //** A recorded size is kept even if the child is smaller.  That means data never reached the child, and reads
+    //** past the child's end return zeros.
     child_size = segment_size(s->child_seg);
+    if (s->total_size < 0) {
+        s->total_size = (child_size > 0) ? child_size : 0;
+        log_printf(1, "seg=" XIDT " No used_size so using the child's size=" XOT "\n", segment_id(seg), s->total_size);
+    }
 
     //** Determine the child segment size so we don't have to call it
     //** on R/W and risk getting blocked due to child grow operations
