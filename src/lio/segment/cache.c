@@ -5152,11 +5152,34 @@ gop_op_status_t segcache_truncate_func(void *arg, int id)
     lio_cache_truncate_op_t *cop = (lio_cache_truncate_op_t *)arg;
     lio_cache_segment_t *s = (lio_cache_segment_t *)cop->seg->priv;
     lio_segment_t *rseg;
-    ex_off_t old_size;
-    int err1, err2, err3;
+    ex_off_t old_size, poff, len;
+    ex_tbx_iovec_t ex_iov;
+    tbx_tbuf_t tbuf;
+    char *zero;
+    int err0, err1, err2, err3;
     gop_op_status_t status;
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_SEGMENT_TRUNCATE].submitted);
+
+    //** A shrink that ends inside a page keeps that page, so clear the part of it past the new end.  Otherwise the old
+    //** bytes are still in the cached page and in the child, which keeps the whole stripe, and they show up again when
+    //** the file grows.  It's a normal write so the page is loaded if needed, and the flush below sends it to the child.
+    //** It runs to the end of the page in case an earlier shrink left old bytes past the current end as well.  If that
+    //** raises the size it's set to the new size below anyway.
+    segment_lock(cop->seg);
+    old_size = s->total_size;
+    segment_unlock(cop->seg);
+    err0 = OP_STATE_SUCCESS;
+    poff = (cop->new_size / s->page_size) * s->page_size;
+    if ((cop->new_size < old_size) && (cop->new_size > poff)) {
+        len = poff + s->page_size - cop->new_size;
+        tbx_type_malloc_clear(zero, char, len);
+        ex_iovec_single(&ex_iov, cop->new_size, len);
+        tbx_tbuf_single(&tbuf, len, zero);
+        err0 = gop_sync_exec(segment_write(cop->seg, cop->da, NULL, 1, &ex_iov, &tbuf, 0, cop->timeout));
+        tbx_free(zero);
+        if (err0 != OP_STATE_SUCCESS) log_printf(0, "ERROR seg=" XIDT " clearing the end of the last page failed new_size=" XOT "\n", segment_id(cop->seg), cop->new_size);
+    }
 
     //** Adjust the size
     cache_lock(s->c);
@@ -5220,7 +5243,7 @@ gop_op_status_t segcache_truncate_func(void *arg, int id)
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_SEGMENT_TRUNCATE].finished);
 
-    status = ((err1 == OP_STATE_SUCCESS) && (err2 == OP_STATE_SUCCESS)) ? gop_success_status : gop_failure_status;
+    status = ((err0 == OP_STATE_SUCCESS) && (err1 == OP_STATE_SUCCESS) && (err2 == OP_STATE_SUCCESS)) ? gop_success_status : gop_failure_status;
     return(status);
 }
 
