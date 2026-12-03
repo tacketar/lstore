@@ -4239,10 +4239,11 @@ gop_op_status_t cache_rw_func(void *arg, int id)
 
                 if (cop->rw_mode == CACHE_WRITE) {
                     tb_err += tbx_tbuf_copy(cop->buf, bpos, &tb, poff, blen, 1);
-                    segment_lock(seg);  //** Tweak the size if needed
-                    if (curr->hi > s->total_size) {
-                        log_printf(5, "seg=" XIDT " total_size=" XOT " curr->hi=" XOT "\n", segment_id(cop->seg), s->total_size, curr->hi);
-                        s->total_size = curr->hi + 1;
+                    segment_lock(seg);  //** Grow the size to cover what was just copied.  hi_got is the last byte copied,
+                                        //** and any of the range past it is pushed back on the stack for later.
+                    if (hi_got >= s->total_size) {
+                        log_printf(5, "seg=" XIDT " total_size=" XOT " hi_got=" XOT "\n", segment_id(cop->seg), s->total_size, hi_got);
+                        s->total_size = hi_got + 1;
                     }
                     segment_unlock(seg);
                 } else {
@@ -4326,11 +4327,6 @@ gop_op_status_t cache_rw_func(void *arg, int id)
 
         //** Update the size if needed
         if ((s->total_size < new_size) && (cop->rw_mode == CACHE_WRITE)) s->total_size = new_size;
-
-        if ((s->total_size < new_size) && (cop->rw_mode == CACHE_WRITE)) {
-            log_printf(0, "seg=" XIDT " total_size=" XOT " new_size=" XOT "\n", segment_id(cop->seg), s->total_size, new_size);
-            s->total_size = new_size;
-        }
     }
     s->stats.hit_bytes += hit_bytes;
     s->stats.miss_bytes += total_bytes - hit_bytes;
