@@ -48,6 +48,7 @@ struct lio_seglog_priv_t {
     lio_segment_t *table_seg;
     lio_segment_t *data_seg;
     lio_segment_t *base_seg;
+    int base_borrowed;  //** 1 if base_seg belongs to someone else.  See lio_segment_log_borrow_base().
     lio_data_service_fn_t *ds;
     tbx_isl_t *mapping;
     gop_thread_pool_context_t *tpc;

@@ -801,7 +801,7 @@ gop_op_status_t seglog_clone_func(void *arg, int id)
     lio_seglog_priv_t *sd = (lio_seglog_priv_t *)slc->dseg->priv;
     lio_segment_t *base, *table, *data;
     int bufsize = 50*1024*1024;
-    int err;
+    int err, clone_base;
     char *buffer = NULL;
     gop_opque_t *q;
 
@@ -810,7 +810,7 @@ gop_op_status_t seglog_clone_func(void *arg, int id)
         q = gop_opque_new();
         gop_opque_add(q, lio_segment_truncate(sd->table_seg, slc->da, 0, slc->timeout));
         gop_opque_add(q, lio_segment_truncate(sd->data_seg, slc->da, 0, slc->timeout));
-        gop_opque_add(q, lio_segment_truncate(sd->base_seg, slc->da, 0, slc->timeout));
+        if (sd->base_borrowed == 0) gop_opque_add(q, lio_segment_truncate(sd->base_seg, slc->da, 0, slc->timeout));
         err = opque_waitall(q);
         gop_opque_free(q, OP_DESTROY);
 
@@ -820,15 +820,25 @@ gop_op_status_t seglog_clone_func(void *arg, int id)
         }
     }
 
+    //** A borrowed base belongs to the log's owner, e.g. the cache segment that owns its recovery log.  Cloning it
+    //** here would clone the owner, which clones this log again, without end.  The owner sets the clone's base.
+    clone_base = (ss->base_borrowed == 0) ? 1 : 0;
+    if ((clone_base == 0) && (sd->base_seg == NULL)) {
+        log_printf(0, "ERROR src=" XIDT " has a borrowed base but the clone's base wasn't set\n", segment_id(slc->sseg));
+        return(gop_failure_status);
+    }
+
     //** Find all the bases for each part to simplify the clone
-    base = _slog_find_base(ss->base_seg);
     table = _slog_find_base(ss->table_seg);
     data = _slog_find_base(ss->data_seg);
 
     //** Go ahead and start cloning the log
-    if (gop_sync_exec(segment_clone(base, slc->da, &(sd->base_seg), CLONE_STRUCTURE, slc->attr, slc->timeout)) != OP_STATE_SUCCESS) {
-        log_printf(1, "Error cloning base:  src=" XIDT "\n", segment_id(slc->sseg));
-        goto base_fail;
+    if (clone_base) {
+        base = _slog_find_base(ss->base_seg);
+        if (gop_sync_exec(segment_clone(base, slc->da, &(sd->base_seg), CLONE_STRUCTURE, slc->attr, slc->timeout)) != OP_STATE_SUCCESS) {
+            log_printf(1, "Error cloning base:  src=" XIDT "\n", segment_id(slc->sseg));
+            goto base_fail;
+        }
     }
     if (gop_sync_exec(segment_clone(table, slc->da, &(sd->table_seg), CLONE_STRUCTURE, slc->attr, slc->timeout)) != OP_STATE_SUCCESS) {
         log_printf(1, "Error cloning table:  src=" XIDT "\n", segment_id(slc->sseg));
@@ -859,10 +869,12 @@ data_fail:
 table_fail:
     segment_destroy(sd->table_seg);
 base_fail:
-    segment_destroy(sd->base_seg);
+    if (clone_base) {  //** Only drop a base made here.  A borrowed one stays with its owner.
+        segment_destroy(sd->base_seg);
+        sd->base_seg = NULL;
+    }
     sd->data_seg = NULL;
     sd->table_seg = NULL;
-    sd->base_seg = NULL;
     return(gop_failure_status);
 }
 
@@ -1018,7 +1030,7 @@ gop_op_generic_t *seglog_remove(lio_segment_t *seg, data_attr_t *da, int timeout
 
     gop_opque_add(q, segment_remove(s->table_seg, da, timeout));
     gop_opque_add(q, segment_remove(s->data_seg, da, timeout));
-    gop_opque_add(q, segment_remove(s->base_seg, da, timeout));
+    if (s->base_borrowed == 0) gop_opque_add(q, segment_remove(s->base_seg, da, timeout));  //** A borrowed base is its owner's to remove
     return(opque_get_gop(q));
 }
 
@@ -1034,7 +1046,7 @@ gop_op_generic_t *seglog_inspect(lio_segment_t *seg, data_attr_t *da, tbx_log_fd
 
     gop_opque_add(q, segment_inspect(s->table_seg, da, fd, mode, bufsize, args, timeout));
     gop_opque_add(q, segment_inspect(s->data_seg, da, fd, mode, bufsize, args, timeout));
-    if ((!args) || (args && (args->log_skip_base == 0))) gop_opque_add(q, segment_inspect(s->base_seg, da, fd, mode, bufsize, args, timeout));
+    if ((s->base_borrowed == 0) && ((!args) || (args && (args->log_skip_base == 0)))) gop_opque_add(q, segment_inspect(s->base_seg, da, fd, mode, bufsize, args, timeout));
 
     return(opque_get_gop(q));
 }
@@ -1097,7 +1109,7 @@ gop_op_status_t seglog_tool_fn(void *arg, int id)
     q = gop_opque_new();
     gop_opque_add(q, segment_tool(s->table_seg, op->da, op->sid, op->stype, op->match_section, op->args_section, op->fd, op->dryrun, op->timeout));
     gop_opque_add(q, segment_tool(s->data_seg, op->da, op->sid, op->stype, op->match_section, op->args_section, op->fd, op->dryrun, op->timeout));
-    gop_opque_add(q, segment_tool(s->base_seg, op->da, op->sid, op->stype, op->match_section, op->args_section, op->fd, op->dryrun, op->timeout));
+    if (s->base_borrowed == 0) gop_opque_add(q, segment_tool(s->base_seg, op->da, op->sid, op->stype, op->match_section, op->args_section, op->fd, op->dryrun, op->timeout));
 
     err = opque_waitall(q);
     if (err == OP_STATE_SUCCESS) {
@@ -1155,7 +1167,11 @@ int seglog_signature(lio_segment_t *seg, char *buffer, int *used, int bufsize)
     segment_signature(s->data_seg, buffer, used, bufsize);
 
     tbx_append_printf(buffer, used, bufsize, "log(base)\n");
-    segment_signature(s->base_seg, buffer, used, bufsize);
+    if (s->base_borrowed) {  //** Signing the owner would come straight back here
+        tbx_append_printf(buffer, used, bufsize, "borrowed()\n");
+    } else {
+        segment_signature(s->base_seg, buffer, used, bufsize);
+    }
 
     return(0);
 }
@@ -1330,7 +1346,7 @@ void seglog_destroy(tbx_ref_t *ref)
     if (s->data_seg != NULL) {
         tbx_obj_put(&s->data_seg->obj);
     }
-    if (s->base_seg != NULL) {
+    if ((s->base_seg != NULL) && (s->base_borrowed == 0)) {  //** No reference was taken on a borrowed base
         tbx_obj_put(&s->base_seg->obj);
     }
 
@@ -1434,11 +1450,30 @@ void lio_segment_log_replace_base(lio_segment_t *log, lio_segment_t *base, int d
 {
     lio_seglog_priv_t *s = (lio_seglog_priv_t *)log->priv;
 
-    if (destroy_old_base) {
+    if ((destroy_old_base) && (s->base_seg) && (s->base_borrowed == 0)) {  //** We never held a reference on a borrowed base
         tbx_obj_put(&(s->base_seg->obj));
     }
 
     s->base_seg = base;
+    s->base_borrowed = 0;
+}
+
+//***********************************************************************
+// lio_segment_log_borrow_base - Same as lio_segment_log_replace_base() but
+//    the log doesn't own the new base.  It takes no reference on it, and
+//    never releases, removes, inspects, clones, or signs it.  Use it when
+//    the base owns the log, like the cache segment that owns its recovery
+//    log.  A reference there would be a cycle and neither would be freed.
+//    The owner must outlive the log's use of it, and cloning a log with a
+//    borrowed base needs the owner to set the clone's base first.
+//***********************************************************************
+
+void lio_segment_log_borrow_base(lio_segment_t *log, lio_segment_t *base, int destroy_old_base)
+{
+    lio_seglog_priv_t *s = (lio_seglog_priv_t *)log->priv;
+
+    lio_segment_log_replace_base(log, base, destroy_old_base);
+    s->base_borrowed = 1;
 }
 
 //***********************************************************************

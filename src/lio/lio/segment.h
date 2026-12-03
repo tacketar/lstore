@@ -73,6 +73,7 @@ LIO_API lio_cache_stats_get_t segment_lio_cache_stats_get(lio_segment_t *seg);
 LIO_API gop_op_generic_t *lio_segment_linear_make_gop(lio_segment_t *seg, data_attr_t *da, rs_query_t *rsq, int n_rid, ex_off_t block_size, ex_off_t total_size, int timeout);
 LIO_API gop_op_generic_t *lio_slog_merge_with_base_gop(lio_segment_t *seg, data_attr_t *da, ex_off_t bufsize, char *buffer, int truncate_old_log, int timeout);  // ** Merges the current log with the base
 LIO_API void lio_segment_log_replace_base(lio_segment_t *log, lio_segment_t *base, int destroy_old_base);
+LIO_API void lio_segment_log_borrow_base(lio_segment_t *log, lio_segment_t *base, int destroy_old_base);
 
 // Preprocessor constants
 // FIXME: leaky

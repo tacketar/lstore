@@ -881,7 +881,9 @@ gop_op_status_t rlog_create(cache_rw_op_t *cop)
         rseg = NULL;
         status = gop_sync_exec_status(segment_clone(rseg_ess, cop->da, &rseg, CLONE_STRUCTURE, NULL, cop->timeout));
         if (status.op_status == OP_STATE_SUCCESS) {
-            lio_segment_log_replace_base(rseg, seg, 1);
+            //** The log's base is this segment, which owns the log.  It's borrowed so the log holds no reference back.
+            //** A reference would be a cycle, and without one the log's destroy used to drop one it never took.
+            lio_segment_log_borrow_base(rseg, seg, 1);
             s->recovery_seg = rseg;
         }
     } else {
@@ -5090,7 +5092,14 @@ static gop_op_generic_t *_segcache_clone(lio_segment_t *seg, data_attr_t *da, li
     //** Check if we also need to clone the recovery log.  The recovery clone runs later so hold a reference
     //** to the log until the op is freed.
     if (with_recovery) cop->rseg = recovery_seg_get(seg);
-    if (cop->rseg) cop->recovery_gop = segment_clone(cop->rseg, da, &(sd->recovery_seg), mode, arg, timeout);
+    if (cop->rseg) {
+        cop->recovery_gop = segment_clone(cop->rseg, da, &(sd->recovery_seg), mode, arg, timeout);
+
+        //** The log's base is borrowed from its cache segment, so the log clone doesn't clone it.  It'd clone this
+        //** segment, and that clones the log again.  Point the cloned log at the clone instead.  The log clone made
+        //** sd->recovery_seg already, and it runs after the child clone.
+        if (sd->recovery_seg) lio_segment_log_borrow_base(sd->recovery_seg, clone, 1);
+    }
 
     log_printf(5, "child_clone gid=%d\n", gop_id(cop->gop));
     return(gop_tp_op_new(ss->tpc_unlimited, NULL, segcache_clone_func, (void *)cop, cache_clone_free, 1));
