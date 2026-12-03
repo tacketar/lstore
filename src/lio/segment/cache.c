@@ -211,6 +211,10 @@ static void cache_clone_free(void *arg)
 {
     cache_clone_t *cop = (cache_clone_t *)arg;
 
+    //** segcache_clone_func() clears these as it runs them.  Anything left never ran: the recovery log clone when
+    //** the child clone failed, or both if the clone op was freed without being executed.
+    if (cop->gop) gop_free(cop->gop, OP_DESTROY);
+    if (cop->recovery_gop) gop_free(cop->recovery_gop, OP_DESTROY);
     recovery_seg_put(cop->rseg);
     tbx_free(cop);
 }
@@ -4668,6 +4672,7 @@ gop_op_status_t cache_recovery_repair(cache_inspect_t *ci)
 
     tbx_type_malloc(buffer, char, ci->bufsize);  //** Make the buffer
 
+    dseg = NULL;  //** The slow copy's clone.  Anything still here at done failed and is dropped there.
     again = 1;
 retry:
     //**Smash the log into the base but don't destroy the log
@@ -4694,6 +4699,8 @@ retry:
                 if (again) {
                     info_printf(ci->fd, 1, XIDT ": Recovery inspect was successful. So try merging log with base.\n", segment_id(ci->seg));
                     again = 0;
+                    tbx_obj_put(&dseg->obj);  //** Drop the failed copy.  The retry makes a new one if it needs one.
+                    dseg = NULL;
                     goto retry;
                 } else {
                     info_printf(ci->fd, 1, XIDT ": ERROR with recovery log:" XIDT "\n", segment_id(ci->seg), segment_id(ci->rseg));
@@ -4729,6 +4736,7 @@ retry:
             segment_unlock(ci->seg);
 
             tbx_obj_put(&dseg->obj);
+            dseg = NULL;
             tbx_obj_put(&old_child->obj);
             if (rseg) tbx_obj_put(&rseg->obj);
             info_printf(ci->fd, 1, XIDT ":MAP: Cache segment remaps from slow copy to child " XIDT "\n", segment_id(ci->seg), segment_id(s->child_seg));
@@ -4740,6 +4748,9 @@ retry:
     status = gop_sync_exec_status(segment_inspect(s->child_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, ci->args, ci->timeout));
 
 done:
+    //** A failed clone, copy or flush leaves the clone behind.  Its allocations aren't removed.  Like the old
+    //** child after a successful remap they're left to expire.
+    if (dseg) tbx_obj_put(&dseg->obj);
     tbx_free(buffer);
     return(status);
 }
@@ -4997,13 +5008,15 @@ gop_op_status_t segcache_clone_func(void *arg, int id)
     cache_clone_t *cop = (cache_clone_t *)arg;
     gop_op_status_t status;
 
-    //** Clone the child segment
+    //** Clone the child segment.  The sync exec frees the op.
     status = gop_sync_exec_status(cop->gop);
+    cop->gop = NULL;
 
-    //** See if we need to also do the recovery log
+    //** See if we need to also do the recovery log.  If the child failed it's skipped and cache_clone_free() frees it.
     if (status.op_status == OP_STATE_SUCCESS) {
         if (cop->recovery_gop) {
             status = gop_sync_exec_status(cop->recovery_gop);
+            cop->recovery_gop = NULL;
         }
     }
 
