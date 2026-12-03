@@ -81,6 +81,7 @@ int main(int argc, char **argv)
     char *bstate, *path;
     char *key[MAX_SET];
     char *val[MAX_SET];
+    char *val_loaded[MAX_SET];  //** The values -af loaded from files.  The rest point into argv.
     int v_size[MAX_SET];
     int n_keys;
     char *dkey[MAX_SET], *tmp;
@@ -90,6 +91,7 @@ int main(int argc, char **argv)
     char *fname;
 
     memset(dkey, 0, sizeof(dkey));
+    memset(val_loaded, 0, sizeof(val_loaded));
     memset(sobj, 0, sizeof(sobj));
     memset(skey, 0, sizeof(skey));
 
@@ -162,6 +164,7 @@ int main(int argc, char **argv)
             i++;
             key[n_keys] = tbx_stk_string_token(argv[i], delims, &bstate, &fin);
             load_file(tbx_stk_string_token(NULL, delims, &bstate, &fin), &(val[n_keys]), &(v_size[n_keys]));
+            val_loaded[n_keys] = val[n_keys];
             n_keys++;
             i++;
         } else if (strcmp(argv[i], "-al") == 0) {  //** Symlink attributes
@@ -178,6 +181,9 @@ int main(int argc, char **argv)
     if (rg_mode == 0) {
         if (start_index >= argc) {
             info_printf(lio_ifd, 0, "Missing directory!\n");
+            for (i=0; i<n_keys; i++) {
+                if (val_loaded[i] != NULL) tbx_free(val_loaded[i]);
+            }
             return(2);
         }
     } else {
@@ -280,6 +286,9 @@ finished:
     for (i=0; i<n_skeys; i++) {
         if (sobj[i] != NULL) tbx_free(sobj[i]);
         if (skey[i] != NULL) tbx_free(skey[i]);
+    }
+    for (i=0; i<n_keys; i++) {
+        if (val_loaded[i] != NULL) tbx_free(val_loaded[i]);
     }
 
     tbx_stdinarray_iter_destroy(it_args);
