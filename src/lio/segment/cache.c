@@ -259,6 +259,17 @@ int _safe_page_copy(lio_segment_t *seg, lio_cache_page_t *p, int src_is_page, vo
 //*******************************************************************************
 
 //*******************************************************************************
+//  dio_range_overlap - Returns 1 if the two locks share a page.  This used to
+//     be !((a->hi < b->lo) && (a->lo > b->hi)), which is always true, so
+//     every lock conflicted with every other one on the segment.
+//*******************************************************************************
+
+static inline int dio_range_overlap(dio_range_lock_t *a, dio_range_lock_t *b)
+{
+    return(((a->hi_page < b->lo_page) || (a->lo_page > b->hi_page)) ? 0 : 1);
+}
+
+//*******************************************************************************
 //  dio_read_range_check - checks the que for overlap based on priority
 //*******************************************************************************
 
@@ -272,7 +283,7 @@ int dio_read_range_check(tbx_stack_t *stack, dio_range_lock_t *r, ex_off_t use_p
     while ((d = tbx_stack_get_current_data(stack)) != NULL) {
         if (d->rw_mode == CACHE_WRITE) {
             if (d->priority < use_priority) {
-                if (!((d->hi_page < r->lo_page) && (d->lo_page > r->hi_page))) return(0); //** Got a hit
+                if (dio_range_overlap(d, r)) return(0); //** Got a hit
             }
         } else if (d->rw_mode == CACHE_READ) { //** Hit the read portion.  Also skips over WRITE_HOLDs
             return(1);
@@ -296,7 +307,7 @@ int dio_write_range_check(tbx_stack_t *stack, dio_range_lock_t *r, ex_off_t use_
     tbx_stack_move_to_bottom(stack);
     while ((d = tbx_stack_get_current_data(stack)) != NULL) {
         if (d->priority < use_priority) {
-            if (!((d->hi_page < r->lo_page) && (d->lo_page > r->hi_page))) return(0); //** Got a hit
+            if (dio_range_overlap(d, r)) return(0); //** Got a hit
         }
         tbx_stack_move_up(stack);
     }
@@ -319,7 +330,7 @@ int dio_write_hold_range_check(tbx_stack_t *stack, dio_range_lock_t *r, ex_off_t
     while ((d = tbx_stack_get_current_data(stack)) != NULL) {
         if (d != r) {     //** We already have a write_hold lock and are on a execing que
             if (d->priority < use_priority) {
-                if (!((d->hi_page < r->lo_page) && (d->lo_page > r->hi_page))) return(0); //** Got a hit
+                if (dio_range_overlap(d, r)) return(0); //** Got a hit
             }
         }
         tbx_stack_move_up(stack);
@@ -608,8 +619,10 @@ int dio_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
         return(TBUFFER_OK);
     } else if ((pos < tdio->hi_pstart) || (tdio->hi_extra == 0)) {  //** Starting in the user tbuf.  If hi_extra==0 then a full final page is hit
         bpos = tdio->tbuf_bpos + pos - tdio->lo_extra; //** This is the starting position relative to the original tbuf
-        nbytes = tdio->blen - (pos - tdio->lo_extra);    //** Max bytes we can transfer
-        if (nbytes > tbv->nbytes) tbv->nbytes = nbytes;  //** Truncate if needed
+        //** Max bytes we can transfer.  A partial hi page goes through hi_buf, so stop there.  The user's tbuf can
+        //** run past the range, and handing it out would put the hi page in the wrong place and leave hi_buf unset.
+        nbytes = (tdio->hi_extra == 0) ? tdio->blen - (pos - tdio->lo_extra) : tdio->hi_pstart - pos;
+        if (tbv->nbytes > nbytes) tbv->nbytes = nbytes;  //** Truncate if needed
         return(tbx_tbuf_next(tdio->tbuf, bpos, tbv));  //** Return the original tbuf
     } else if ((pos - tdio->hi_pstart) < tdio->page_size) {  //** Starting in the hi buffer
         bpos = pos - tdio->hi_pstart;
@@ -969,6 +982,50 @@ gop_op_generic_t *recovery_write(lio_segment_t *seg, data_attr_t *da, lio_segmen
 }
 
 //*******************************************************************************
+// dio_edge_from_cache - Copies a cached page into a Direct I/O write's edge
+//     buffer.  The cached page has the newest data, which isn't on disk yet if
+//     it's dirty.  Returns 1 if it was copied and 0 if the page isn't loaded.
+//     The caller holds the WRITE range lock covering the page, so nobody can
+//     be loading or changing it.
+//*******************************************************************************
+
+static int dio_edge_from_cache(lio_segment_t *seg, ex_off_t poff, char *buf)
+{
+    lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
+    lio_cache_page_t *p;
+    int got = 0;
+
+    if (s->direct_io) return(0);  //** No page cache
+
+    cache_lock(s->c);
+    p = tbx_list_search(s->pages, (tbx_sl_key_t *)(&poff));
+    if ((p != NULL) && ((p->bit_fields & C_EMPTY) == 0) && (p->curr_data != NULL) && (p->curr_data->ptr != NULL)) {
+        memcpy(buf, p->curr_data->ptr, s->page_size);
+        got = 1;
+    }
+    cache_unlock(s->c);
+
+    return(got);
+}
+
+//*******************************************************************************
+// dio_last_page_buffer_drop - Invalidates the copy of the child's last page if
+//     it's in [lo, hi].  For Direct I/O writes, which change the page on disk
+//     without going through the cache.
+//*******************************************************************************
+
+static void dio_last_page_buffer_drop(lio_segment_t *seg, ex_off_t lo, ex_off_t hi)
+{
+    lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
+
+    if ((s->direct_io) || (s->last_page_buffer == NULL)) return;
+
+    cache_lock(s->c);
+    if ((s->last_page_buffer_offset >= lo) && (s->last_page_buffer_offset <= hi)) s->last_page_buffer_offset = -1;
+    cache_unlock(s->c);
+}
+
+//*******************************************************************************
 // cache_direct_rw_op - Bypasses the cache and directly reads pages
 //*******************************************************************************
 
@@ -980,8 +1037,10 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
     ex_tbx_iovec_t ex_iov, lo_ex_iov, hi_ex_iov;
     dio_tbuf_t tdio;
     tbx_tbuf_t dbuf, lo_tb, hi_tb;
-    ex_off_t lo_page, hi_page, total_len, lo_start, hi_start, curr_size, grow, new_last;
+    ex_off_t lo_page, hi_page, total_len, lo_start, hi_start, curr_size, grow, new_last, lo_hole, hi_hole, child_end, nread;
     gop_op_generic_t *gop, *gop2;
+    dio_range_lock_t mrng;
+    int interior_dirty;
 
     tdio.page_size = s->page_size;
     tdio.tbuf = tbuf; tdio.tbuf_bpos = bpos;  tdio.blen = len;
@@ -1026,7 +1085,24 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
     }
 
     if (rw_mode == CACHE_READ) {  //** Performing a read operation
-        status = gop_sync_exec_status(recovery_read(seg, da, rw_hints, 1, &ex_iov, &dbuf, 0, s->c->timeout, len));
+        //** Same rule as cache_page_force_get().  Pages past child_last_page have nothing on disk.  They're holes
+        //** below the logical EOF, with data written after them still in the cache.  Reading them from the child
+        //** reads past its end and returns an error or garbage, so read only what the child has and zero the rest.
+        segment_lock(seg);
+        child_end = (s->child_last_page < 0) ? 0 : s->child_last_page + s->page_size;
+        segment_unlock(seg);
+        nread = child_end - lo_start;
+        if (nread > total_len) nread = total_len;
+        if (nread < 0) nread = 0;
+
+        status = gop_success_status;
+        if (nread > 0) {
+            ex_iovec_single(&ex_iov, lo_start, nread);
+            status = gop_sync_exec_status(recovery_read(seg, da, rw_hints, 1, &ex_iov, &dbuf, 0, s->c->timeout, len));
+        }
+        if (nread < total_len) {  //** This runs to the end of dbuf, which dio_next_block() needs to never return extra
+            if (tbx_tbuf_memset(&dbuf, nread, 0, total_len - nread) != 0) status = gop_failure_status;
+        }
         if (_dio_read_merge(&tdio) > 0) status = gop_failure_status;
 
         //** Update the stats
@@ -1043,37 +1119,43 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
         curr_size = s->total_size;
         segment_unlock(seg);
 
-        dio_range_write2hold_lock(seg, r);  //** We're writing so undo the write lock
-
+        //** Partial edge pages that are in the cache come from there.  If the page is dirty the disk copy is stale,
+        //** and writing it back could undo a flush that lands while we're working.  Only uncached edges are
+        //** read from disk.
         if (lo_page != hi_page) {  //** Big I/O
             if (curr_size < lo_start) {
                 memset(lo_buf, 0, s->page_size);
-            } else if (tdio.lo_extra > 0) { //** Need to prefetch the page
+            } else if ((tdio.lo_extra > 0) && (dio_edge_from_cache(seg, lo_start, lo_buf) == 0)) { //** Need to prefetch the page
                 ex_iovec_single(&lo_ex_iov, lo_start, s->page_size);
                 tbx_tbuf_single(&lo_tb, s->page_size, lo_buf);
                 gop = recovery_read(seg, da, rw_hints, 1, &lo_ex_iov, &lo_tb, 0, s->c->timeout, s->page_size);
-                gop_start_execution(gop);
             }
 
             if (curr_size < hi_start) {
                 memset(hi_buf, 0, s->page_size);
-            } else if (tdio.hi_extra > 0) { //** Need to prefetch the page
+            } else if ((tdio.hi_extra > 0) && (dio_edge_from_cache(seg, hi_start, hi_buf) == 0)) { //** Need to prefetch the page
                 ex_iovec_single(&hi_ex_iov, hi_start, s->page_size);
                 tbx_tbuf_single(&hi_tb, s->page_size, hi_buf);
                 gop2 = recovery_read(seg, da, rw_hints, 1, &hi_ex_iov, &hi_tb, 0, s->c->timeout, s->page_size);
-                gop_start_execution(gop2);
             }
         } else {  //** Small same page I/O
             tdio.hi_buf = lo_buf;
 
             if (curr_size == 0) {
                 memset(lo_buf, 0, s->page_size);
-            } else if ((tdio.lo_extra != 0) || (tdio.hi_extra != 0)) { //** Need to prefetch the page
+            } else if (((tdio.lo_extra != 0) || (tdio.hi_extra != 0)) && (dio_edge_from_cache(seg, lo_start, lo_buf) == 0)) { //** Need to prefetch the page
                 ex_iovec_single(&lo_ex_iov, lo_start, s->page_size);
                 tbx_tbuf_single(&lo_tb, s->page_size, lo_buf);
                 gop = recovery_read(seg, da, rw_hints, 1, &lo_ex_iov, &lo_tb, 0, s->c->timeout, s->page_size);
-                gop_start_execution(gop);
             }
+        }
+
+        //** Relax to a WRITE_HOLD while reading from disk.  With a recovery log the read can come back into this
+        //** segment for the same pages, and it'd deadlock on our WRITE lock.  Nothing needs it otherwise.
+        if ((gop) || (gop2)) {
+            dio_range_write2hold_lock(seg, r);
+            if (gop) gop_start_execution(gop);
+            if (gop2) gop_start_execution(gop2);
         }
 
         //** Wait for the prefetch to complete
@@ -1090,7 +1172,17 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
             if (status2.op_status != OP_STATE_SUCCESS) status = status2;
         }
 
-        dio_range_hold2write_lock(seg, r);  //** Convert it back to a full write lock
+        if ((gop) || (gop2)) {
+            dio_range_hold2write_lock(seg, r);  //** Convert it back to a full write lock.  This waits for the readers.
+
+            //** Readers got through while the lock was relaxed and could have loaded pages in our range from disk.
+            //** Those have the old data, and would still be cached once our write lands.  Copy our data into
+            //** whatever is cached now.  Nobody can load or change these pages again until we unlock.
+            if ((status.op_status == OP_STATE_SUCCESS) && (s->direct_io == 0)) {
+                dio_range_lock_set(&mrng, CACHE_WRITE, lo, hi, NULL, s->page_size);
+                *tb_err += cache_direct_pages_merge(seg, rw_hints, &mrng, &lo_hole, &hi_hole, tbuf, bpos, &interior_dirty);
+            }
+        }
 
         if (status.op_status != OP_STATE_SUCCESS) goto fail;  //** Kick out
 
@@ -1098,6 +1190,12 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
 
        //** Now we have everything and can do the actual write
         status = gop_sync_exec_status(recovery_write(seg, da, rw_hints, 1, &ex_iov, &dbuf, 0, s->c->timeout, r, len));
+
+        //** The cache keeps a copy of the child's last page so growing writes don't have to read it back, see
+        //** cache_write_pages_get().  It's refreshed when the cached page is written or flushed, but we just wrote
+        //** the page on disk without going through it.  A later partial write would rebuild the page from the old
+        //** copy and its flush would undo ours.  Partial writes to it are blocked by our range lock until we finish.
+        dio_last_page_buffer_drop(seg, lo_start, lo_start + total_len - 1);
 
         //** Update the stats
         segment_lock(seg);
@@ -4964,6 +5062,7 @@ gop_op_status_t segcache_truncate_func(void *arg, int id)
     } else {
         s->child_last_page = -1;
     }
+    s->last_page_buffer_offset = -1;  //** The saved copy may hold data past the new end, or be for a page that's gone
     segment_unlock(cop->seg);
     cache_unlock(s->c);
 
