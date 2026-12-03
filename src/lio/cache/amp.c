@@ -883,6 +883,8 @@ void _amp_pages_destroy(lio_cache_t *c, lio_cache_page_t **page, int n_pages, in
             if (lp->ele != NULL) {
                 tbx_stack_move_to_ptr(cp->stack, lp->ele);
                 tbx_stack_delete_current(cp->stack, 0, 0);
+            } else {  //** Unlinked for an eviction flush.  A failed one leaves it here until it's flushed or dropped.
+                cp->limbo_pages--;
             }
 
             if (remove_from_segment == 1) {

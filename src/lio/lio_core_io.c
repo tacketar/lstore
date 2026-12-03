@@ -1637,6 +1637,15 @@ gop_op_status_t lio_myclose_fn(void *arg, int id)
     tier_change = lio_adjust_data_tier(fd, final_size, 0);
     if (tier_change) modified = 1;  //** If so flag things as changed so it gets updated
 
+    //** Anything still dirty is data the flushes above couldn't write.  Throw it away now and count it as hard
+    //** errors so the error counts below include it.  Otherwise it sits in the cache until the segment is destroyed
+    //** and is dropped there without being reported.  This comes after the tier change since moving a small file
+    //** into the metadata reads it through the cache and saves the data.
+    if (modified != 0) {
+        n = lio_segment_cache_dirty_pages_discard(fh->seg);
+        if (n > 0) log_printf(0, "ERROR: fname=%s discarded %d dirty pages that couldn't be written\n", fd->path, n);
+    }
+
     //** Ok no one has the file opened so teardown the segment/exnode
     //** IF not modified just tear down and clean up
     if (modified == 0) {

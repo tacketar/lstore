@@ -154,6 +154,8 @@ gop_op_status_t cache_rw_func(void *arg, int id);
 int _cache_ppages_flush(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t hi);
 
 int cache_direct_pages_merge(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, dio_range_lock_t *rng, ex_off_t *lo_hole, ex_off_t *hi_hole, tbx_tbuf_t *buf, ex_off_t bpos_start, int *dirty_interior);
+static int _cache_release_pages(int n_pages, lio_page_handle_t *page_list, int rw_mode, int flush_failed);
+void cache_flush_pending_wait(lio_segment_t *seg, int do_lock);
 
 //*******************************************************************************
 // Recovery log references
@@ -1522,9 +1524,9 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
     tbx_iovec_t iovec[pl_size];
     lio_page_handle_t blank_pages[pl_size];
     lio_cache_counters_t cc;
-    int error_count, blank_count;
+    int error_count, blank_count, ok;
     int myid, n, i, j, pli, contig_start;
-    ex_off_t off, last_page, contig_last, lo, hi;
+    ex_off_t off, contig_last, lo, hi;
 
     log_printf(15, "START pl_size=%d\n", pl_size);
 
@@ -1534,7 +1536,6 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
 
     error_count = 0;
     blank_count = 0;
-    last_page = -1;
     lo = -1; hi=-1;
 
     //** Figure out the contiguous blocks
@@ -1687,7 +1688,8 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
         tbx_log_flush();
 
         cio = gop_get_private(gop);
-        if (!gop_completed_successfully(gop)) {
+        ok = gop_completed_successfully(gop);
+        if (!ok) {
             log_printf(15, "cache_rw_pages: myid=%d gid=%d completed with errors!\n", myid, gop_id(gop));
             tbx_log_flush();
 
@@ -1698,17 +1700,20 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
                     error_count++;
                     cio->page[j].data->ptr = NULL;
                 }
+            } else {  //** A failed write has to be reported.  The pages are kept dirty when they're released below.
+                log_printf(0, "ERROR seg=" XIDT " write failed offset=" XOT " n_pages=%d.  Keeping the pages dirty\n", segment_id(seg), cio->page[0].p->offset, cio->n_iov);
+                error_count += cio->n_iov;
             }
         }
 
         contig_last = cio->page[cio->n_iov-1].p->offset;
-        if (last_page < contig_last) last_page = contig_last;  //** Keep track of the largest page
 
-
+        //** Only advertise pages the child actually got.  Raising child_last_page past a failed write would make
+        //** loads read those pages from the child instead of zero filling them.
         cache_lock(s->c);
-        if ((rw_mode != CACHE_READ) && (last_page > s->child_last_page)) {
+        if ((rw_mode != CACHE_READ) && (ok) && (contig_last > s->child_last_page)) {
             segment_lock(seg);  //** Changing child_last_page needs both locks
-            s->child_last_page = last_page;
+            s->child_last_page = contig_last;
             segment_unlock(seg);
             //** Copy the buffer we just wrote, which is what the child has.  After a copy-on-write curr_data is the
             //** writer's new buffer, which it changes without the cache lock.
@@ -1727,7 +1732,7 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
         }
         cache_unlock(s->c);
 
-        if (do_release == 1) cache_release_pages(cio->n_iov, cio->page, rw_mode);
+        if (do_release == 1) _cache_release_pages(cio->n_iov, cio->page, rw_mode, (ok) ? 0 : 1);
 
         gop_free(gop, OP_DESTROY);
         tbx_free(cio);
@@ -2098,6 +2103,13 @@ int cache_page_drop(lio_segment_t *seg, ex_off_t lo, ex_off_t hi)
             if (count > 0) {
                 do_again = 1;
             } else {
+                //** Destroying the page doesn't touch the dirty counts, so a dirty page would leave its bytes counted
+                //** forever.  That happens on a shrinking truncate, and on destroy when a flush failed.
+                if (p->bit_fields & C_ISDIRTY) {
+                    p->bit_fields ^= C_ISDIRTY;
+                    s->c->fn.adjust_dirty(s->c, -s->page_size);
+                    tbx_atomic_sub(s->dirty_bytes, s->page_size);
+                }
                 page[n] = p;
                 log_printf(15, "seg=" XIDT " adding p[%d]->offset=" XOT " n=%d\n", segment_id(seg), n, page[n]->offset, n);
                 n++;
@@ -2148,6 +2160,95 @@ int lio_segment_cache_pages_drop(lio_segment_t *seg, ex_off_t lo, ex_off_t hi)
     if (s->direct_io == 1) return(0);
 
     return(cache_page_drop(seg, lo, hi));
+}
+
+//*******************************************************************************
+//  _cache_dirty_pages_discard - Throws away the segment's dirty pages.  It's used once the final
+//     flush is done, so anything still dirty is data the child couldn't take.  The pages are
+//     destroyed and counted as hard errors instead of sitting in the cache waiting for a retry.
+//     A page that's in use is waited on.  That's normally a background flush, which either
+//     writes it or leaves it dirty.
+//     Returns the number of pages thrown away.
+//*******************************************************************************
+
+static int _cache_dirty_pages_discard(lio_segment_t *seg)
+{
+    lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
+    lio_cache_page_t *page[CACHE_MAX_PAGES_RETURNED];
+    lio_cache_page_t *p;
+    tbx_sl_iter_t it;
+    ex_off_t *poff, lo, first, last;
+    int do_again, count, n, total;
+
+    total = 0;
+    first = last = -1;
+    lo = 0;
+
+    cache_flush_pending_wait(seg, 1);  //** Let any running flush finish first
+
+    do {
+        do_again = 0;
+        n = 0;
+
+        cache_lock(s->c);
+        it = tbx_sl_iter_search(s->pages, &lo, 0);
+        tbx_sl_next(&it, (tbx_sl_key_t **)&poff, (tbx_sl_data_t **)&p);
+        while (p != NULL) {
+            if (p->bit_fields & C_ISDIRTY) {
+                count = p->access_pending[CACHE_READ] + p->access_pending[CACHE_WRITE] + p->access_pending[CACHE_FLUSH];
+                if (count > 0) {  //** Still in use so check it again once it's released
+                    do_again = 1;
+                } else {
+                    p->bit_fields ^= C_ISDIRTY;
+                    s->c->fn.adjust_dirty(s->c, -s->page_size);
+                    tbx_atomic_sub(s->dirty_bytes, s->page_size);
+                    if (p->offset == s->last_page_buffer_offset) s->last_page_buffer_offset = -1;
+                    if ((first == -1) || (p->offset < first)) first = p->offset;
+                    if (p->offset > last) last = p->offset;
+                    page[n] = p;
+                    n++;
+                    total++;
+                    if (n == CACHE_MAX_PAGES_RETURNED) {  //** Destroying them changes the list so start over
+                        s->c->fn.destroy_pages(s->c, page, n, 1);
+                        n = 0;
+                        it = tbx_sl_iter_search(s->pages, &lo, 0);
+                    }
+                }
+            }
+            tbx_sl_next(&it, (tbx_sl_key_t **)&poff, (tbx_sl_data_t **)&p);
+        }
+        if (n > 0) s->c->fn.destroy_pages(s->c, page, n, 1);
+        cache_unlock(s->c);
+
+        if (do_again) usleep(10000);
+    } while (do_again);
+
+    if (total > 0) {
+        segment_lock(seg);
+        s->hard_errors += total;
+        segment_unlock(seg);
+
+        log_printf(0, "ERROR seg=" XIDT " Discarded %d dirty pages the child couldn't write.  lo=" XOT " hi=" XOT "\n", segment_id(seg), total, first, last + s->page_size - 1);
+        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "HARD_ERROR: sid=" XIDT " Discarded %d dirty pages the child couldn't write.  lo=" XOT " hi=" XOT "\n", segment_id(seg), total, first, last + s->page_size - 1);
+    }
+
+    return(total);
+}
+
+//*******************************************************************************
+//  lio_segment_cache_dirty_pages_discard - Throws away any dirty pages left after the
+//     final flush, counting them as hard errors.  It's for close, so the error counts
+//     it reads include the lost data.
+//*******************************************************************************
+
+int lio_segment_cache_dirty_pages_discard(lio_segment_t *seg)
+{
+    lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
+
+    if (strcmp(seg->header.type, SEGMENT_TYPE_CACHE) != 0) return(0);
+    if ((s->c == NULL) || (s->direct_io == 1)) return(0);
+
+    return(_cache_dirty_pages_discard(seg));
 }
 
 //*******************************************************************************
@@ -3065,11 +3166,14 @@ int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, 
 
 
 //*******************************************************************************
-//  cache_release_pages - Releases a collection of cache pages
+//  _cache_release_pages - Releases a collection of cache pages.  If
+//    flush_failed is set the CACHE_FLUSH release is for a write that didn't
+//    make it to the child.  The pages stay dirty so a later flush retries them
+//    instead of the data being dropped when they're evicted.
 //    NOTE:  ALL PAGES MUST BE FROM THE SAME SEGMENT
 //*******************************************************************************
 
-int cache_release_pages(int n_pages, lio_page_handle_t *page_list, int rw_mode)
+static int _cache_release_pages(int n_pages, lio_page_handle_t *page_list, int rw_mode, int flush_failed)
 {
     lio_segment_t *seg = page_list[0].p->seg;
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
@@ -3131,7 +3235,7 @@ int cache_release_pages(int n_pages, lio_page_handle_t *page_list, int rw_mode)
                 _safe_page_copy(seg, page, 1, s->last_page_buffer, page->curr_data->ptr, s->page_size);
             }
         } else if (rw_mode == CACHE_FLUSH) {  //** Flush release so tweak dirty page info
-            if (cow_hit == 0) {
+            if ((cow_hit == 0) && (flush_failed == 0)) {
                 if (page->bit_fields & C_ISDIRTY) {  //** Direct I/O could have flushed this page already and unset the dirty bit
                     s->c->fn.adjust_dirty(s->c, -s->page_size);
                     page->bit_fields ^= C_ISDIRTY;
@@ -3158,7 +3262,9 @@ int cache_release_pages(int n_pages, lio_page_handle_t *page_list, int rw_mode)
                     //** leaving the old code as a comment: if (((page->bit_fields & C_ISDIRTY) == 0) || (page->data == NULL)) {
                     if ((page->bit_fields & C_ISDIRTY) == 0) {  //** Not dirty so release it
                         s->c->fn.s_pages_release(s->c, &page, 1); //** No one else is listening so release the page
-                    } else {  //** Should be manually flushed so force one
+                    } else if (flush_failed == 0) {  //** Should be manually flushed so force one.  Not right after
+                        //** a failed one though.  It'd likely fail the same way and we'd keep retrying as fast as the
+                        //** child can fail.  The dirty thread comes back around to it.
                         if (min_off > page->offset) min_off = page->offset;
                         if (max_off < page->offset) max_off = page->offset;
                     }
@@ -3190,6 +3296,16 @@ int cache_release_pages(int n_pages, lio_page_handle_t *page_list, int rw_mode)
     TBX_STATS_ADD(s->c->stats.op_stats.op[stat_index+1].finished, n_pages);
 
     return(0);
+}
+
+//*******************************************************************************
+//  cache_release_pages - Releases a collection of cache pages
+//    NOTE:  ALL PAGES MUST BE FROM THE SAME SEGMENT
+//*******************************************************************************
+
+int cache_release_pages(int n_pages, lio_page_handle_t *page_list, int rw_mode)
+{
+    return(_cache_release_pages(n_pages, page_list, rw_mode, 0));
 }
 
 //*******************************************************************************
@@ -4478,14 +4594,12 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
             TBX_STATS_ADD(s->c->stats.op_stats.op[stat_index+3].submitted, n_pages*s->page_size);
             progress = 1;  //** Flag that progress was made
             total_pages += n_pages;
-            err = 0;
-            if (n_pages > 0) {
-                err = cache_rw_pages(cop->seg, cop->rw_hints, page, n_pages, CACHE_FLUSH, 1, &drng);
+            if (n_pages > 0) {  //** A failure sticks.  It used to be overwritten by the next chunk's result.
+                if (cache_rw_pages(cop->seg, cop->rw_hints, page, n_pages, CACHE_FLUSH, 1, &drng) != 0) err = OP_STATE_FAILURE;
             }
             TBX_STATS_ADD(s->c->stats.op_stats.op[stat_index+2].finished, n_pages);
             TBX_STATS_ADD(s->c->stats.op_stats.op[stat_index+3].finished, n_pages*s->page_size);
 
-            err = (err == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;
             if (curr->hi > hi_got) tbx_stack_push(&stack, cache_new_range(hi_got+1, curr->hi, 0, 0));  //** and the rest of the range on the top
         } else if ( status == 1) {  //** Empty range so push it and the extra range on the stackon the stack to retry later
             if (hi_got == curr->lo) { //** Got nothing
@@ -4522,6 +4636,7 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
     if (rseg) {
         rerr = gop_sync_exec(segment_flush(rseg, cop->da, cop->iov_single.offset, cop->hi, cop->timeout));
         recovery_seg_put(rseg);
+        if (rerr != OP_STATE_SUCCESS) err = OP_STATE_FAILURE;  //** The log holds data the child doesn't
     }
 
     //** Wait for underlying flushed to complete
@@ -4953,6 +5068,31 @@ log_printf(0, "RLOG: psid=" XIDT " rsid=" XIDT " inspect child gs.op_status=%d\n
 }
 
 //***********************************************************************
+// cache_hard_errors_func - Adds the pages thrown away because they couldn't be
+//     written to the hard errors reported from below
+//***********************************************************************
+
+gop_op_status_t cache_hard_errors_func(void *arg, int id)
+{
+    cache_inspect_t *ci = (cache_inspect_t *)arg;
+    lio_cache_segment_t *s = (lio_cache_segment_t *)ci->seg->priv;
+    gop_op_status_t status;
+
+    if (ci->rseg) {
+        status = cache_inspect_func(arg, id);
+    } else {
+        status = gop_sync_exec_status(segment_inspect(s->child_seg, ci->da, ci->fd, ci->inspect_mode, ci->bufsize, ci->args, ci->timeout));
+    }
+
+    segment_lock(ci->seg);
+    status.error_code += s->hard_errors;
+    segment_unlock(ci->seg);
+    if (status.error_code > 0) status.op_status = OP_STATE_FAILURE;
+
+    return(status);
+}
+
+//***********************************************************************
 // segcache_inspect - Issues integrity checks for the underlying segments
 //***********************************************************************
 
@@ -4962,8 +5102,16 @@ gop_op_generic_t *segcache_inspect(lio_segment_t *seg, data_attr_t *da, tbx_log_
     lio_ex3_inspect_command_t cmd = mode & INSPECT_COMMAND_BITS;
     cache_inspect_t *ci;
     lio_segment_t *rseg;
+    int hard_errors;
 
     rseg = recovery_seg_get(seg);  //** The inspect op keeps this reference until it's freed
+
+    hard_errors = 0;
+    if (cmd == INSPECT_HARD_ERRORS) {
+        segment_lock(seg);
+        hard_errors = s->hard_errors;
+        segment_unlock(seg);
+    }
 
     if ((cmd != INSPECT_SOFT_ERRORS) && (cmd != INSPECT_HARD_ERRORS) && (cmd != INSPECT_WRITE_ERRORS)) {
         info_printf(fd, 1, XIDT ":MAP: Cache segment maps to child " XIDT "\n", segment_id(seg), segment_id(s->child_seg));
@@ -4978,7 +5126,7 @@ gop_op_generic_t *segcache_inspect(lio_segment_t *seg, data_attr_t *da, tbx_log_
         }
     }
 
-    if (rseg) {
+    if ((rseg) || (hard_errors > 0)) {
         tbx_type_malloc_clear(ci, cache_inspect_t, 1);
         ci->seg = seg;
         ci->da = da;
@@ -4989,7 +5137,7 @@ gop_op_generic_t *segcache_inspect(lio_segment_t *seg, data_attr_t *da, tbx_log_
         ci->timeout = timeout;
         ci->rseg = rseg;
 
-        return(gop_tp_op_new(s->tpc_unlimited, NULL, cache_inspect_func, (void *)ci, cache_inspect_free, 1));
+        return(gop_tp_op_new(s->tpc_unlimited, NULL, (hard_errors > 0) ? cache_hard_errors_func : cache_inspect_func, (void *)ci, cache_inspect_free, 1));
     }
 
     return(segment_inspect(s->child_seg, da, fd, mode, bufsize, args, timeout));
@@ -5615,6 +5763,9 @@ void segcache_destroy(tbx_ref_t *ref)
 
         //** And make sure all the flushing tasks are complete
         cache_flush_pending_wait(seg, 1);
+
+        //** Anything still dirty couldn't be written.  A close has already done this so it's normally a no-op.
+        _cache_dirty_pages_discard(seg);
 
         //** and drop the cache pages
         cache_page_drop(seg, 0, XOT_MAX);

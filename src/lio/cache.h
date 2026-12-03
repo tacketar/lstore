@@ -205,6 +205,7 @@ struct lio_cache_segment_t {
     int n_ppages;
     int ppages_used;
     int ppages_flushing;
+    int hard_errors;              //** Dirty pages thrown away because they couldn't be written.  Protected by the segment lock.
     tbx_atomic_int_t dirty_bytes;
     ex_off_t last_page_buffer_offset;
     ex_off_t dirty_bytes_at_flush;
