@@ -371,13 +371,21 @@ gop_op_status_t seg_dirty_flush_fn(void *arg, int id)
     //** Update the counters
     cache_lock(c);
     s->dirty_flush_in_progress = 0;  //** If needed we can fire off a new dirty flush
-    s->cache_check_in_progress--;  //** Flag it as being finished
     cp->dirty_bytes_flushing -= s->dirty_bytes_at_flush;
 
     //** See if we wke up the dirty thread
     if (cp->dirty_bytes_flushing <= cp->dirty_bytes_unmute) {
         apr_thread_cond_broadcast(cp->dirty_trigger_unmute);
     }
+    cache_unlock(c);
+
+    //** Now move the partial pages into the cache so the next pass flushes them.  This can wait for free pages,
+    //** so it has to come after we stop counting against dirty_bytes_flushing.  Otherwise the dirty thread can
+    //** stay muted waiting on us and never flush anything to free up the space.
+    cache_ppages_push(seg);
+
+    cache_lock(c);
+    s->cache_check_in_progress--;  //** Flag it as being finished.  Segment destroy waits on this
     cache_unlock(c);
 
     return(status);

@@ -211,7 +211,8 @@ struct lio_cache_segment_t {
     ex_off_t priority_counter;
     ex_off_t ppage_max;
     ex_off_t page_size;
-    ex_off_t child_last_page;
+    ex_off_t child_last_page;     //** Offset of the last page the child has.  Only change it with both the cache and segment
+                                  //** locks held.  Reading it needs either.  Only truncate may lower it.
     ex_off_t total_size;
     lio_cache_stats_get_t stats;
 };
@@ -303,6 +304,7 @@ void cache_base_create(lio_cache_t *c, data_attr_t *da, int timeout);
 void *cache_cond_new(void *arg, int size);
 void cache_cond_free(void *arg, int size, void *data);
 gop_op_generic_t *cache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t hi, int timeout, int flush_stat_index);
+void cache_ppages_push(lio_segment_t *seg);
 int cache_release_pages(int n_pages, lio_page_handle_t *page, int rw_mode);
 void _cache_drain_writes(lio_segment_t *seg, lio_cache_page_t *p);
 void cache_advise(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t lo, ex_off_t hi, lio_page_handle_t *page, int *n_pages, int force_load, dio_range_lock_t *dnrg);

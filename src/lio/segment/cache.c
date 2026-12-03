@@ -1696,6 +1696,7 @@ lio_cache_page_t  *cache_page_force_get(lio_segment_t *seg, lio_segment_rw_hints
                     cache_lock(s->c);
                     ph.data->usage_count--;
                 } else {   //** No data on disk yet and if not in memory then it's all zero's so flag it as such
+                    memset(p->curr_data->ptr, 0, s->page_size);  //** Recycled pages still hold their old data
                     p->bit_fields = 0;
                 }
             } else if (rw_mode == CACHE_WRITE) {
@@ -1761,10 +1762,10 @@ gop_op_status_t cache_advise_fn(void *arg, int id)
     cache_advise_op_t *ca = (cache_advise_op_t *)arg;
     lio_segment_t *seg = ca->seg;
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
-    ex_off_t lo_row, hi_row, *poff, coff, poff2, io_size, new_last;
+    ex_off_t lo_row, hi_row, *poff, coff, poff2, io_size;
     lio_cache_page_t *p, *p2, *np;
     tbx_sl_iter_t it;
-    int err, max_pages;
+    int err, max_pages, n_load;
 
     //** Only works for READ ops
     if (ca->rw_mode != CACHE_READ) {
@@ -1785,22 +1786,15 @@ gop_op_status_t cache_advise_fn(void *arg, int id)
 
     max_pages = *ca->n_pages;
     *ca->n_pages = 0;
+    n_load = 0;
+    lio_page_handle_t load[(max_pages > 0) ? max_pages : 1];  //** Pages that have to be read from the child
 
     //** The calling routine has a lock and in order for us to do any prefetching  we need to flush the ppages
     dio_range_unlock(seg, ca->drng);
 
-    //** Grow things if needed
-    if (segment_size(s->child_seg) < segment_size(seg)) {
-        cache_lock(s->c);
-        segment_lock(seg);
-        new_last = (s->total_size-1) / s->page_size;
-        new_last *= s->page_size;
-        if (new_last > s->child_last_page) s->child_last_page = new_last;  //** Growing so never lower it
-        gop_sync_exec(lio_segment_truncate(s->child_seg, s->c->da, s->total_size, s->c->timeout));
-        if (s->recovery_seg) gop_sync_exec(lio_segment_truncate(s->recovery_seg, s->c->da, s->total_size, s->c->timeout));
-        cache_unlock(s->c);
-        segment_unlock(seg);
-    }
+    //** The child isn't grown here.  Pages past child_last_page have nothing on disk so they're zero filled below
+    //** instead of read.  Truncating the child to total_size on a miss would shrink away the space the child
+    //** reserves ahead of writes, only for the next write to grow it again.
 
     cache_lock(s->c);
     _cache_ppages_flush(seg, s->c->da, ca->lo, ca->hi); //** Flush any partial pages first
@@ -1850,6 +1844,18 @@ gop_op_status_t cache_advise_fn(void *arg, int id)
                     np->curr_data->usage_count++;
                     s->c->fn.s_page_access(s->c, np, ca->rw_mode, io_size);  //** Update page access information
 
+                    //** Same check as cache_page_force_get().  A page past child_last_page has nothing on disk.  It's a
+                    //** hole below the logical EOF, e.g. one followed by writes still sitting in the ppages, so it's all
+                    //** zeros.  Reading it from the child would read past the child's end and fail, turning the page into
+                    //** an error page that then fails any write to it.  Recycled pages aren't zeroed so do it here.
+                    if (coff > s->child_last_page) {
+                        memset(np->curr_data->ptr, 0, s->page_size);
+                        np->bit_fields &= ~C_EMPTY;
+                    } else {
+                        load[n_load] = ca->page[*ca->n_pages];
+                        n_load++;
+                    }
+
                     (*ca->n_pages)++;
                     if (*ca->n_pages >= max_pages) break;
                 } else {   //** Somebody else beat me to it so skip it
@@ -1873,8 +1879,8 @@ gop_op_status_t cache_advise_fn(void *arg, int id)
 
     cache_unlock(s->c);
 
-    if (*ca->n_pages > 0) {
-        cache_rw_pages(seg, ca->rw_hints, ca->page, *(ca->n_pages), ca->rw_mode, 0, ca->drng);
+    if (n_load > 0) {  //** Only the pages the child has.  The rest were zero filled above.
+        cache_rw_pages(seg, ca->rw_hints, load, n_load, ca->rw_mode, 0, ca->drng);
     }
 
     log_printf(5, "END seg=" XIDT " lo=" XOT " hi=" XOT " n_pages=%d\n", segment_id(seg), ca->lo, ca->hi, *ca->n_pages);
@@ -3437,6 +3443,25 @@ int _cache_ppages_flush(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off
 }
 
 //*******************************************************************************
+// cache_ppages_push - Moves a segment's partial pages into cache pages so a later
+//     flush writes them out.  For the cache's dirty thread.  This needs free cache
+//     pages so it can block until dirty pages get flushed.  Never call it from
+//     inside a flush that the dirty flushing waits on.  Skips if a partial page
+//     flush is already running.
+//*******************************************************************************
+
+void cache_ppages_push(lio_segment_t *seg)
+{
+    lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
+
+    if (s->direct_io) return;
+
+    cache_lock(s->c);
+    if (s->ppages_flushing == 0) _cache_ppages_flush(seg, s->c->da, 0, -1);
+    cache_unlock(s->c);
+}
+
+//*******************************************************************************
 // cache_ppages_handle - Process partail page requests storing them in interim
 //     staging area
 //
@@ -4300,14 +4325,11 @@ gop_op_status_t cache_flush_range_gop_func(void *arg, int id)
         goto finished;
     }
 
-    //** Flush the partial pages first if needed. Don't wait on an in-flight ppage flush for background flushes
-    //** because if the cache is under lots of pressure this is the vent to keep from deadlocking.
-    //** Durable flushes already handled this above.
-    if (!cop->durable) {
-        cache_lock(s->c);
-        if (s->ppages_flushing == 0) _cache_ppages_flush(cop->seg, cop->da, lo, hi);
-        cache_unlock(s->c);
-    }
+    //** Background flushes don't touch the partial pages.  Moving them into the cache needs free pages, and under
+    //** pressure the only way to get those is for this flush to finish.  The dirty thread's flush stays muted
+    //** waiting on us, and a full flush makes the others kick out, so nothing else frees space.  The dirty
+    //** thread pushes them with cache_ppages_push() once this flush has finished instead.
+    //** Durable flushes already handled them above.
 
     //** Push myself on the flush stack
     segment_lock(cop->seg);
@@ -4445,7 +4467,7 @@ finished:
 // _cache_flush_range_gop - Flush dirty pages to disk
 //    If durable=1 the flush waits for any in-flight partial page flush so
 //    everything written before the call is covered.  Background/pressure
-//    flushes must use durable=0 so they never block on a ppage flush.
+//    flushes must use durable=0 so they never touch the partial pages.
 //***********************************************************************
 
 static gop_op_generic_t *_cache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t hi, int timeout, int flush_stat_index, int durable)
