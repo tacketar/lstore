@@ -263,9 +263,7 @@ int _safe_page_copy(lio_segment_t *seg, lio_cache_page_t *p, int src_is_page, vo
 //*******************************************************************************
 
 //*******************************************************************************
-//  dio_range_overlap - Returns 1 if the two locks share a page.  This used to
-//     be !((a->hi < b->lo) && (a->lo > b->hi)), which is always true, so
-//     every lock conflicted with every other one on the segment.
+//  dio_range_overlap - Returns 1 if the two locks share a page.
 //*******************************************************************************
 
 static inline int dio_range_overlap(dio_range_lock_t *a, dio_range_lock_t *b)
@@ -1383,7 +1381,10 @@ int full_page_overlap(ex_off_t poff, ex_off_t psize, ex_off_t lo, ex_off_t hi)
 //*******************************************************************************
 //  _cache_drain_writes - Waits for all writes to complete.
 //
-//  NOTE: Assumes segment is locked and the C_TORELEASE flag is set
+//  NOTE: The cache lock must be held, since the wait is on it.  The segment
+//        lock must not be: it'd stay held for the whole wait, and the release
+//        that wakes us takes the cache lock and then the segment lock, so it
+//        would deadlock.  Assumes the C_TORELEASE flag is set.
 //*******************************************************************************
 
 void _cache_drain_writes(lio_segment_t *seg, lio_cache_page_t *p)
@@ -1417,7 +1418,10 @@ void _cache_drain_writes(lio_segment_t *seg, lio_cache_page_t *p)
 //*******************************************************************************
 //  _cache_wait_for_page - Waits for a page to become accessible.
 //
-//  NOTE: Assumes segment is locked and the appropriate access_pending is set
+//  NOTE: The cache lock must be held, since the wait is on it.  The segment
+//        lock must not be: it'd stay held for the whole wait, and the release
+//        that wakes us takes the cache lock and then the segment lock, so it
+//        would deadlock.  Assumes the appropriate access_pending is set.
 //*******************************************************************************
 
 void _cache_wait_for_page(lio_segment_t *seg, int rw_mode, lio_cache_page_t *p)
