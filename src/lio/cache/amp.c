@@ -576,6 +576,7 @@ void _amp_process_waiters(lio_cache_t *c)
     log_printf(15, "tbx_stack_count(pending_free_tasks)=%d\n", tbx_stack_count(cp->pending_free_tasks));
     while ((cache_cond = (lio_cache_cond_t *)tbx_stack_pop(cp->pending_free_tasks)) != NULL) {
         log_printf(15, "waking up pending task cache_cond=%p stack_size left=%d\n", cache_cond, tbx_stack_count(cp->pending_free_tasks));
+        cache_cond->count = 0;  //** No longer queued, so the thread can go
         apr_thread_cond_signal(cache_cond->cond);    //** Wake up the paused thread
     }
 }
@@ -1132,17 +1133,20 @@ ex_off_t _amp_force_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t b
             top = 1;
             pch = tbx_pch_reserve(s->c->cond_coop);
             cache_cond = (lio_cache_cond_t *)tbx_pch_data(&pch);
-            cache_cond->count = 0;
 
             tbx_stack_move_to_bottom(cp->pending_free_tasks);
             tbx_stack_insert_below(cp->pending_free_tasks, cache_cond);  //** Add myself to the bottom
         } else {
             tbx_stack_push(cp->pending_free_tasks, cache_cond);  //** I go on the top
         }
+        cache_cond->count = 1;  //** Queued.  _amp_process_waiters() clears it when it takes me off the stack
 
         log_printf(15, "not enough space so waiting cache_cond=%p freed_bytes=" XOT " bytes_to_free=" XOT " dirty=" XOT "\n", cache_cond, freed_bytes, bytes_to_free, c->stats.dirty_bytes);
-        //** Now wait until it's my turn
-        apr_thread_cond_wait(cache_cond->cond, c->lock);
+        //** Now wait until it's my turn.  The wait can return without a signal, and I can't leave while I'm still on the
+        //** stack since the cond goes back to the pool when I'm done.  So keep waiting until I've been taken off.
+        while (cache_cond->count == 1) {
+            apr_thread_cond_wait(cache_cond->cond, c->lock);
+        }
 
         bytes_left = bytes_to_free - freed_bytes;
         freed_bytes += _amp_attempt_free_mem(c, page_seg, bytes_left);
