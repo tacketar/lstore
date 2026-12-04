@@ -637,7 +637,7 @@ gop_op_status_t amp_prefetch_fn(void *arg, int id)
         n_pages = CACHE_MAX_PAGES_RETURNED;
         dio_range_lock_set(&drng, CACHE_READ, offset, ap->hi, s->pio_execing, s->page_size);
         dio_range_lock(seg, &drng);
-        cache_advise(ap->seg, NULL, CACHE_READ, offset, ap->hi, page, &n_pages, 1, &drng);
+        cache_advise(ap->seg, NULL, CACHE_READ, offset, ap->hi, page, &n_pages, 1, 1, &drng);
         log_printf(_amp_logging, "seg=" XIDT " lo=" XOT " hi=" XOT " n_pages=%d\n", segment_id(ap->seg), offset, ap->hi, n_pages);
         if (n_pages == 0) { //** Hit an existing page
             cache_lock(s->c);
@@ -1319,8 +1319,15 @@ void amp_update(lio_cache_t *c, lio_segment_t *seg, int rw_mode, ex_off_t lo, ex
     //** Adjust the read range prefetch params
     cache_lock(s->c);
 
+    //** Only continue a stream if the page just before the miss is cached and was read.  The stream table outlives
+    //** the pages, so on its own a random read next to the end of an old stream would look sequential and prefetch.
     offset = lo - s->page_size;
-    pps = _amp_stream_get(c, seg, offset, -1, NULL);
+    pps = NULL;
+    p2 = tbx_list_search(s->pages, (tbx_sl_key_t *)(&offset));
+    if (p2 != NULL) {
+        lp2 = (lio_page_amp_t *)p2->priv;
+        if ((lp2->bit_fields & CAMP_ACCESSED) > 0) pps = _amp_stream_get(c, seg, offset, -1, NULL);
+    }
     prevp = (pps == NULL) ? 0 : pps->prefetch_size;
     log_printf(_amp_slog, "seg=" XIDT " hi=" XOT " pps=%p prevp=%d npages=%d lo=" XOT " hi=" XOT "\n", segment_id(seg), hi, pps, prevp, npages, lo, hi);
     ps = _amp_stream_get(c, seg, hi, nbytes, NULL);

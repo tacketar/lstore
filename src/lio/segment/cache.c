@@ -119,6 +119,7 @@ typedef struct {
     ex_off_t hi;
     int rw_mode;
     int force_wait;
+    int is_prefetch;
     lio_page_handle_t *page;
     int *n_pages;
     lio_segment_rw_hints_t *rw_hints;
@@ -2003,7 +2004,9 @@ gop_op_status_t cache_advise_fn(void *arg, int id)
                     ca->page[*ca->n_pages].p = np;
                     ca->page[*ca->n_pages].data = np->curr_data;
                     np->curr_data->usage_count++;
-                    s->c->fn.s_page_access(s->c, np, ca->rw_mode, io_size);  //** Update page access information
+                    //** A prefetched page isn't accessed until a reader gets to it.  Marking it now would hide an unread
+                    //** prefetch from the eviction, and that's what tells AMP to shrink the stream's prefetch size.
+                    if (ca->is_prefetch == 0) s->c->fn.s_page_access(s->c, np, ca->rw_mode, io_size);  //** Update page access information
 
                     //** Same check as cache_page_force_get().  A page past child_last_page has nothing on disk.  It's a
                     //** hole below the logical EOF, e.g. one followed by writes still sitting in the ppages, so it's all
@@ -2051,9 +2054,11 @@ gop_op_status_t cache_advise_fn(void *arg, int id)
 
 //*******************************************************************************
 // cache_advise - Inform the cache system about the immediate R/W intent
+//    is_prefetch=1 says nobody is reading the pages yet so they aren't
+//    marked as accessed.
 //*******************************************************************************
 
-void cache_advise(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t lo, ex_off_t hi, lio_page_handle_t *page, int *n_pages, int force_wait, dio_range_lock_t *drng)
+void cache_advise(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t lo, ex_off_t hi, lio_page_handle_t *page, int *n_pages, int force_wait, int is_prefetch, dio_range_lock_t *drng)
 {
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     ex_off_t lo_row, hi_row, nbytes, *poff;
@@ -2099,6 +2104,7 @@ void cache_advise(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_m
         ca.lo = lo;
         ca.hi = hi;
         ca.force_wait = force_wait;
+        ca.is_prefetch = is_prefetch;
         ca.rw_mode = rw_mode;
         ca.page = page;
         ca.n_pages = n_pages;
@@ -2835,7 +2841,7 @@ int cache_read_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, i
         s->c->fn.cache_miss_tag(s->c, seg, CACHE_READ, lo_row, hi_row, lo_row, cache_missed);
         cache_unlock(s->c);
 
-        cache_advise(seg, rw_hints, CACHE_READ, lo_row, hi_row, page, n_pages, 0, drng);
+        cache_advise(seg, rw_hints, CACHE_READ, lo_row, hi_row, page, n_pages, 0, 0, drng);
         log_printf(15, "seg=" XIDT " cache_advise lo=" XOT " hi=" XOT " n_pages=%d\n", segment_id(seg), lo_row, hi_row, *n_pages);
         if (*n_pages > 0) {
             for (i=0; i < *n_pages; i++) {

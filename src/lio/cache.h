@@ -311,7 +311,7 @@ gop_op_generic_t *cache_flush_range_gop(lio_segment_t *seg, data_attr_t *da, ex_
 void cache_ppages_push(lio_segment_t *seg);
 int cache_release_pages(int n_pages, lio_page_handle_t *page, int rw_mode);
 void _cache_drain_writes(lio_segment_t *seg, lio_cache_page_t *p);
-void cache_advise(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t lo, ex_off_t hi, lio_page_handle_t *page, int *n_pages, int force_load, dio_range_lock_t *dnrg);
+void cache_advise(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t lo, ex_off_t hi, lio_page_handle_t *page, int *n_pages, int force_wait, int is_prefetch, dio_range_lock_t *drng);
 void _cache_stats_fold(lio_cache_t *c, lio_segment_t *seg);
 
 
