@@ -1908,6 +1908,7 @@ int lio_fs_flush(lio_fs_t *fs, lio_fd_t *fd)
 ex_off_t lio_fs_copy_file_range(lio_fs_t *fs, lio_fd_t *fd_in, off_t offset_in, lio_fd_t *fd_out, off_t offset_out, size_t size)
 {
     int err;
+    ex_off_t ssize, nbytes;
 
     if (fd_in == NULL) {
         log_printf(0, "ERROR: Got a null LFS fd_in handle\n");
@@ -1921,19 +1922,26 @@ ex_off_t lio_fs_copy_file_range(lio_fs_t *fs, lio_fd_t *fd_in, off_t offset_in, 
 
     log_printf(2, "START copy_file_range src=%s dest=%s\n", fd_in->path, fd_out->path);
 
+    //** Only what's in the source can be copied.  Like copy_file_range() we return how much that was, so it comes up
+    //** short at the end of the source and is 0 past it, which tells the caller it's done.
+    ssize = lio_size(fd_in);
+    nbytes = (offset_in < ssize) ? ssize - offset_in : 0;
+    if (size < (size_t)nbytes) nbytes = size;
+    if (nbytes == 0) return(0);
+
     FS_MON_OBJ_CREATE_IRATE(size, "FS_COPY_FILE_RANGE: fin=%s fout=%s off_in=" OT " off_out=" OT " size=" ST, fd_in->fh->fname, fd_out->fh->fname, offset_in, offset_out, size);
     tbx_monitor_obj_reference(&mo, &(fd_in->fh->mo));
     tbx_monitor_obj_reference(&mo, &(fd_out->fh->mo));
 
     //** Do the copy op
-    err = gop_sync_exec(lio_cp_lio2lio_gop(fd_in, fd_out, 0, NULL, offset_in, offset_out, size, 0, fs->rw_hints));
+    err = gop_sync_exec(lio_cp_lio2lio_gop(fd_in, fd_out, 0, NULL, offset_in, offset_out, nbytes, 0, fs->rw_hints));
     if (err != OP_STATE_SUCCESS) {
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EIO");
         return(-EIO);
     }
 
     FS_MON_OBJ_DESTROY();
-    return(size);
+    return(nbytes);
 
 }
 
@@ -2090,7 +2098,8 @@ int lio_fs_copy_local2lio(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *sr
         return(-1);
     }
 
-    dfd = lio_fs_open(fs, ug, dest_lio_fname, LIO_READ_MODE);
+    //** Open it for writing so the write access is checked.  do_truncate handles any truncating.
+    dfd = lio_fs_open(fs, ug, dest_lio_fname, LIO_WRITE_MODE|LIO_CREATE_MODE);
     if (!dfd) {
         tbx_io_fclose(sfd);
         log_printf(1, "ERROR: Failed opening destination lio file: %s\n", dest_lio_fname);
@@ -2140,13 +2149,14 @@ int lio_fs_copy_lio2lio(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *src_
     int err, exec_mode, ftype;
 
     //** Set things up
-    sfd = lio_fs_open(fs, ug, dest_lio_fname, LIO_READ_MODE);
+    sfd = lio_fs_open(fs, ug, src_lio_fname, LIO_READ_MODE);
     if (!sfd) {
         log_printf(1, "ERROR: Failed opening liosrc file: %s\n", src_lio_fname);
         return(-1);
     }
 
-    dfd = lio_fs_open(fs, ug, dest_lio_fname, LIO_READ_MODE);
+    //** The data goes in at offset, so create the destination if needed but don't truncate it
+    dfd = lio_fs_open(fs, ug, dest_lio_fname, LIO_WRITE_MODE|LIO_CREATE_MODE);
     if (!dfd) {
         lio_fs_close(fs, sfd);
         log_printf(1, "ERROR: Failed opening destination lio file: %s\n", dest_lio_fname);

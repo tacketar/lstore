@@ -2643,9 +2643,9 @@ gop_op_status_t cp_seg2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
     tbx_tbuf_t tbuf;
     ex_tbx_iovec_t iov;
 
-    //**Check that the source range is good
+    //**Check that the source range is good.  The source is in the segment so its data_size is -1.  Use the segment's size.
     send = op->offset + op->len;
-    if (send > sfh->data_size) return(gop_failure_status);
+    if (send > lio_size(op->slfd)) return(gop_failure_status);
 
     //** Make sure the destination is in the metadata tier
     dfinal = (dend > dsize) ? dend : dsize;
@@ -2673,25 +2673,29 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     lio_file_handle_t *dfh = op->dlfd->fh;
     char *buffer;
     ex_off_t bufsize;
-    ex_off_t dend, dsize;
+    ex_off_t dend, dsize, ssize;
     int used, dmd;
     const int sigsize = 10*1024;
     char sig1[sigsize], sig2[sigsize];
 
-    //** See if some of the data is stored as metadata.
-    dsize = lio_size(op->slfd);
-    if (op->len == -1) {
-        op->len = dsize - op->offset;
+    //** Get the range and the destination's size when we're done.  Only what's in the source can be copied, so a range
+    //** running past its end stops there.  The destination keeps anything past the range unless it's truncated.
+    ssize = lio_size(op->slfd);
+    if ((op->len == -1) || ((op->offset + op->len) > ssize)) {
+        op->len = ssize - op->offset;
+        if (op->len < 0) op->len = 0;
+    }
+    if ((op->len == 0) && (op->truncate == 0)) {  //** Nothing to copy so leave the destination alone
+        status = gop_success_status;
+        goto finished;
     }
     dend = op->offset2 + op->len;
-    if (op->truncate == 1) {
-        dsize = dend;
-    } else if (dend > dsize) {
-        dsize = dend;
-    }
+    dsize = lio_size(op->dlfd);
+    if ((op->truncate == 1) || (dend > dsize)) dsize = dend;
 
-    //** This tells us if after the operation completes where the data should reside.
-    dmd = ((dend < dfh->lc->small_files_in_metadata_max_size) || (dsize < dfh->lc->small_files_in_metadata_max_size)) ? 1 : 0;
+    //** This tells us where the data should reside after the operation completes.  It goes by the destination's
+    //** final size, so a small range copied into a big file leaves the file in the segment.
+    dmd = (dsize < dfh->lc->small_files_in_metadata_max_size) ? 1 : 0;
     if (sfh->data_size != -1) { //** Source is MD
         if (dmd) { //** Dest is MD
             status = cp_md2md(op, dend, dsize);
@@ -2707,15 +2711,20 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     //** If we made it there then both source and dest should be in the segment
     lio_adjust_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1, 0);  //** Make sure the destintation is in the segment tier
 
-    //** Check if we can do a depot->depot direct copy
-    used = 0;
-    segment_signature(sfh->seg, sig1, &used, sigsize);
-    used = 0;
-    segment_signature(dfh->seg, sig2, &used, sigsize);
-
+    //** Check if we can do a depot->depot direct copy.  The clone makes the destination an exact copy of the whole
+    //** source, so it can only stand in for a copy of all of the source to the start of a destination that's no bigger.
+    //** For any other range it would put the data in the wrong place, copy more than was asked for, or drop the end
+    //** of the destination.
     status = gop_failure_status;
-    if ((strcmp(sig1, sig2) == 0) && ((op->cp_hints & LIO_COPY_INDIRECT) == 0)) {
-        status = gop_sync_exec_status(segment_clone(sfh->seg, dfh->lc->da, &(dfh->seg), CLONE_STRUCT_AND_DATA, NULL, dfh->lc->timeout));
+    if ((op->offset == 0) && (op->offset2 == 0) && (op->len >= ssize) && (lio_size(op->dlfd) <= ssize) && ((op->cp_hints & LIO_COPY_INDIRECT) == 0)) {
+        used = 0;
+        segment_signature(sfh->seg, sig1, &used, sigsize);
+        used = 0;
+        segment_signature(dfh->seg, sig2, &used, sigsize);
+
+        if (strcmp(sig1, sig2) == 0) {
+            status = gop_sync_exec_status(segment_clone(sfh->seg, dfh->lc->da, &(dfh->seg), CLONE_STRUCT_AND_DATA, NULL, dfh->lc->timeout));
+        }
     }
 
     //** If the signatures don't match or the clone failed do a slow indirect copy passing through the client
@@ -2727,7 +2736,8 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
             tbx_type_malloc(buffer, char, bufsize+1);
             TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LIO2LIO].submitted);
         }
-        status = gop_sync_exec_status(lio_segment_copy_gop(dfh->lc->tpc_unlimited, dfh->lc->da, op->rw_hints, sfh->seg, dfh->seg, op->offset, op->offset2, op->len, bufsize, buffer, 1, dfh->lc->timeout));
+        //** Only truncate if asked.  Otherwise copying a range into the middle of a file would cut off the rest of it.
+        status = gop_sync_exec_status(lio_segment_copy_gop(dfh->lc->tpc_unlimited, dfh->lc->da, op->rw_hints, sfh->seg, dfh->seg, op->offset, op->offset2, op->len, bufsize, buffer, op->truncate, dfh->lc->timeout));
 
         //** Clean up
         if (op->buffer == NULL) {

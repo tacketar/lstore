@@ -227,14 +227,15 @@ gop_op_status_t lio_segment_copy_gop_func(void *arg, int id)
     rbuf = &tbuf1;
     wbuf = &tbuf2;
 
-    //** Check the length
+    //** Check the length.  Cap it at len before sizing the first read.  Otherwise that read can take more than
+    //** len, which copies too much and leaves nbytes negative, so the loop reads on past the end of the source.
     nbytes = segment_size(sc->src) - sc->src_offset;
+    if ((sc->len != -1) && (sc->len < nbytes)) nbytes = sc->len;
     if (nbytes < 0) {
         rlen = bufsize;
     } else {
         rlen = (nbytes > bufsize) ? bufsize : nbytes;
     }
-    if ((sc->len != -1) && (sc->len < nbytes)) nbytes = sc->len;
 
     //** Go ahead and reserve the space in the destintaion
     dend = sc->dest_offset + nbytes;
