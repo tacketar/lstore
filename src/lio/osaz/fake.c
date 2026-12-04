@@ -193,6 +193,7 @@ lio_os_authz_t *osaz_fake_create(lio_service_manager_t *ess, tbx_inip_file_t *if
     osaz->ug_hint_init = osaz_fake_ug_hint_init;
     osaz->ug_hint_free = osaz_fake_ug_hint_free;
     osaz->ug_hint_release = osaz_fake_ug_hint_release;
+    osaz->ns_acl_add = osaz_fake_ns_acl_add;
 
     return(osaz);
 }
