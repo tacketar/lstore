@@ -112,5 +112,10 @@ void cache_base_create(lio_cache_t *c, data_attr_t *da, int timeout)
     c->stats.op_stats.op[CACHE_OP_SLOT_DIRECT_READ_BYTES].type = TBX_STATS_TYPE_BYTE;
     c->stats.op_stats.op[CACHE_OP_SLOT_DIRECT_WRITE_BYTES].type = TBX_STATS_TYPE_BYTE;
     c->stats.op_stats.op[CACHE_OP_SLOT_DIRECT_IO_DT].type = TBX_STATS_TYPE_TIME_2;
+    c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_READ_BYTES].type = TBX_STATS_TYPE_BYTE;
+    c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_WRITE_BYTES].type = TBX_STATS_TYPE_BYTE;
+    c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_IO_DT].type = TBX_STATS_TYPE_TIME_2;
+    c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_FLUSH_BYTES].type = TBX_STATS_TYPE_BYTE;
+    c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_FLUSH_DT].type = TBX_STATS_TYPE_TIME_1;
 }
 

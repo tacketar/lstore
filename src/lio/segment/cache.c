@@ -1205,6 +1205,40 @@ fail:
 
 
 //*******************************************************************************
+// cache_user_stats_add - Counts a read or write request made to the segment.  Every request is
+//     counted once here however it's served: cache pages, ppages, or direct I/O.
+//*******************************************************************************
+
+static void cache_user_stats_add(lio_cache_segment_t *s, int rw_mode, ex_off_t nbytes)
+{
+    apr_thread_mutex_lock(s->stats_lock);
+    if (rw_mode == CACHE_READ) {
+        s->stats.user.read_count++;
+        s->stats.user.read_bytes += nbytes;
+    } else {
+        s->stats.user.write_count++;
+        s->stats.user.write_bytes += nbytes;
+    }
+    apr_thread_mutex_unlock(s->stats_lock);
+}
+
+//*******************************************************************************
+// cache_rw_op_stats_finish - Marks a cache_rw_func() op finished in the op stats and adds its time.
+//     Every way out of cache_rw_func() after the op is counted as submitted has to call this.
+//*******************************************************************************
+
+static void cache_rw_op_stats_finish(lio_cache_segment_t *s, int stat_index, apr_time_t start, int failed)
+{
+    if (failed) TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].errors);
+    TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].finished);
+    if (stat_index == CACHE_OP_SLOT_READ_OP) {
+        TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_IO_DT].submitted, apr_time_now() - start);
+    } else {
+        TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_IO_DT].finished, apr_time_now() - start);
+    }
+}
+
+//*******************************************************************************
 // cache_direct_rw_func - Function for reading/writing and bypass the cache
 //*******************************************************************************
 
@@ -1240,6 +1274,7 @@ gop_op_status_t cache_direct_rw_func(void *arg, int id)
 
     TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].finished);
     TBX_STATS_ADD(s->c->stats.op_stats.op[stat_index+1].finished, nbytes);
+    cache_user_stats_add(s, cop->rw_mode, nbytes);
 
     dt = apr_time_now() - dt;
     if (cop->rw_mode == CACHE_READ) {
@@ -1763,10 +1798,11 @@ int cache_rw_pages(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, lio_pag
 }
 
 //*******************************************************************************
-// cache_page_force_get - Waits until the requested page is loaded
+// cache_page_force_get - Waits until the requested page is loaded.  If fetched isn't NULL it's set to 1
+//     if the page had to be read from the child and 0 otherwise.
 //*******************************************************************************
 
-lio_cache_page_t  *cache_page_force_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t poff, ex_off_t lo, ex_off_t hi, dio_range_lock_t *r)
+lio_cache_page_t  *cache_page_force_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t poff, ex_off_t lo, ex_off_t hi, int *fetched, dio_range_lock_t *r)
 {
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     lio_cache_page_t *p, *p2;
@@ -1775,6 +1811,7 @@ lio_cache_page_t  *cache_page_force_get(lio_segment_t *seg, lio_segment_rw_hints
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_PAGE_FORCE_GET].submitted);
     dt = apr_time_now();
+    if (fetched) *fetched = 0;
 
     off_row = poff / s->page_size;
     off_row = off_row * s->page_size;
@@ -1815,6 +1852,7 @@ lio_cache_page_t  *cache_page_force_get(lio_segment_t *seg, lio_segment_rw_hints
                     p->curr_data->usage_count++;
                     cache_unlock(s->c);  //** Now prep it
                     cache_rw_pages(seg, rw_hints, &ph, 1, CACHE_READ, 0, r);
+                    if (fetched) *fetched = 1;
                     cache_lock(s->c);
                     ph.data->usage_count--;
                 } else {   //** No data on disk yet and if not in memory then it's all zero's so flag it as such
@@ -1830,6 +1868,7 @@ lio_cache_page_t  *cache_page_force_get(lio_segment_t *seg, lio_segment_rw_hints
                         p->curr_data->usage_count++;
                         cache_unlock(s->c);  //** Now prep it
                         cache_rw_pages(seg, rw_hints, &ph, 1, CACHE_READ, 0, r);
+                        if (fetched) *fetched = 1;
                         cache_lock(s->c);
                         ph.data->usage_count--;
                     } else {  //** We are growing the file and not a full page so blank it
@@ -2805,7 +2844,7 @@ int cache_read_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, i
             }
             *hi_got = page[*n_pages-1].p->offset + s->page_size - 1;
         } else {
-            p = cache_page_force_get(seg, rw_hints, CACHE_READ, lo_row, lo, hi, drng);  //** This routine does it's own seg locking
+            p = cache_page_force_get(seg, rw_hints, CACHE_READ, lo_row, lo, hi, NULL, drng);  //** This routine does it's own seg locking
             if (p != NULL) {
                 *n_pages = 1;
                 log_printf(15, "PAGE_GET seg=" XIDT " forcing page load lo_row=" XOT "\n", segment_id(seg), lo_row);
@@ -2834,10 +2873,25 @@ int cache_read_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, i
 }
 
 //*******************************************************************************
-//  cache_write_pages_get - Retrieves pages from cache over the given range for WRITING
+// page_range_overlap - Returns how many bytes of [lo, hi] fall in the page starting at poff
 //*******************************************************************************
 
-int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int mode, ex_off_t lo, ex_off_t hi, ex_off_t *hi_got, lio_page_handle_t *page, tbx_iovec_t *iov, int *n_pages, tbx_tbuf_t *buf, ex_off_t bpos_start, void **cache_missed, ex_off_t master_size, dio_range_lock_t *r)
+static ex_off_t page_range_overlap(ex_off_t poff, ex_off_t page_size, ex_off_t lo, ex_off_t hi)
+{
+    ex_off_t start, end;
+
+    start = (poff > lo) ? poff : lo;
+    end = poff + page_size - 1;
+    if (end > hi) end = hi;
+    return((end >= start) ? end - start + 1 : 0);
+}
+
+//*******************************************************************************
+//  cache_write_pages_get - Retrieves pages from cache over the given range for WRITING.
+//     fetched returns how many bytes of [lo, hi] are in pages that had to be read from the child first.
+//*******************************************************************************
+
+int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int mode, ex_off_t lo, ex_off_t hi, ex_off_t *hi_got, ex_off_t *fetched, lio_page_handle_t *page, tbx_iovec_t *iov, int *n_pages, tbx_tbuf_t *buf, ex_off_t bpos_start, void **cache_missed, ex_off_t master_size, dio_range_lock_t *r)
 {
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     ex_off_t lo_row, hi_row, *poff, old_hi, coff, pstart, page_off;
@@ -2845,12 +2899,13 @@ int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, 
     lio_page_handle_t pload[2];
     lio_cache_page_t *p, *np;
     int pload_index[2], i;
-    int err, skip_mode, can_get, pload_count, max_pages;
+    int err, skip_mode, can_get, pload_count, max_pages, loaded;
     int flush_skip = 0;
     ex_off_t dt;
 
     TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_WRITE_PAGES_GET_CALL].submitted);
     dt = apr_time_now();
+    *fetched = 0;
 
     max_pages = *n_pages;
     *n_pages = 0;
@@ -3142,8 +3197,9 @@ int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, 
     //** Check if there are missing pages, if so force the loading if needed
     if ((*n_pages == 0) && (mode == CACHE_DOBLOCK)) {
         log_printf(15, "PAGE_GET seg=" XIDT " forcing page load lo_row=" XOT "\n", segment_id(seg), lo_row);
-        p = cache_page_force_get(seg, rw_hints, CACHE_WRITE, lo_row, lo, hi, r);  //** This routine does it's own seg locking
+        p = cache_page_force_get(seg, rw_hints, CACHE_WRITE, lo_row, lo, hi, &loaded, r);  //** This routine does it's own seg locking
         if (p != NULL) {
+            if (loaded) *fetched = page_range_overlap(lo_row, s->page_size, lo, hi);
             cache_lock(s->c);
             _cache_add_page_to_list(s->c, p, &page[*n_pages], &iov[*n_pages], CACHE_WRITE, master_size, s->page_size);
             p->access_pending[CACHE_WRITE]--;  //** Both force_get and add_page_to_list update this so adjust for double counting
@@ -3156,6 +3212,9 @@ int cache_write_pages_get(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, 
         }
     } else  if (pload_count > 0) { //** If needed load some pages before returning
         err = cache_rw_pages(seg, rw_hints, pload, pload_count, CACHE_READ, 0, r);
+        for (i=0; i<pload_count; i++) {
+            *fetched += page_range_overlap(pload[i].p->offset, s->page_size, lo, hi);
+        }
         if (err > 0) { //** Handle any errors that may have occurred
             for (i=0; i<pload_count; i++) {
                 if (pload[i].data->ptr == NULL)  {
@@ -3531,6 +3590,7 @@ int _cache_ppages_flush_list(lio_segment_t *seg, data_attr_t *da, tbx_stack_t *p
     ex_off_t *rng, r[2];
     int n_ranges, slot;
     ex_off_t nbytes, len;
+    apr_time_t dt;
     gop_op_status_t status;
 
     if (tbx_stack_count(pp_list) == 0) return(0);
@@ -3538,6 +3598,7 @@ int _cache_ppages_flush_list(lio_segment_t *seg, data_attr_t *da, tbx_stack_t *p
     if (s->ppages_flushing != 0) _cache_ppages_wait_for_flush_to_complete(s);   //** Flushing ppages so wait until finished
 
     s->ppages_flushing = 1;  //** Let everyone know I'm flushing now
+    dt = apr_time_now();
 
     log_printf(5, "Flushing ppages seg=" XIDT " tbx_stack_count(pp_list)=%d  ppages_unused=%d\n", segment_id(seg), tbx_stack_count(pp_list), tbx_stack_count(s->ppages_unused));
 
@@ -3639,6 +3700,13 @@ int _cache_ppages_flush_list(lio_segment_t *seg, data_attr_t *da, tbx_stack_t *p
     log_printf(5, "Flush completed pp_max=" XOT "\n", s->ppage_max);
     apr_thread_cond_broadcast(s->ppages_cond);
 
+    TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_FLUSH_OP].submitted);
+    TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_FLUSH_OP].finished);
+    if (status.op_status != OP_STATE_SUCCESS) TBX_STATS_INC(s->c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_FLUSH_OP].errors);
+    TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_FLUSH_BYTES].submitted, nbytes);
+    TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_FLUSH_BYTES].finished, nbytes);
+    TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_FLUSH_DT].submitted, apr_time_now() - dt);
+
     tbx_free(ex_iov);
     tbx_free(iov);
     return((status.op_status == OP_STATE_SUCCESS) ? 0 : 1);
@@ -3703,14 +3771,15 @@ void cache_ppages_push(lio_segment_t *seg)
 }
 
 //*******************************************************************************
-// cache_ppages_handle - Process partail page requests storing them in interim
-//     staging area
+// _cache_ppages_handle - Process partail page requests storing them in interim
+//     staging area.  Returns 1 if the whole range was handled, 0 if not and lo/hi/bpos
+//     are trimmed to what's left, or -1 if a ppages flush failed.
 //
 //     tb_err is used to return the number of bad bytes in the tbuf during the copy.
 //          It's treated an accumulator and should be initialized by the calling program.
 //*******************************************************************************
 
-int cache_ppages_handle(lio_segment_t *seg, data_attr_t *da, int rw_mode, ex_off_t *lo, ex_off_t *hi, ex_off_t *len, ex_off_t *bpos, tbx_tbuf_t *tbuf, int *tb_err)
+static int _cache_ppages_handle(lio_segment_t *seg, data_attr_t *da, int rw_mode, ex_off_t *lo, ex_off_t *hi, ex_off_t *len, ex_off_t *bpos, tbx_tbuf_t *tbuf, int *tb_err)
 {
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     lio_cache_partial_page_t *pp;
@@ -3977,9 +4046,9 @@ int cache_ppages_handle(lio_segment_t *seg, data_attr_t *da, int rw_mode, ex_off
         log_printf(5, "Triggering a flush\n");
 
         err = _cache_ppages_flush(seg, da, 0, -1);
-        if (err != 0) {
+        if (err != 0) {  //** Has to be -1.  1 means we handled it all and cache_rw_func() would drop the data and return success.
             cache_unlock(s->c);
-            return(err);
+            return(-1);
         }
 
         //** During the flush we lost the lock and so the pages could have been loaded
@@ -3990,7 +4059,7 @@ int cache_ppages_handle(lio_segment_t *seg, data_attr_t *da, int rw_mode, ex_off
         log_printf(5, "RECURSE lo=" XOT " hi=" XOT " bpos=" XOT "\n", *lo, *hi, *bpos);
         tbx_log_flush();
         cache_unlock(s->c);
-        return(cache_ppages_handle(seg, da, rw_mode, lo, hi, len, bpos, tbuf, tb_err));
+        return(_cache_ppages_handle(seg, da, rw_mode, lo, hi, len, bpos, tbuf, tb_err));
     }
 
     //** NOTE if we have whole pages don't store
@@ -4078,6 +4147,56 @@ finished:
 }
 
 //*******************************************************************************
+// cache_ppages_handle - Runs the range through the partial pages and tracks what they handled.
+//     Same args and return as _cache_ppages_handle().
+//*******************************************************************************
+
+int cache_ppages_handle(lio_segment_t *seg, data_attr_t *da, int rw_mode, ex_off_t *lo, ex_off_t *hi, ex_off_t *len, ex_off_t *bpos, tbx_tbuf_t *tbuf, int *tb_err)
+{
+    lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
+    ex_off_t nbytes;
+    apr_time_t dt;
+    int err, op_slot;
+
+    if (s->n_ppages == 0) return(0);  //** Fixed when the segment is made so no lock is needed
+
+    nbytes = *hi - *lo + 1;
+    dt = apr_time_now();
+    err = _cache_ppages_handle(seg, da, rw_mode, lo, hi, len, bpos, tbuf, tb_err);
+    dt = apr_time_now() - dt;
+    if (err == 0) nbytes -= *hi - *lo + 1;  //** Only the ends were handled so it's what was trimmed off
+    if (err < 0) nbytes = 0;
+
+    if ((nbytes == 0) && (err >= 0)) return(err);  //** The ppages didn't touch it so nothing to count
+
+    op_slot = (rw_mode == CACHE_READ) ? CACHE_OP_SLOT_PPAGES_READ_OP : CACHE_OP_SLOT_PPAGES_WRITE_OP;
+    TBX_STATS_INC(s->c->stats.op_stats.op[op_slot].submitted);
+    TBX_STATS_INC(s->c->stats.op_stats.op[op_slot].finished);
+    if (err < 0) TBX_STATS_INC(s->c->stats.op_stats.op[op_slot].errors);
+    TBX_STATS_ADD(s->c->stats.op_stats.op[op_slot+1].submitted, nbytes);  //** The bytes slot follows the op slot
+    TBX_STATS_ADD(s->c->stats.op_stats.op[op_slot+1].finished, nbytes);
+    if (rw_mode == CACHE_READ) {
+        TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_IO_DT].submitted, dt);
+    } else {
+        TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_PPAGES_IO_DT].finished, dt);
+    }
+
+    if (nbytes > 0) {
+        apr_thread_mutex_lock(s->stats_lock);
+        if (rw_mode == CACHE_READ) {
+            s->stats.ppages.read_count++;
+            s->stats.ppages.read_bytes += nbytes;
+        } else {
+            s->stats.ppages.write_count++;
+            s->stats.ppages.write_bytes += nbytes;
+        }
+        apr_thread_mutex_unlock(s->stats_lock);
+    }
+
+    return(err);
+}
+
+//*******************************************************************************
 // cache_rw_func - Function for reading/writing to cache
 //*******************************************************************************
 
@@ -4092,16 +4211,16 @@ gop_op_status_t cache_rw_func(void *arg, int id)
     tbx_stack_t stack;
     dio_range_lock_t drng;
     lio_cache_range_t *curr, *r;
-    int progress, tb_err, rerr, first_time;
+    int progress, tb_err, rerr, first_time, iter_hit;
     int mode, i, j, top_cnt, bottom_cnt, stat_index;
     gop_op_status_t err;
-    ex_off_t bpos2, bpos, poff, len, mylen, lo, hi, ngot, pstart, plen;
-    ex_off_t hi_got, new_size, blen;
-    ex_off_t total_bytes, hit_bytes;
+    ex_off_t bpos2, bpos, poff, len, lo, hi, ngot, pstart, plen;
+    ex_off_t hi_got, new_size, blen, fetched;
+    ex_off_t cache_bytes, hit_bytes;
     tbx_tbuf_t tb;
     void *cache_missed_table[100];
     void **cache_missed;
-    apr_time_t hit_time, miss_time;
+    apr_time_t hit_time, miss_time, iter_start;
     ex_off_t dt;
 
     tb_err = 0;
@@ -4119,14 +4238,12 @@ gop_op_status_t cache_rw_func(void *arg, int id)
     bpos2 = bpos;
     new_size = 0;
     rerr = 0;
-    mylen = 0;
-    total_bytes = 0;
+    cache_bytes = 0;
     for (i=0; i< cop->n_iov; i++) {
         if (cop->iov[i].len <= 0) rerr = 1;
         lo = cop->iov[i].offset;
         len = cop->iov[i].len;
         hi = lo + len - 1;
-        total_bytes += len;
         bpos2 = bpos;
         bpos += len;
 
@@ -4148,7 +4265,7 @@ gop_op_status_t cache_rw_func(void *arg, int id)
             if (j != 0) {
                 if (new_size < hi) new_size = hi;
                 r = cache_new_range(lo, hi, bpos2, i);
-                mylen += len;
+                cache_bytes += hi - lo + 1;  //** Only these go through the cache pages so only they count as hits or misses
                 tbx_stack_push(&stack, r);
             }
         } else if (j < 0) {
@@ -4157,14 +4274,16 @@ gop_op_status_t cache_rw_func(void *arg, int id)
         log_printf(15, "gid=%d TWEAKED i=%d lo=" XOT " hi=" XOT " new_size=" XOT " rw_mode=%d rerr=%d\n", id, i, lo, hi, new_size, cop->rw_mode, rerr);
     }
 
+    ngot = bpos - cop->boff;
+
     if (tbx_stack_count(&stack) == 0) { //** Handled via ppages
         log_printf(15, "seg=" XIDT " Nothing to do. Handled by the ppage code or direct I/O.  rerr=%d\n", segment_id(cop->seg), rerr);
+        if ((rerr == 0) && (cop->skip_ppages == 0)) cache_user_stats_add(s, cop->rw_mode, ngot);
+        cache_rw_op_stats_finish(s, stat_index, dt, (rerr != 0));
         return((rerr == 0) ? gop_success_status : gop_failure_status);
     }
 
     if (new_size > 0) new_size++;
-
-    ngot = bpos - cop->boff;
 
     log_printf(15, "seg=" XIDT " new_size=" XOT " child_size=" XOT "\n", segment_id(cop->seg),new_size, segment_size(cop->seg));
     //** Check for some input range errors
@@ -4174,14 +4293,7 @@ gop_op_status_t cache_rw_func(void *arg, int id)
             tbx_free(r);
         }
 
-        TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].finished);
-        TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].errors);
-        dt = apr_time_now() - dt;
-        if (stat_index == CACHE_OP_SLOT_READ_OP) {
-            TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_IO_DT].submitted, dt);
-        } else {
-            TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_IO_DT].finished, dt);
-        }
+        cache_rw_op_stats_finish(s, stat_index, dt, 1);
         return(gop_failure_status);
     }
 
@@ -4195,16 +4307,23 @@ gop_op_status_t cache_rw_func(void *arg, int id)
 
     miss_time = 0;
     hit_bytes = 0;
+    fetched = 0;
     first_time = 1;
     mode = CACHE_NONBLOCK;
-    top_cnt = cop->n_iov;
+    top_cnt = tbx_stack_count(&stack);  //** Not n_iov.  Ranges handled by the ppages or direct I/O aren't on the stack.
     bottom_cnt = 0;
     progress = 0;
     status = -1;
-    hit_time = apr_time_now();
+    hit_time = 0;
     while ((curr=(lio_cache_range_t *)tbx_stack_pop(&stack)) != NULL) {
         n_pages = CACHE_MAX_PAGES_RETURNED;
 //mode = CACHE_DOBLOCK;
+
+        //** Each pass through here is timed and the time goes to the hits or the misses by the same rules as the
+        //** bytes below.  So a read only counts as a hit if it gets data on the 1st pass, and a write counts as one
+        //** unless it has to read a page in.  Anything else, like waiting on a busy page, goes with them.
+        iter_start = apr_time_now();
+        iter_hit = (cop->rw_mode == CACHE_WRITE) ? 1 : 0;
 
         log_printf(15, "processing range: lo=" XOT " hi=" XOT " progress=%d mode=%d\n", curr->lo, curr->hi, progress, mode);
         dio_range_lock_set(&drng, cop->rw_mode, curr->lo, curr->hi, s->pio_execing, s->page_size);
@@ -4212,7 +4331,7 @@ gop_op_status_t cache_rw_func(void *arg, int id)
         if (cop->rw_mode == CACHE_READ) {
             status = cache_read_pages_get(seg, cop->rw_hints, mode, curr->lo, curr->hi, &hi_got, page, iov, &n_pages, cop->buf, curr->boff, &(cache_missed[curr->iov_index]), cop->iov[curr->iov_index].len, &drng);
         } else if (cop->rw_mode == CACHE_WRITE) {
-            status = cache_write_pages_get(seg, cop->rw_hints, mode, curr->lo, curr->hi, &hi_got, page, iov, &n_pages, cop->buf, curr->boff, &(cache_missed[curr->iov_index]), cop->iov[curr->iov_index].len, &drng);
+            status = cache_write_pages_get(seg, cop->rw_hints, mode, curr->lo, curr->hi, &hi_got, &fetched, page, iov, &n_pages, cop->buf, curr->boff, &(cache_missed[curr->iov_index]), cop->iov[curr->iov_index].len, &drng);
         } else {
             log_printf(0, "ERROR invalid rw_mode!!!!!! rw_mode=%d\n", cop->rw_mode);
             hi_got = -1;
@@ -4228,7 +4347,7 @@ gop_op_status_t cache_rw_func(void *arg, int id)
         if (status == 0) {  //** Got some data to process
             progress = 1;  //** Flag that progress was made
 
-            if (n_pages > 0) {  //** Had to wait or fetch pages so we handle them
+            if (n_pages > 0) {  //** Got some pages so copy the data
                 pstart = page[0].p->offset;  //** Get the current starting offset
 
                 //** Set the page transfer buffer size
@@ -4255,6 +4374,8 @@ gop_op_status_t cache_rw_func(void *arg, int id)
                            curr->lo, curr->hi, cop->rw_mode, pstart, poff, bpos, blen);
 
                 if (cop->rw_mode == CACHE_WRITE) {
+                    hit_bytes += blen - fetched;  //** A write hits unless the page had to be read in first, so writing whole pages or past EOF always hits
+                    if (fetched > 0) iter_hit = 0;
                     tb_err += tbx_tbuf_copy(cop->buf, bpos, &tb, poff, blen, 1);
                     segment_lock(seg);  //** Grow the size to cover what was just copied.  hi_got is the last byte copied,
                                         //** and any of the range past it is pushed back on the stack for later.
@@ -4264,6 +4385,10 @@ gop_op_status_t cache_rw_func(void *arg, int id)
                     }
                     segment_unlock(seg);
                 } else {
+                    if (first_time == 1) {  //** A read hits if the data was there on the 1st pass, which never blocks so never loads anything
+                        hit_bytes += blen;
+                        iter_hit = 1;
+                    }
                     tb_err += tbx_tbuf_copy(&tb, poff, cop->buf, bpos, blen, 1);
                 }
 
@@ -4272,8 +4397,6 @@ gop_op_status_t cache_rw_func(void *arg, int id)
                 //** Release the pages
                 len = s->page_size;
                 cache_release_pages(n_pages, page, cop->rw_mode);
-            } else if (first_time == 1) {
-                hit_bytes += hi_got - curr->lo;  //** TRack the cahe hits
             }
 
             //** Add the top 1/2 of the old range back on the top of the stack if needed
@@ -4304,11 +4427,16 @@ gop_op_status_t cache_rw_func(void *arg, int id)
 
         dio_range_unlock(seg, &drng);
 
+        if (iter_hit) {
+            hit_time += apr_time_now() - iter_start;
+        } else {
+            miss_time += apr_time_now() - iter_start;
+        }
+
         //** If getting ready to cycle through again check if we need to switch modes
         top_cnt--;
         if (top_cnt <= 0) {
             log_printf(15, "completed cycle through list top=%d bottom=%d progress=%d\n", top_cnt, bottom_cnt, progress);
-            if (first_time == 1) miss_time = apr_time_now();
             first_time = 0;
             top_cnt = tbx_stack_count(&stack);
             bottom_cnt = 0;
@@ -4320,9 +4448,6 @@ gop_op_status_t cache_rw_func(void *arg, int id)
         tbx_log_flush();
         tbx_free(curr);
     }
-
-    hit_time = miss_time - hit_time;
-    miss_time = apr_time_now() - miss_time;
 
     //** Let the caching aglorithm now of the 1st missed pages
     for (i=0; i < cop->n_iov; i++) {
@@ -4340,35 +4465,20 @@ gop_op_status_t cache_rw_func(void *arg, int id)
         segment_unlock(seg);
     }
 
-    //** Update the counters
+    //** Update the counters.  skip_ppages is the ppages flush writing out data the user already wrote, and it was
+    //** counted then.  Its hits and misses still count since ppage data skips those until it's flushed.
+    if (cop->skip_ppages == 0) cache_user_stats_add(s, cop->rw_mode, ngot);
     apr_thread_mutex_lock(s->stats_lock);
-    if (cop->rw_mode == CACHE_READ) {
-        s->stats.user.read_count++;
-        s->stats.user.read_bytes += ngot;
-    } else {
-        s->stats.user.write_count++;
-        s->stats.user.write_bytes += ngot;
-    }
     s->stats.hit_bytes += hit_bytes;
-    s->stats.miss_bytes += total_bytes - hit_bytes;
+    s->stats.miss_bytes += cache_bytes - hit_bytes;
     s->stats.hit_time += hit_time;
     s->stats.miss_time += miss_time;
     apr_thread_mutex_unlock(s->stats_lock);
 
     log_printf(15, "END new_size=" XOT " tb_err=%d\n", new_size, tb_err);
 
-    if (tb_err > 0) {  //** We got some tbuf erros which mean hte underlying cache pages were bad
-        TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].errors);
-        err.op_status = OP_STATE_FAILURE;
-    }
-
-    TBX_STATS_INC(s->c->stats.op_stats.op[stat_index].finished);
-    dt = apr_time_now() - dt;
-    if (stat_index == CACHE_OP_SLOT_READ_OP) {
-        TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_IO_DT].submitted, dt);
-    } else {
-        TBX_STATS_ADD(s->c->stats.op_stats.op[CACHE_OP_SLOT_IO_DT].finished, dt);
-    }
+    if (tb_err > 0) err.op_status = OP_STATE_FAILURE;  //** We got some tbuf erros which mean hte underlying cache pages were bad
+    cache_rw_op_stats_finish(s, stat_index, dt, (tb_err > 0));
 
     return(err);
 }
@@ -4823,6 +4933,11 @@ int lio_cache_stats_get(lio_cache_t *c, lio_cache_stats_get_t *cs)
             cs->direct.read_bytes += s->stats.direct.read_bytes;
             cs->direct.write_bytes += s->stats.direct.write_bytes;
 
+            cs->ppages.read_count += s->stats.ppages.read_count;
+            cs->ppages.write_count += s->stats.ppages.write_count;
+            cs->ppages.read_bytes += s->stats.ppages.read_bytes;
+            cs->ppages.write_bytes += s->stats.ppages.write_bytes;
+
             cs->hit_time += s->stats.hit_time;
             cs->miss_time += s->stats.miss_time;
             cs->hit_bytes += s->stats.hit_bytes;
@@ -4866,6 +4981,11 @@ void _cache_stats_fold(lio_cache_t *c, lio_segment_t *seg)
     c->stats.direct.read_bytes += s->stats.direct.read_bytes;
     c->stats.direct.write_bytes += s->stats.direct.write_bytes;
 
+    c->stats.ppages.read_count += s->stats.ppages.read_count;
+    c->stats.ppages.write_count += s->stats.ppages.write_count;
+    c->stats.ppages.read_bytes += s->stats.ppages.read_bytes;
+    c->stats.ppages.write_bytes += s->stats.ppages.write_bytes;
+
     c->stats.hit_time += s->stats.hit_time;
     c->stats.miss_time += s->stats.miss_time;
     c->stats.hit_bytes += s->stats.hit_bytes;
@@ -4876,6 +4996,7 @@ void _cache_stats_fold(lio_cache_t *c, lio_segment_t *seg)
     memset(&(s->stats.system), 0, sizeof(s->stats.system));
     memset(&(s->stats.user), 0, sizeof(s->stats.user));
     memset(&(s->stats.direct), 0, sizeof(s->stats.direct));
+    memset(&(s->stats.ppages), 0, sizeof(s->stats.ppages));
     s->stats.hit_time = 0;
     s->stats.miss_time = 0;
     s->stats.hit_bytes = 0;
@@ -4901,6 +5022,8 @@ int lio_cache_stats_get_print(lio_cache_stats_get_t *cs, char *buffer, int *used
     n += tbx_append_printf(buffer, used, nmax, "User:   Write " XOT " bytes (%s) in " XOT " ops\n", cs->user.write_bytes, tbx_stk_pretty_print_double_with_scale(1024, cs->user.write_bytes, ppbuf), cs->user.write_count);
     n += tbx_append_printf(buffer, used, nmax, "Direct: Read  " XOT " bytes (%s) in " XOT " ops\n", cs->direct.read_bytes, tbx_stk_pretty_print_double_with_scale(1024, cs->direct.read_bytes, ppbuf), cs->direct.read_count);
     n += tbx_append_printf(buffer, used, nmax, "Direct: Write " XOT " bytes (%s) in " XOT " ops\n", cs->direct.write_bytes, tbx_stk_pretty_print_double_with_scale(1024, cs->direct.write_bytes, ppbuf), cs->direct.write_count);
+    n += tbx_append_printf(buffer, used, nmax, "PPages: Read  " XOT " bytes (%s) in " XOT " ops\n", cs->ppages.read_bytes, tbx_stk_pretty_print_double_with_scale(1024, cs->ppages.read_bytes, ppbuf), cs->ppages.read_count);
+    n += tbx_append_printf(buffer, used, nmax, "PPages: Write " XOT " bytes (%s) in " XOT " ops\n", cs->ppages.write_bytes, tbx_stk_pretty_print_double_with_scale(1024, cs->ppages.write_bytes, ppbuf), cs->ppages.write_count);
 
     tsum1 = cs->system.read_bytes + cs->user.read_bytes + cs->direct.read_bytes;
     tsum2 = cs->system.read_count + cs->user.read_count + cs->direct.read_count;
@@ -5897,6 +6020,12 @@ void segcache_destroy(tbx_ref_t *ref)
 
         cache_lock(s->c);
         s->c->fn.removing_segment(s->c, seg);  //** Do the final remove
+        cache_unlock(s->c);
+    }
+
+    if ((s->c != NULL) && (s->direct_io == 1)) {  //** Direct I/O segments never join c->segments so this is the only way their stats reach the totals
+        cache_lock(s->c);
+        _cache_stats_fold(s->c, seg);
         cache_unlock(s->c);
     }
 

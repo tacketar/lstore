@@ -63,7 +63,9 @@ static char *_cache_op_stats_name[] = {
           "CHILD Write ops",      "CHILD Write pages count", "CHILD Write bytes",         "CHILD R/W time",
           "DIRECT Read ops", "DIRECT Read bytes", "DIRECT Write ops", "DIRECT Write bytes", "DIRECT R/W time",
           "Segment size calls",   "Segment block_size calls",      "Segment create calls",  "Segment destroy calls", "Segment truncate calls",
-          "Page create/destroy" };
+          "Page create/destroy",
+          "PPAGES Read ops", "PPAGES Read bytes", "PPAGES Write ops", "PPAGES Write bytes", "PPAGES R/W time",
+          "PPAGES Flush ops", "PPAGES Flush bytes", "PPAGES Flush time" };
 #endif
 
 //******************

@@ -134,7 +134,16 @@ struct lio_cache_range_t {
 
 #define CACHE_OP_SLOT_PAGE_CREATE_DESTROY             51
 
-#define CACHE_OP_SLOTS_MAX                            52
+#define CACHE_OP_SLOT_PPAGES_READ_OP                  52
+#define CACHE_OP_SLOT_PPAGES_READ_BYTES               53
+#define CACHE_OP_SLOT_PPAGES_WRITE_OP                 54
+#define CACHE_OP_SLOT_PPAGES_WRITE_BYTES              55
+#define CACHE_OP_SLOT_PPAGES_IO_DT                    56
+#define CACHE_OP_SLOT_PPAGES_FLUSH_OP                 57
+#define CACHE_OP_SLOT_PPAGES_FLUSH_BYTES              58
+#define CACHE_OP_SLOT_PPAGES_FLUSH_DT                 59
+
+#define CACHE_OP_SLOTS_MAX                            60
 
 typedef struct {
     tbx_stats_t op[CACHE_OP_SLOTS_MAX];
@@ -151,6 +160,7 @@ struct lio_cache_stats_get_t {
     lio_cache_counters_t user;
     lio_cache_counters_t system;
     lio_cache_counters_t direct;
+    lio_cache_counters_t ppages;   //** User reads and writes handled by the partial pages instead of cache pages
     ex_off_t dirty_bytes;
     ex_off_t hit_bytes;
     ex_off_t miss_bytes;
