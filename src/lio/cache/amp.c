@@ -553,6 +553,7 @@ lio_cache_page_t *_amp_new_page(lio_cache_t *c, lio_segment_t *seg)
     p->seg = seg;
     p->offset = tbx_atomic_dec(amp_dummy);
     p->bit_fields = C_EMPTY;  //** This way it's not accidentally deleted
+    lp->bit_fields = 0;       //** A recycled page still has the flags from its last use
     lp->stream_offset = -1;
 
     //** Store my position
@@ -704,15 +705,20 @@ void _amp_prefetch(lio_segment_t *seg, ex_off_t lo, ex_off_t hi, int start_prefe
 {
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     lio_cache_amp_t *cp = (lio_cache_amp_t *)s->c->fn.priv;
-    ex_off_t lo_row, hi_row, nbytes, dn;
+    ex_off_t lo_row, hi_row, nbytes, dn, total_size;
     amp_prefetch_op_t *ca;
     gop_op_generic_t *gop;
     int tid;
 
-    tid = tbx_atomic_thread_id;
-    log_printf(_amp_slog, "tid=%d START seg=" XIDT " lo=" XOT " hi=" XOT " total_size=" XOT "\n", tid, segment_id(seg), lo, hi, s->total_size);
+    //** The size is only changed holding the segment lock, which we can't take here: it's held across I/O at times
+    //** and we already hold the cache lock.  So read it atomically, once.  The writers store it atomically to match.
+    //** It's only used to bound the prefetch so being a little stale is fine.
+    total_size = tbx_atomic_get(s->total_size);
 
-    if (s->total_size < lo) {
+    tid = tbx_atomic_thread_id;
+    log_printf(_amp_slog, "tid=%d START seg=" XIDT " lo=" XOT " hi=" XOT " total_size=" XOT "\n", tid, segment_id(seg), lo, hi, total_size);
+
+    if (total_size < lo) {
         log_printf(15, "OOPS read beyond EOF\n");
         return;
     }
@@ -723,8 +729,8 @@ void _amp_prefetch(lio_segment_t *seg, ex_off_t lo, ex_off_t hi, int start_prefe
         hi = lo + cp->min_prefetch_size;
     }
 
-    if (s->total_size <= hi) {
-        hi = s->total_size-1;
+    if (total_size <= hi) {
+        hi = total_size-1;
         log_printf(15, "OOPS read beyond EOF  truncating hi=child\n");
     }
 
@@ -752,10 +758,11 @@ void _amp_prefetch(lio_segment_t *seg, ex_off_t lo, ex_off_t hi, int start_prefe
 
     log_printf(_amp_slog, "seg=" XIDT " max_fetch=" XOT " prefetch_in_process=" XOT " nbytes=" XOT "\n", segment_id(seg), s->c->max_fetch_size, cp->prefetch_in_process, nbytes);
 
-    cp->prefetch_in_process += nbytes;  //** Adjust the prefetch size
-
-    //** Let's make sure the segment isn't marked for removal
+    //** Let's make sure the segment isn't marked for removal.  This has to come before the prefetch is counted
+    //** since nothing would ever take it back off, and that would block prefetching for the whole cache.
     if (tbx_list_search(s->c->segments, &(segment_id(seg))) == NULL) return;
+
+    cp->prefetch_in_process += nbytes;  //** Adjust the prefetch size
 
     s->cache_check_in_progress++;  //** Flag it as in use.  This is released on completion in amp_prefetch_fn
 
@@ -1368,27 +1375,9 @@ void amp_removing_segment(lio_cache_t *c, lio_segment_t *seg)
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     lio_amp_stream_table_t *stable = (lio_amp_stream_table_t *)s->cache_priv;
 
-    //** Update the cache stats
-    c->stats.system.read_count += s->stats.system.read_count;
-    c->stats.system.write_count += s->stats.system.write_count;
-    c->stats.system.read_bytes += s->stats.system.read_bytes;
-    c->stats.system.write_bytes += s->stats.system.write_bytes;
-
-    c->stats.user.read_count += s->stats.user.read_count;
-    c->stats.user.write_count += s->stats.user.write_count;
-    c->stats.user.read_bytes += s->stats.user.read_bytes;
-    c->stats.user.write_bytes += s->stats.user.write_bytes;
-
-    c->stats.direct.read_count += s->stats.direct.read_count;
-    c->stats.direct.write_count += s->stats.direct.write_count;
-    c->stats.direct.read_bytes += s->stats.direct.read_bytes;
-    c->stats.direct.write_bytes += s->stats.direct.write_bytes;
-
-    c->stats.hit_time += s->stats.hit_time;
-    c->stats.miss_time += s->stats.miss_time;
-    c->stats.hit_bytes += s->stats.hit_bytes;
-    c->stats.miss_bytes += s->stats.miss_bytes;
-    c->stats.unused_bytes += s->stats.unused_bytes;
+    //** Update the cache stats.  A destroy already folded most of them in when it took the segment off the list,
+    //** so this picks up whatever was counted since.
+    _cache_stats_fold(c, seg);
 
     tbx_list_destroy(stable->streams);
     tbx_free(stable->stream_table);

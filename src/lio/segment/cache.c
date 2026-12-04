@@ -1086,7 +1086,7 @@ int cache_direct_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints
     //** write grows it back again.
     if (rw_mode == CACHE_WRITE) {
         segment_lock(seg);
-        if (s->total_size < (hi+1)) s->total_size = hi + 1;
+        if (s->total_size < (hi+1)) tbx_atomic_set(s->total_size, hi + 1);  //** Atomic for _amp_prefetch(), which reads it without the lock
         segment_unlock(seg);
     }
 
@@ -4260,7 +4260,7 @@ gop_op_status_t cache_rw_func(void *arg, int id)
                                         //** and any of the range past it is pushed back on the stack for later.
                     if (hi_got >= s->total_size) {
                         log_printf(5, "seg=" XIDT " total_size=" XOT " hi_got=" XOT "\n", segment_id(cop->seg), s->total_size, hi_got);
-                        s->total_size = hi_got + 1;
+                        tbx_atomic_set(s->total_size, hi_got + 1);  //** Atomic for _amp_prefetch(), which reads it without the lock
                     }
                     segment_unlock(seg);
                 } else {
@@ -4336,7 +4336,7 @@ gop_op_status_t cache_rw_func(void *arg, int id)
     //** Update the size if needed
     if (cop->rw_mode == CACHE_WRITE) {
         segment_lock(seg);
-        if (s->total_size < new_size) s->total_size = new_size;
+        if (s->total_size < new_size) tbx_atomic_set(s->total_size, new_size);  //** Atomic for _amp_prefetch(), which reads it without the lock
         segment_unlock(seg);
     }
 
@@ -4839,6 +4839,52 @@ int lio_cache_stats_get(lio_cache_t *c, lio_cache_stats_get_t *cs)
 }
 
 //***********************************************************************
+// _cache_stats_fold - Moves the segment's counters into the cache totals
+//   and zeroes them.  Do it as the segment leaves c->segments so
+//   lio_cache_stats_get() never misses them, and again at the end for
+//   anything counted in between.
+//   NOTE: The cache lock must be held
+//***********************************************************************
+
+void _cache_stats_fold(lio_cache_t *c, lio_segment_t *seg)
+{
+    lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
+
+    apr_thread_mutex_lock(s->stats_lock);
+    c->stats.system.read_count += s->stats.system.read_count;
+    c->stats.system.write_count += s->stats.system.write_count;
+    c->stats.system.read_bytes += s->stats.system.read_bytes;
+    c->stats.system.write_bytes += s->stats.system.write_bytes;
+
+    c->stats.user.read_count += s->stats.user.read_count;
+    c->stats.user.write_count += s->stats.user.write_count;
+    c->stats.user.read_bytes += s->stats.user.read_bytes;
+    c->stats.user.write_bytes += s->stats.user.write_bytes;
+
+    c->stats.direct.read_count += s->stats.direct.read_count;
+    c->stats.direct.write_count += s->stats.direct.write_count;
+    c->stats.direct.read_bytes += s->stats.direct.read_bytes;
+    c->stats.direct.write_bytes += s->stats.direct.write_bytes;
+
+    c->stats.hit_time += s->stats.hit_time;
+    c->stats.miss_time += s->stats.miss_time;
+    c->stats.hit_bytes += s->stats.hit_bytes;
+    c->stats.miss_bytes += s->stats.miss_bytes;
+    c->stats.unused_bytes += s->stats.unused_bytes;
+
+    //** Zero what was just moved so it's not counted twice
+    memset(&(s->stats.system), 0, sizeof(s->stats.system));
+    memset(&(s->stats.user), 0, sizeof(s->stats.user));
+    memset(&(s->stats.direct), 0, sizeof(s->stats.direct));
+    s->stats.hit_time = 0;
+    s->stats.miss_time = 0;
+    s->stats.hit_bytes = 0;
+    s->stats.miss_bytes = 0;
+    s->stats.unused_bytes = 0;
+    apr_thread_mutex_unlock(s->stats_lock);
+}
+
+//***********************************************************************
 // lio_cache_stats_get_print - Prints the cache stats to a string
 //***********************************************************************
 
@@ -5204,7 +5250,7 @@ gop_op_status_t segcache_truncate_func(void *arg, int id)
 
     segment_lock(cop->seg);
     old_size = s->total_size;
-    s->total_size = cop->new_size;
+    tbx_atomic_set(s->total_size, cop->new_size);  //** Atomic for _amp_prefetch(), which reads it without the lock
     segment_unlock(cop->seg);
     cache_unlock(s->c);
 
@@ -5827,6 +5873,7 @@ void segcache_destroy(tbx_ref_t *ref)
         log_printf(5, "CSEG Removing seg=" XIDT " nsegs=%d\n", segment_id(seg), tbx_list_key_count(s->c->segments));
         tbx_log_flush();
         tbx_list_remove(s->c->segments, &(segment_id(seg)), seg);
+        _cache_stats_fold(s->c, seg);  //** Its stats aren't summed from the list anymore so add them to the totals now
         cache_unlock(s->c);
 
         //** Got to check if a dirty thread is trying to do an empty flush
