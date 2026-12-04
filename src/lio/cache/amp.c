@@ -83,6 +83,7 @@ static lio_cache_amp_t amp_default_options = {
     .max_bytes = 64*1024*1024,
     .max_streams = 10,
     .dirty_fraction = 0.1,
+    .evict_fraction = 0.5,
     .async_prefetch_threshold = 256*1024,
     .min_prefetch_size = 1024*1024,
     .dirty_max_wait = apr_time_from_sec(30)
@@ -353,6 +354,23 @@ lio_amp_page_stream_t *_amp_stream_get(lio_cache_t *c, lio_segment_t *seg, ex_of
 }
 
 //*******************************************************************************
+// _amp_flush_trigger - Asks the dirty thread for a flush round.  If it's muted
+//    waiting on the flushes in flight, the request is kept so it does another
+//    round as soon as it's unmuted.  Otherwise the request is lost, and pages
+//    marked for release could wait up to dirty_max_wait to be flushed.
+//    NOTE: The cache lock must be held
+//*******************************************************************************
+
+void _amp_flush_trigger(lio_cache_amp_t *cp)
+{
+    if (cp->flush_in_progress == 0) {
+        apr_thread_cond_signal(cp->dirty_trigger);
+    } else {
+        cp->flush_wanted = 1;
+    }
+}
+
+//*******************************************************************************
 // seg_dirty_flush_fn - Does the segmnet dirty flush
 //*******************************************************************************
 
@@ -376,6 +394,10 @@ gop_op_status_t seg_dirty_flush_fn(void *arg, int id)
     if (cp->dirty_bytes_flushing <= cp->dirty_bytes_unmute) {
         apr_thread_cond_broadcast(cp->dirty_trigger_unmute);
     }
+
+    //** If threads are waiting for space keep the flushes going.  Pages marked for them after this flush started
+    //** may still need one.
+    if (cp->bytes_wanted > 0) _amp_flush_trigger(cp);
     cache_unlock(c);
 
     //** Now move the partial pages into the cache so the next pass flushes them.  This can wait for free pages,
@@ -416,7 +438,8 @@ void *amp_dirty_thread(apr_thread_t *th, void *data)
     cache_lock(c);
 
     while (c->shutdown_request == 0) {
-        apr_thread_cond_timedwait(cp->dirty_trigger, c->lock, cp->dirty_max_wait);
+        if (cp->flush_wanted == 0) apr_thread_cond_timedwait(cp->dirty_trigger, c->lock, cp->dirty_max_wait);
+        cp->flush_wanted = 0;
         TBX_STATS_INC(c->stats.op_stats.op[CACHE_OP_SLOT_FLUSH_DIRTY_WAKEUP].submitted);
         df = cp->max_bytes;
         df = c->stats.dirty_bytes / df;
@@ -565,7 +588,7 @@ lio_cache_page_t *_amp_new_page(lio_cache_t *c, lio_segment_t *seg)
 }
 
 //*************************************************************************
-// _amp_process_waiters - Wakes the threads waiting in _amp_force_free_mem()
+// _amp_process_waiters - Wakes the threads waiting in _amp_wait_for_page()
 //    so they can try to free space again
 //*************************************************************************
 
@@ -808,6 +831,7 @@ int _amp_pages_release(lio_cache_t *c, lio_cache_page_t **page, int n_pages)
                 tbx_stack_delete_current(cp->stack, 0, 0);
             } else {
                 cp->limbo_pages--;
+                if (lp->bit_fields & CAMP_LIMBO) cp->limbo_bytes -= s->page_size;
                 log_printf(15, "seg=" XIDT " limbo page p->offset=" XOT " limbo=%d\n", segment_id(p->seg), p->offset, cp->limbo_pages);
             }
 
@@ -839,9 +863,11 @@ void _amp_pages_destroy(lio_cache_t *c, lio_cache_page_t **page, int n_pages, in
     lio_cache_segment_t *s;
     lio_page_amp_t *lp;
     lio_cache_page_t *p;
-    int i, count;
+    int i, count, freed;
 
     log_printf(15, " START cp->bytes_used=" XOT "\n", cp->bytes_used);
+
+    freed = 0;
 
     for (i=0; i<n_pages; i++) {
         p = page[i];
@@ -859,6 +885,7 @@ void _amp_pages_destroy(lio_cache_t *c, lio_cache_page_t **page, int n_pages, in
                 tbx_stack_delete_current(cp->stack, 0, 0);
             } else {  //** Unlinked for an eviction flush.  A failed one leaves it here until it's flushed or dropped.
                 cp->limbo_pages--;
+                if (lp->bit_fields & CAMP_LIMBO) cp->limbo_bytes -= s->page_size;
             }
 
             if (remove_from_segment == 1) {
@@ -867,6 +894,7 @@ void _amp_pages_destroy(lio_cache_t *c, lio_cache_page_t **page, int n_pages, in
             }
 
             _amp_free_page_push(c, p);
+            freed = 1;
         } else {  //** Someone is listening so trigger them and also clear the bits so it will be released
             p->bit_fields = C_TORELEASE;
             log_printf(15, "amp_pages_destroy i=%d p->offset=" XOT " seg=" XIDT " remove_from_segment=%d cr=%d cw=%d cf=%d limbo=%d\n", i, p->offset,
@@ -875,6 +903,10 @@ void _amp_pages_destroy(lio_cache_t *c, lio_cache_page_t **page, int n_pages, in
     }
 
     log_printf(15, " AFTER LOOP cp->bytes_used=" XOT "\n", cp->bytes_used);
+
+    //** Space was freed so let the threads waiting for some have a look
+    if (freed) _amp_process_waiters(c);
+
     log_printf(15, " END cp->bytes_used=" XOT "\n", cp->bytes_used);
 }
 
@@ -1010,11 +1042,18 @@ int _amp_free_mem(lio_cache_t *c, lio_segment_t *pseg, ex_off_t bytes_to_free)
 }
 
 //*************************************************************************
-// amp_attempt_free_mem - Attempts to forcefully Free page memory
-//   Returns the total number of bytes freed
+// _amp_attempt_free_mem - Frees clean pages from the LRU end until
+//   bytes_to_free have been freed.  Pages that are dirty or in use can't be
+//   freed yet, so they're marked for release on the way.  They're unlinked
+//   into limbo and freed once they've been flushed or released.  At most
+//   mark_max bytes are marked, and it stops at the next page that would need
+//   marking after that.  Marking every dirty page on the way to a clean one
+//   could evict the whole cache.
+//   Returns the bytes freed plus the bytes marked
+//   NOTE: The cache lock must be held
 //*************************************************************************
 
-ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t bytes_to_free)
+ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t bytes_to_free, ex_off_t mark_max)
 {
     lio_cache_amp_t *cp = (lio_cache_amp_t *)c->fn.priv;
     lio_cache_segment_t *s = NULL;
@@ -1022,41 +1061,32 @@ ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t
     lio_page_amp_t *lp;
     tbx_stack_ele_t *ele, *curr_ele;
     lio_amp_page_stream_t *ps;
-    ex_off_t total_bytes, freed_bytes, pending_bytes;
-    int count, n;
+    ex_off_t freed_bytes, pending_bytes;
+    int count;
 
     freed_bytes = 0;
     pending_bytes = 0;
-    total_bytes = 0;
-
-    //** cache_lock(c) is already acquired
 
     //** Get the list of pages to free
     tbx_stack_move_to_bottom(cp->stack);
     ele = tbx_stack_get_current_ptr(cp->stack);
-    while ((total_bytes < bytes_to_free) && (ele != NULL)) {
+    while ((freed_bytes < bytes_to_free) && (ele != NULL)) {
         p = (lio_cache_page_t *)tbx_stack_ele_get_data(ele);
         lp = (lio_page_amp_t *)p->priv;
         s = (lio_cache_segment_t *)p->seg->priv;
 
         if ((p->bit_fields & C_TORELEASE) == 0) { //** Skip it if already flagged for removal
             if ((lp->bit_fields & (CAMP_OLD|CAMP_ACCESSED)) > 0) {  //** Already used once or cycled so ok to evict
-                if ((lp->bit_fields & CAMP_ACCESSED) == 0) c->stats.unused_bytes += s->page_size;
-
-                n = 0;
                 count = p->access_pending[CACHE_READ] + p->access_pending[CACHE_WRITE] + p->access_pending[CACHE_FLUSH];
-                if (count == 0) { //** No one is using it
-                    if (((p->bit_fields & C_ISDIRTY) == 0) && ((lp->bit_fields & (CAMP_OLD|CAMP_ACCESSED)) > 0)) {  //** Don't have to flush it
-                        freed_bytes += s->page_size;
-                        log_printf(_amp_logging, "freeing page seg=" XIDT " p->offset=" XOT " bits=%d\n", segment_id(p->seg), p->offset, p->bit_fields);
-                        tbx_list_remove(s->pages, &(p->offset), p);  //** Have to do this here cause p->offset is the key var
-                        tbx_stack_delete_current(cp->stack, 1, 0);
-                        _amp_free_page_push(c, p);
-                        n = 1;
-                    }
-                }
-
-                if (n == 0) { //** Couldn't perform an immediate release.  The dirty thread flushes it.
+                if ((count == 0) && ((p->bit_fields & C_ISDIRTY) == 0)) { //** No one is using it and it's clean so free it now
+                    if ((lp->bit_fields & CAMP_ACCESSED) == 0) c->stats.unused_bytes += s->page_size;
+                    freed_bytes += s->page_size;
+                    log_printf(_amp_logging, "freeing page seg=" XIDT " p->offset=" XOT " bits=%d\n", segment_id(p->seg), p->offset, p->bit_fields);
+                    tbx_list_remove(s->pages, &(p->offset), p);  //** Have to do this here cause p->offset is the key var
+                    tbx_stack_delete_current(cp->stack, 1, 0);
+                    _amp_free_page_push(c, p);
+                } else if (pending_bytes < mark_max) { //** Can't release it now so mark it.  The dirty thread flushes it.
+                    if ((lp->bit_fields & CAMP_ACCESSED) == 0) c->stats.unused_bytes += s->page_size;
                     p->bit_fields |= C_TORELEASE;
 
                     log_printf(_amp_logging, "in use marking for release seg=" XIDT " p->offset=" XOT " bits=%d\n", segment_id(p->seg), p->offset, p->bit_fields);
@@ -1066,7 +1096,15 @@ ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t
                     tbx_free(lp->ele);
                     lp->ele = NULL;  //** Mark it as removed from the list so a page_release doesn't free also
                     cp->limbo_pages++;
+                    //** Only count on its space coming back if all it's waiting for is a flush.  A page held for a read
+                    //** or write comes back when its user is done, and that may be a thread waiting for space itself.
+                    if ((p->access_pending[CACHE_READ] + p->access_pending[CACHE_WRITE]) == 0) {
+                        lp->bit_fields |= CAMP_LIMBO;
+                        cp->limbo_bytes += s->page_size;
+                    }
                     log_printf(15, "UNLINKING seg=" XIDT " p->offset=" XOT " bits=%d limbo=%d\n", segment_id(p->seg), p->offset, p->bit_fields, cp->limbo_pages);
+                } else {  //** Marked enough so stop here
+                    break;
                 }
             } else {
                 lp->bit_fields |= CAMP_OLD;  //** Flag it as old
@@ -1091,111 +1129,124 @@ ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t
             tbx_stack_move_up(cp->stack);  //** Marked for release so move to the next page
         }
 
-        total_bytes = freed_bytes + pending_bytes;
-        if (total_bytes < bytes_to_free) ele = tbx_stack_get_current_ptr(cp->stack);
+        ele = tbx_stack_get_current_ptr(cp->stack);
     }
 
-
-    if (total_bytes == 0) {  //** Nothing to do so exit
-        log_printf(15, "Nothing to do so exiting\n");
-        if ((cp->bytes_used == 0) || ((cp->max_bytes - cp->bytes_used) > 10*bytes_to_free)) {
-            return(bytes_to_free);
-        } else {
-            return(0);
-        }
-    }
-
-
-    //** If we made it here we need to flush something
-    if (cp->flush_in_progress == 0) {
-        apr_thread_cond_signal(cp->dirty_trigger);
-    }
+    if (pending_bytes > 0) _amp_flush_trigger(cp);  //** Get the marked pages flushed
 
     cp->bytes_used -= freed_bytes;  //** Update how much I directly freed
 
-    log_printf(15, "total_bytes marked for removal =" XOT "\n", total_bytes);
+    log_printf(15, "freed=" XOT " marked=" XOT "\n", freed_bytes, pending_bytes);
 
-    return(total_bytes);
+    return(freed_bytes + pending_bytes);
 }
 
 //*************************************************************************
-// _amp_force_free_mem - Frees page memory
-//   Returns the number of bytes freed
+// _amp_pending_remove - Takes a waiter that's done waiting back off the
+//    pending_free_tasks stack
+//    NOTE: The cache lock must be held
 //*************************************************************************
 
-ex_off_t _amp_force_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t bytes_to_free, int check_waiters)
+void _amp_pending_remove(lio_cache_amp_t *cp, lio_cache_cond_t *cache_cond)
 {
-    lio_cache_segment_t *s = (lio_cache_segment_t *)page_seg->priv;
-    lio_cache_amp_t *cp = (lio_cache_amp_t *)c->fn.priv;
-    ex_off_t freed_bytes, bytes_left;
-    int top;
-    tbx_pch_t pch;
-    lio_cache_cond_t *cache_cond = NULL;
+    lio_cache_cond_t *cc;
 
-    top = 0;
-    freed_bytes = _amp_attempt_free_mem(c, page_seg, bytes_to_free);
-
-    while (freed_bytes < bytes_to_free) {  //** Keep trying to mark space as free until I get enough
-        if (top == 0) {
-            top = 1;
-            pch = tbx_pch_reserve(s->c->cond_coop);
-            cache_cond = (lio_cache_cond_t *)tbx_pch_data(&pch);
-
-            tbx_stack_move_to_bottom(cp->pending_free_tasks);
-            tbx_stack_insert_below(cp->pending_free_tasks, cache_cond);  //** Add myself to the bottom
-        } else {
-            tbx_stack_push(cp->pending_free_tasks, cache_cond);  //** I go on the top
-        }
-        cache_cond->count = 1;  //** Queued.  _amp_process_waiters() clears it when it takes me off the stack
-
-        log_printf(15, "not enough space so waiting cache_cond=%p freed_bytes=" XOT " bytes_to_free=" XOT " dirty=" XOT "\n", cache_cond, freed_bytes, bytes_to_free, c->stats.dirty_bytes);
-        //** Now wait until it's my turn.  The wait can return without a signal, and I can't leave while I'm still on the
-        //** stack since the cond goes back to the pool when I'm done.  So keep waiting until I've been taken off.
-        while (cache_cond->count == 1) {
-            apr_thread_cond_wait(cache_cond->cond, c->lock);
-        }
-
-        bytes_left = bytes_to_free - freed_bytes;
-        freed_bytes += _amp_attempt_free_mem(c, page_seg, bytes_left);
-        if (tbx_stack_count(cp->stack) == 0) {  //** Nothing left to free so kick out
-            log_printf(1, "STACK EMPTY nothing left to free! freed_bytes=" XOT " bytes_to_free=" XOT " dirty=" XOT " limbo=%d\n", freed_bytes, bytes_to_free, c->stats.dirty_bytes, cp->limbo_pages);
+    tbx_stack_move_to_top(cp->pending_free_tasks);
+    while ((cc = (lio_cache_cond_t *)tbx_stack_get_current_data(cp->pending_free_tasks)) != NULL) {
+        if (cc == cache_cond) {
+            tbx_stack_delete_current(cp->pending_free_tasks, 0, 0);
             break;
         }
+        tbx_stack_move_down(cp->pending_free_tasks);
     }
 
-    //** Now check if we can handle some waiters
-    if (check_waiters == 1) _amp_process_waiters(c);
-
-    if (top == 1) tbx_pch_release(s->c->cond_coop, &pch);
-
-    return(freed_bytes);
+    cache_cond->count = 0;
 }
 
 //*************************************************************************
-// _amp_wait_for_page - Waits for space to free up.  retry=0 on the caller's
-//    first try, which also wakes the other threads waiting for space.
+// _amp_wait_for_page - Frees up space for a page, waiting for it if needed.
+//    Clean pages are freed right away.  The rest are only marked for release
+//    and unlinked, and their space doesn't come back until they've been
+//    flushed or their users are done with them.  These are the limbo pages.
+//    Pages are marked a batch at a time, up to evict_bytes or what the
+//    waiting threads need if that's more.  The space of limbo pages only
+//    waiting on a flush is counted against that, so only what's missing gets
+//    marked.  Before, each pass marked more since bytes_used hadn't dropped
+//    yet, and a single page request could evict the whole cache.
+//
+//    Limbo pages can get stuck, eg if their flushes keep failing, and
+//    nothing wakes us then.  So if nothing is released for AMP_STALL_WAIT
+//    we stop counting on them and mark space for our own page.
+//
+//    NOTE: The cache lock must be held
 //*************************************************************************
 
-void _amp_wait_for_page(lio_cache_t *c, lio_segment_t *seg, int retry)
+#define AMP_STALL_WAIT apr_time_from_sec(1)
+
+void _amp_wait_for_page(lio_cache_t *c, lio_segment_t *seg)
 {
     lio_cache_amp_t *cp = (lio_cache_amp_t *)c->fn.priv;
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
-    ex_off_t bytes_free, bytes_needed, n;
-    int check_waiters_first;
+    ex_off_t bytes_free, bytes_needed, mark_max, used;
+    lio_cache_cond_t *cache_cond = NULL;
+    tbx_pch_t pch;
+    apr_time_t deadline, dt;
+    int stalled = 0;
 
-    check_waiters_first = (retry == 0) ? 1 : 0;
+    cp->bytes_wanted += s->page_size;  //** Add mine to what everyone waiting needs
 
     bytes_free = _amp_max_bytes(c) - cp->bytes_used;
     while (s->page_size > bytes_free) {
-        //** Attempt to free pages.  This waits for flushes to make room.
-        bytes_needed = s->page_size - bytes_free;
-        n = _amp_force_free_mem(c, seg, bytes_needed, check_waiters_first);
+        //** Work out what's still missing.  After a stall don't count on the limbo pages, and only ask for my own page
+        //** since every stalled thread does the same.
+        if (stalled == 0) {
+            //** Marking a batch at a time means one flush round makes room for a run of requests instead of just one
+            bytes_needed = cp->bytes_wanted - bytes_free;
+            mark_max = ((bytes_needed > cp->evict_bytes) ? bytes_needed : cp->evict_bytes) - cp->limbo_bytes;
+        } else {
+            bytes_needed = s->page_size - bytes_free;
+            mark_max = bytes_needed;
+            stalled = 0;
+        }
 
-        //** It only comes up short when there's nothing left to free, so kick out
-        if (n < bytes_needed) break;
+        //** Free what we can now and mark the rest, up to what isn't covered already
+        used = cp->bytes_used;
+        _amp_attempt_free_mem(c, seg, bytes_needed, mark_max);
+        if (cp->bytes_used < used) _amp_process_waiters(c);  //** Some was freed right away so let the other waiters look
+        bytes_free = _amp_max_bytes(c) - cp->bytes_used;
+        if (s->page_size <= bytes_free) break;
+
+        //** Nothing cached and nothing on its way out, so there's nothing to wait for
+        if ((tbx_stack_count(cp->stack) == 0) && (cp->limbo_bytes == 0)) {
+            log_printf(1, "Nothing left to free! seg=" XIDT " bytes_free=" XOT " page_size=" XOT " dirty=" XOT "\n", segment_id(seg), bytes_free, s->page_size, c->stats.dirty_bytes);
+            break;
+        }
+
+        //** Wait for pages to be released.  _amp_process_waiters() takes us off the stack and clears count when it
+        //** wakes us.  The wait can return without that, so keep waiting until it does or we've stalled.
+        if (cache_cond == NULL) {
+            pch = tbx_pch_reserve(c->cond_coop);
+            cache_cond = (lio_cache_cond_t *)tbx_pch_data(&pch);
+        }
+        cache_cond->count = 1;
+        tbx_stack_push(cp->pending_free_tasks, cache_cond);
+        log_printf(15, "waiting seg=" XIDT " bytes_free=" XOT " wanted=" XOT " limbo=" XOT "\n", segment_id(seg), bytes_free, cp->bytes_wanted, cp->limbo_bytes);
+        deadline = apr_time_now() + AMP_STALL_WAIT;
+        while (cache_cond->count == 1) {
+            dt = deadline - apr_time_now();
+            if (dt > 0) apr_thread_cond_timedwait(cache_cond->cond, c->lock, dt);
+            if ((cache_cond->count == 1) && (apr_time_now() >= deadline)) {  //** Nothing released in time
+                _amp_pending_remove(cp, cache_cond);
+                stalled = 1;
+                log_printf(1, "stalled seg=" XIDT " wanted=" XOT " limbo=" XOT " dirty=" XOT "\n", segment_id(seg), cp->bytes_wanted, cp->limbo_bytes, c->stats.dirty_bytes);
+            }
+        }
 
         bytes_free = _amp_max_bytes(c) - cp->bytes_used;
     }
+
+    cp->bytes_wanted -= s->page_size;
+    if (cache_cond != NULL) tbx_pch_release(c->cond_coop, &pch);
 
     return;
 }
@@ -1211,20 +1262,17 @@ lio_cache_page_t *_amp_create_empty_page(lio_cache_t *c, lio_segment_t *seg, int
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     ex_off_t max_bytes, bytes_to_free;
     lio_cache_page_t *p = NULL;
-    int qend;
 
     log_printf(15, "new page req seg=" XIDT " doblock=%d\n", segment_id(seg), doblock);
     CACHE_PRINT;
 
-    qend = 0;
     do {
         max_bytes = _amp_max_bytes(c);
         bytes_to_free = s->page_size + cp->bytes_used - max_bytes;
         log_printf(15, "amp_create_empty_page: max_bytes=" XOT " used=" XOT " bytes_to_free=" XOT " doblock=%d\n", max_bytes, cp->bytes_used, bytes_to_free, doblock);
         if (bytes_to_free > 0) {
             bytes_to_free = _amp_free_mem(c, seg, bytes_to_free);
-            if ((doblock==1) && (bytes_to_free>0)) _amp_wait_for_page(c, seg, qend);
-            qend = 1;
+            if ((doblock==1) && (bytes_to_free>0)) _amp_wait_for_page(c, seg);
         }
     } while ((doblock==1) && (bytes_to_free>0) && (tbx_stack_count(cp->stack) > 0));
 
@@ -1404,6 +1452,7 @@ void amp_print_running_config(lio_cache_t *c, FILE *fd, int print_section_headin
     fprintf(fd, "max_streams = %d\n", cp->max_streams);
     fprintf(fd, "dirty_fraction = %lf\n", cp->dirty_fraction);
     fprintf(fd, "dirty_unmute_fraction = %lf\n", cp->dirty_unmute_fraction);
+    fprintf(fd, "evict_fraction = %lf\n", cp->evict_fraction);
     fprintf(fd, "default_page_size = %s\n", tbx_stk_pretty_print_int_with_scale(c->default_page_size, text));
     fprintf(fd, "async_prefetch_threshold = %s\n", tbx_stk_pretty_print_int_with_scale(cp->async_prefetch_threshold, text));
     fprintf(fd, "dirty_max_wait = %ld #seconds\n", apr_time_sec(cp->dirty_max_wait));
@@ -1503,6 +1552,7 @@ lio_cache_t *amp_cache_create(void *arg, data_attr_t *da, int timeout)
     c->prefetch_in_process = 0;
     c->dirty_fraction = amp_default_options.dirty_fraction;
     c->dirty_unmute_fraction = amp_default_options.dirty_unmute_fraction;
+    c->evict_fraction = amp_default_options.evict_fraction;
     c->async_prefetch_threshold = amp_default_options.async_prefetch_threshold;
     c->min_prefetch_size = amp_default_options.min_prefetch_size;
     cache->n_ppages = cache_default_options.n_ppages;
@@ -1514,9 +1564,13 @@ lio_cache_t *amp_cache_create(void *arg, data_attr_t *da, int timeout)
     cache->default_page_size = cache_default_options.default_page_size;
 
     c->dirty_bytes_trigger = c->dirty_fraction * c->max_bytes;
+    c->evict_bytes = c->evict_fraction * c->max_bytes;
     c->dirty_max_wait = amp_default_options.dirty_max_wait;
     c->flush_in_progress = 0;
+    c->flush_wanted = 0;
     c->limbo_pages = 0;
+    c->limbo_bytes = 0;
+    c->bytes_wanted = 0;
 
     cache->fn.create_empty_page = _amp_create_empty_page;
     cache->fn.adjust_dirty = _amp_adjust_dirty;
@@ -1573,6 +1627,8 @@ lio_cache_t *amp_cache_load(void *arg, tbx_inip_file_t *fd, char *grp, data_attr
     frac = (cp->dirty_unmute_fraction != 0) ? cp->dirty_unmute_fraction : 0.75*cp->dirty_fraction;
     cp->dirty_unmute_fraction = tbx_inip_get_double(fd, cp->section, "dirty_unmute_fraction", frac);
     cp->dirty_bytes_unmute = cp->dirty_unmute_fraction * cp->max_bytes;
+    cp->evict_fraction = tbx_inip_get_double(fd, cp->section, "evict_fraction", cp->evict_fraction);
+    cp->evict_bytes = cp->evict_fraction * cp->max_bytes;
     c->default_page_size = tbx_inip_get_integer(fd, cp->section, "default_page_size", c->default_page_size);
     cp->async_prefetch_threshold = tbx_inip_get_integer(fd, cp->section, "async_prefetch_threshold", cp->async_prefetch_threshold);
     cp->min_prefetch_size = tbx_inip_get_integer(fd, cp->section, "min_prefetch_bytes", cp->min_prefetch_size);

@@ -42,6 +42,7 @@ lio_cache_t *amp_cache_load(void *arg, tbx_inip_file_t *ifd, char *section, data
 #define CAMP_ACCESSED 1  //** Page has been accessed
 #define CAMP_TAG      2  //** Tag page for pretech
 #define CAMP_OLD      4  //** Page has been recycled without a hit
+#define CAMP_LIMBO    8  //** Page is in limbo and its space is counted in limbo_bytes
 
 struct lio_page_amp_t {
     lio_cache_page_t page;  //** Actual page
@@ -80,12 +81,17 @@ struct lio_cache_amp_t {
     ex_off_t dirty_bytes_flushing;
     ex_off_t dirty_bytes_unmute;
     ex_off_t prefetch_in_process;
+    ex_off_t limbo_bytes;    //** Space held by limbo pages that are only waiting on a flush, so it comes back on its own
+    ex_off_t bytes_wanted;   //** Space the threads in _amp_wait_for_page() are waiting for
     ex_off_t async_prefetch_threshold;
     ex_off_t min_prefetch_size;
     double   dirty_fraction;
     double   dirty_unmute_fraction;
+    double   evict_fraction;  //** Fraction of the cache freed or marked for release at a time when it's full
+    ex_off_t evict_bytes;     //** evict_fraction * max_bytes
     int      max_streams;
     int      flush_in_progress;
+    int      flush_wanted;   //** A flush was asked for while the dirty thread was muted, so it does another round right away
     int      limbo_pages;
 };
 
