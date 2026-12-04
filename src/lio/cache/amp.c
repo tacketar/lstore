@@ -122,7 +122,6 @@ void amp_cache_info_fn(void *arg, FILE *fd)
     n = nused + nfree + cp->limbo_pages;
     if (n>0) d /= n;
     fprintf(fd, "Pages -- Used: %d  Free: %d   Limbo:%d   Total: %d\n", nused, nfree, cp->limbo_pages, n);
-    fprintf(fd, "Waiting: %d\n", tbx_stack_count(cp->waiting_stack));
     fprintf(fd, "Pending free tasks: %d\n", tbx_stack_count(cp->pending_free_tasks));
     fprintf(fd, "Dirty bytes: %s (" XOT ")\n", tbx_stk_pretty_print_double_with_scale(1024, c->stats.dirty_bytes, ppbuf1), c->stats.dirty_bytes);
     fprintf(fd, "Used bytes: %s (" XOT ")\n", tbx_stk_pretty_print_double_with_scale(1024, cp->bytes_used, ppbuf1), cp->bytes_used);
@@ -565,45 +564,20 @@ lio_cache_page_t *_amp_new_page(lio_cache_t *c, lio_segment_t *seg)
 }
 
 //*************************************************************************
-// _amp_process_waiters - Checks if watiers can be handled
+// _amp_process_waiters - Wakes the threads waiting in _amp_force_free_mem()
+//    so they can try to free space again
 //*************************************************************************
 
 void _amp_process_waiters(lio_cache_t *c)
 {
     lio_cache_amp_t *cp = (lio_cache_amp_t *)c->fn.priv;
-    lio_amp_page_wait_t *pw = NULL;
     lio_cache_cond_t *cache_cond;
-    ex_off_t bytes_free, bytes_needed;
 
-    log_printf(15, "tbx_stack_count(pending_free_tasks)=%d tbx_stack_count(cp->waiting_stack)=%d\n", tbx_stack_count(cp->pending_free_tasks), tbx_stack_count(cp->waiting_stack));
-    if (tbx_stack_count(cp->pending_free_tasks) > 0) {  //**Check on pending free tasks 1st
-        while ((cache_cond = (lio_cache_cond_t *)tbx_stack_pop(cp->pending_free_tasks)) != NULL) {
-            log_printf(15, "waking up pending task cache_cond=%p stack_size left=%d\n", cache_cond, tbx_stack_count(cp->pending_free_tasks));
-            apr_thread_cond_signal(cache_cond->cond);    //** Wake up the paused thread
-        }
+    log_printf(15, "tbx_stack_count(pending_free_tasks)=%d\n", tbx_stack_count(cp->pending_free_tasks));
+    while ((cache_cond = (lio_cache_cond_t *)tbx_stack_pop(cp->pending_free_tasks)) != NULL) {
+        log_printf(15, "waking up pending task cache_cond=%p stack_size left=%d\n", cache_cond, tbx_stack_count(cp->pending_free_tasks));
+        apr_thread_cond_signal(cache_cond->cond);    //** Wake up the paused thread
     }
-
-    if (tbx_stack_count(cp->waiting_stack) > 0) {  //** Also handle the tasks waiting for flushes to complete
-        bytes_free = _amp_max_bytes(c) - cp->bytes_used;
-
-        tbx_stack_move_to_top(cp->waiting_stack);
-        pw = tbx_stack_get_current_data(cp->waiting_stack);
-        bytes_needed = pw->bytes_needed;
-        log_printf(15, "START free=" XOT " needed=" XOT "\n", bytes_free, bytes_needed);
-
-        while ((bytes_needed <= bytes_free) && (pw != NULL)) {
-            bytes_free -= bytes_needed;
-            tbx_stack_delete_current(cp->waiting_stack, 1, 0);
-            log_printf(15, "waking up waiting stack pw=%p\n", pw);
-
-            apr_thread_cond_signal(pw->cond);    //** Wake up the paused thread
-
-            //** Get the next one if available
-            pw = tbx_stack_get_current_data(cp->waiting_stack);
-            bytes_needed = (pw == NULL) ? bytes_free + 1 : pw->bytes_needed;
-        }
-    }
-
 }
 
 //*******************************************************************************
@@ -1187,50 +1161,30 @@ ex_off_t _amp_force_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t b
 }
 
 //*************************************************************************
-// _amp_wait_for_page - Waits for space to free up
+// _amp_wait_for_page - Waits for space to free up.  retry=0 on the caller's
+//    first try, which also wakes the other threads waiting for space.
 //*************************************************************************
 
-void _amp_wait_for_page(lio_cache_t *c, lio_segment_t *seg, int ontop)
+void _amp_wait_for_page(lio_cache_t *c, lio_segment_t *seg, int retry)
 {
     lio_cache_amp_t *cp = (lio_cache_amp_t *)c->fn.priv;
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
-    lio_amp_page_wait_t pw;
-    tbx_pch_t pch;
-    lio_cache_cond_t *cc;
     ex_off_t bytes_free, bytes_needed, n;
     int check_waiters_first;
 
-    check_waiters_first = (ontop == 0) ? 1 : 0;
-    pch = tbx_pch_reserve(c->cond_coop);
-    cc = (lio_cache_cond_t *)tbx_pch_data(&pch);
-    pw.cond = cc->cond;
-    pw.bytes_needed = s->page_size;
+    check_waiters_first = (retry == 0) ? 1 : 0;
 
     bytes_free = _amp_max_bytes(c) - cp->bytes_used;
     while (s->page_size > bytes_free) {
-        //** Attempt to free pages
+        //** Attempt to free pages.  This waits for flushes to make room.
         bytes_needed = s->page_size - bytes_free;
         n = _amp_force_free_mem(c, seg, bytes_needed, check_waiters_first);
 
-        if (n < bytes_needed) { //** Didn't make it so wait
-            if (tbx_stack_count(cp->stack) == 0) break; //** Nothing left to free so kick out
-            if (ontop == 0) {
-                tbx_stack_move_to_bottom(cp->waiting_stack);
-                tbx_stack_insert_below(cp->waiting_stack, &pw);
-            } else {
-                tbx_stack_push(cp->waiting_stack, &pw);
-            }
-
-            apr_thread_cond_wait(pw.cond, c->lock);  //** Wait for the space to become available
-
-            ontop = 1;  //** 2nd time we are always placed on the top of the stack
-            check_waiters_first = 0;  //** And don't check on waiters
-        }
+        //** It only comes up short when there's nothing left to free, so kick out
+        if (n < bytes_needed) break;
 
         bytes_free = _amp_max_bytes(c) - cp->bytes_used;
     }
-
-    tbx_pch_release(c->cond_coop, &pch);
 
     return;
 }
@@ -1519,7 +1473,6 @@ int amp_cache_destroy(lio_cache_t *c)
 
     tbx_stack_free(cp->stack, 1);
     _amp_free_page_list_destroy(c);
-    tbx_stack_free(cp->waiting_stack, 0);
     tbx_stack_free(cp->pending_free_tasks, 0);
 
     tbx_free(cp->section);
@@ -1550,7 +1503,6 @@ lio_cache_t *amp_cache_create(void *arg, data_attr_t *da, int timeout)
     cache->shutdown_request = 0;
     c->stack = tbx_stack_new();
     c->free_pages = tbx_stack_new();
-    c->waiting_stack = tbx_stack_new();
     c->pending_free_tasks = tbx_stack_new();
     c->max_bytes = amp_default_options.max_bytes;
     c->max_streams = amp_default_options.max_streams;

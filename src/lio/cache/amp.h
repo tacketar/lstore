@@ -32,7 +32,6 @@ extern "C" {
 #define CACHE_TYPE_AMP "amp"
 
 typedef struct lio_amp_page_stream_t lio_amp_page_stream_t;
-typedef struct lio_amp_page_wait_t lio_amp_page_wait_t;
 typedef struct lio_amp_stream_table_t lio_amp_stream_table_t;
 typedef struct lio_cache_amp_t lio_cache_amp_t;
 typedef struct lio_page_amp_t lio_page_amp_t;
@@ -70,7 +69,6 @@ struct lio_cache_amp_t {
     char *section;
     tbx_stack_t *stack;
     tbx_stack_t *free_pages;
-    tbx_stack_t *waiting_stack;
     tbx_stack_t *pending_free_tasks;
     apr_thread_cond_t *dirty_trigger;
     apr_thread_cond_t *dirty_trigger_unmute;
@@ -89,11 +87,6 @@ struct lio_cache_amp_t {
     int      max_streams;
     int      flush_in_progress;
     int      limbo_pages;
-};
-
-struct lio_amp_page_wait_t {
-    apr_thread_cond_t *cond;
-    ex_off_t  bytes_needed;
 };
 
 #ifdef __cplusplus
