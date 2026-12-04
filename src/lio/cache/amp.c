@@ -1042,17 +1042,12 @@ ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t
     lio_amp_page_stream_t *ps;
     ex_off_t total_bytes, freed_bytes, pending_bytes;
     int count, n;
-    tbx_list_t *table;
-    lio_page_table_t *ptable;
-    tbx_pch_t pch, pt_pch;
 
     freed_bytes = 0;
     pending_bytes = 0;
     total_bytes = 0;
 
     //** cache_lock(c) is already acquired
-    pch = tbx_pch_reserve(cp->free_pending_tables);
-    table = *(tbx_list_t **)tbx_pch_data(&pch);
 
     //** Get the list of pages to free
     tbx_stack_move_to_bottom(cp->stack);
@@ -1079,23 +1074,7 @@ ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t
                     }
                 }
 
-                if (n == 0) { //** Couldn't perform an immediate release
-                    if ((p->access_pending[CACHE_FLUSH] == 0) && ((p->bit_fields & C_ISDIRTY) != 0)) {  //** Make sure it's not already being flushed and it's dirty
-                        ptable = (lio_page_table_t *)tbx_list_search(table, (tbx_list_key_t *)&(segment_id(p->seg)));
-                        if (ptable == NULL) {  //** Have to make a new segment entry
-                            pt_pch = tbx_pch_reserve(cp->free_page_tables);
-                            ptable = (lio_page_table_t *)tbx_pch_data(&pt_pch);
-                            ptable->seg = p->seg;
-                            ptable->id = segment_id(p->seg);
-                            ptable->pch = pt_pch;
-                            tbx_list_insert(table, &(ptable->id), ptable);
-                            ptable->lo = p->offset;
-                            ptable->hi = p->offset;
-                        } else {
-                            if (ptable->lo > p->offset) ptable->lo = p->offset;
-                            if (ptable->hi < p->offset) ptable->hi = p->offset;
-                        }
-                    }
+                if (n == 0) { //** Couldn't perform an immediate release.  The dirty thread flushes it.
                     p->bit_fields |= C_TORELEASE;
 
                     log_printf(_amp_logging, "in use marking for release seg=" XIDT " p->offset=" XOT " bits=%d\n", segment_id(p->seg), p->offset, p->bit_fields);
@@ -1137,7 +1116,6 @@ ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t
 
     if (total_bytes == 0) {  //** Nothing to do so exit
         log_printf(15, "Nothing to do so exiting\n");
-        tbx_pch_release(cp->free_pending_tables, &pch);
         if ((cp->bytes_used == 0) || ((cp->max_bytes - cp->bytes_used) > 10*bytes_to_free)) {
             return(bytes_to_free);
         } else {
@@ -1152,9 +1130,6 @@ ex_off_t _amp_attempt_free_mem(lio_cache_t *c, lio_segment_t *page_seg, ex_off_t
     }
 
     cp->bytes_used -= freed_bytes;  //** Update how much I directly freed
-
-    //** Clean up
-    tbx_pch_release(cp->free_pending_tables, &pch);
 
     log_printf(15, "total_bytes marked for removal =" XOT "\n", total_bytes);
 
@@ -1547,9 +1522,6 @@ int amp_cache_destroy(lio_cache_t *c)
     tbx_stack_free(cp->waiting_stack, 0);
     tbx_stack_free(cp->pending_free_tasks, 0);
 
-    tbx_pc_destroy(cp->free_pending_tables);
-    tbx_pc_destroy(cp->free_page_tables);
-
     tbx_free(cp->section);
     tbx_free(cp);
     tbx_free(c);
@@ -1600,8 +1572,6 @@ lio_cache_t *amp_cache_create(void *arg, data_attr_t *da, int timeout)
     c->dirty_max_wait = amp_default_options.dirty_max_wait;
     c->flush_in_progress = 0;
     c->limbo_pages = 0;
-    c->free_pending_tables = tbx_pc_new("free_pending_tables", 50, sizeof(tbx_list_t *), cache->mpool, free_pending_table_new, free_pending_table_free);
-    c->free_page_tables = tbx_pc_new("free_page_tables", 50, sizeof(lio_page_table_t), cache->mpool, free_page_tables_new, free_page_tables_free);
 
     cache->fn.create_empty_page = _amp_create_empty_page;
     cache->fn.adjust_dirty = _amp_adjust_dirty;

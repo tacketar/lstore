@@ -72,8 +72,6 @@ struct lio_cache_amp_t {
     tbx_stack_t *free_pages;
     tbx_stack_t *waiting_stack;
     tbx_stack_t *pending_free_tasks;
-    tbx_pc_t *free_pending_tables;
-    tbx_pc_t *free_page_tables;
     apr_thread_cond_t *dirty_trigger;
     apr_thread_cond_t *dirty_trigger_unmute;
     apr_thread_t *dirty_thread;

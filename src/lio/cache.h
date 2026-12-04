@@ -245,15 +245,6 @@ struct lio_page_handle_t {
 };
 
 
-typedef struct lio_page_table_t lio_page_table_t;
-struct lio_page_table_t {
-    tbx_stack_t *stack;
-    lio_segment_t *seg;
-    ex_id_t   id;
-    tbx_pch_t pch;
-    ex_off_t lo, hi;
-};
-
 struct lio_cache_fn_t {
     void *priv;
     void (*print_running_config)(lio_cache_t *c, FILE *fd, int print_section_heading);
@@ -311,11 +302,6 @@ void cache_ppages_push(lio_segment_t *seg);
 int cache_release_pages(int n_pages, lio_page_handle_t *page, int rw_mode);
 void _cache_drain_writes(lio_segment_t *seg, lio_cache_page_t *p);
 void cache_advise(lio_segment_t *seg, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t lo, ex_off_t hi, lio_page_handle_t *page, int *n_pages, int force_load, dio_range_lock_t *dnrg);
-
-void *free_page_tables_new(void *arg, int size);
-void free_page_tables_free(void *arg, int size, void *data);
-void *free_pending_table_new(void *arg, int size);
-void free_pending_table_free(void *arg, int size, void *data);
 
 
 
