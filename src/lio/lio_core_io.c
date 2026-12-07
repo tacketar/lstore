@@ -776,6 +776,23 @@ int lio_wq_enable(lio_fd_t *fd, int max_in_flight)
 
 
 //*************************************************************************
+// lio_append_enable - Turns append mode on or off for an open file.
+//    It's the same as opening it with or without the append flag and only
+//    affects writes submitted after this.
+//*************************************************************************
+
+void lio_append_enable(lio_fd_t *fd, int enable)
+{
+    segment_lock(fd->fh->seg);
+    if (enable) {
+        fd->mode |= LIO_APPEND_MODE;
+    } else {
+        fd->mode &= ~LIO_APPEND_MODE;
+    }
+    segment_unlock(fd->fh->seg);
+}
+
+//*************************************************************************
 // _lio_metadata_io_fn - Function that does the actual R/W for data in metadata
 //    NOTE: Assumes the file lock is already heldd and that the metadata buffer
 //          can handle any write passed in
@@ -1318,6 +1335,33 @@ finished:
 }
 
 //*************************************************************************
+// _lio_open_truncate - Truncates the file as part of opening it
+//
+//    OP_STATE_FAILURE is only returned if the data is still there.  If it just
+//    failed on a depot the internal structs are correct and we can keep going.
+//
+//    NOTE: The fh lock is held on entry and it can be released/reacquired
+//*************************************************************************
+
+int _lio_open_truncate(lio_fd_t *fd)
+{
+    lio_segment_errors_t serr;
+
+    if (gop_sync_exec(lio_truncate_full_gop(fd, 0, 0)) != OP_STATE_SUCCESS) {
+        log_printf(1, "ERROR with lio_truncate! fname=%s\n", fd->path);
+        if (_lio_append_offset(fd->fh) > 0) return(OP_STATE_FAILURE);
+    }
+
+    //** We just truncated the file and removed all the allocations so let's update the exnode in the lserver
+    memset(&serr, 0, sizeof(serr));  //** There aren't any errors to post
+    if (lio_update_exnode_attrs(fd, &serr) > 1) {  //** There was a problem with the update but we won't kick out since we will try again on file close
+        log_printf(0, "ERROR updating exnode during open() with truncate flag! fname=%s\n", fd->path);
+    }
+
+    return(OP_STATE_SUCCESS);
+}
+
+//*************************************************************************
 
 gop_op_status_t lio_myopen_fn(void *arg, int id)
 {
@@ -1331,7 +1375,6 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     lio_exnode_exchange_t *exp;
     gop_op_status_t status;
     int dtype, err, exec_flag, is_special, rw_mode, do_lock, ilock_mode;
-    lio_segment_errors_t serr;
     int ocl_slot = -1;
 
     status = gop_success_status;
@@ -1511,6 +1554,20 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
         *op->fd = fd;
         if (data) tbx_free(data);
         lio_exnode_exchange_destroy(exp);
+
+        if ((op->mode & LIO_WRITE_MODE) && (op->mode & LIO_TRUNCATE_MODE)) { //** They want the file truncated also
+            apr_thread_mutex_lock(fh->lock);
+            err = _lio_open_truncate(fd);
+            apr_thread_mutex_unlock(fh->lock);
+            if (err != OP_STATE_SUCCESS) {  //** It still has the old data so we can't use it
+                notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
+                gop_sync_exec(lio_close_gop(fd));  //** This also frees the path
+                *op->fd = NULL;
+                _op_set_status(status, OP_STATE_FAILURE, -EIO);
+                return(status);
+            }
+        }
+
         notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=SUCCESS\n", op->path, op->mode);
         tbx_monitor_obj_message(&(fh->mo), "OPEN: fname=%s mode=%d ref_count=%d\n", op->path, op->mode, fh->ref_count);
         return(gop_success_status);
@@ -1603,21 +1660,7 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     *op->fd = fd;
 
     if ((op->mode & LIO_WRITE_MODE) > 0) {  //** For write mode we check for a few more flags
-        if ((op->mode & LIO_TRUNCATE_MODE) > 0) { //** See if they want the file truncated also
-            status = gop_sync_exec_status(lio_truncate_full_gop(fd, 0, 0));
-            if (status.op_status != OP_STATE_SUCCESS) {   //** The truncate failed on a depot but the internal structs are correct
-                log_printf(1, "ERROR with lio_truncate! fname=%s\n", op->path);
-                status = gop_success_status;  //** Clear the error
-            }
-
-
-            //** We just truncated the file and removed all the allocations so let's update the exnode in the lserver
-            memset(&serr, 0, sizeof(serr));  //** There aren't any errors to post
-            err = lio_update_exnode_attrs(fd, &serr);
-            if (err > 1) {  //** There was a problem with the update but we won't kick out since we will try again on file close
-                log_printf(0, "ERROR updating exnode during open() with truncate flag! fname=%s\n", fd->path);
-            }
-        }
+        if ((op->mode & LIO_TRUNCATE_MODE) > 0) _lio_open_truncate(fd); //** See if they want the file truncated also
 
         if ((op->mode & LIO_APPEND_MODE) > 0) { //** Append to the end of the file
             segment_lock(fh->seg);
@@ -2978,6 +3021,27 @@ gop_op_generic_t *lio_cp_lio2lio_gop(lio_fd_t *sfd, lio_fd_t *dfd, ex_off_t bufs
 }
 
 //*************************************************************************
+// _cp_same_file - Checks if the LIO source and destination are the same file.
+//    This includes symlinks and hard links.
+//*************************************************************************
+
+int _cp_same_file(lio_path_tuple_t *src, lio_path_tuple_t *dest)
+{
+    char rp_src[PATH_MAX], rp_dest[PATH_MAX];
+    int ftype;
+    ex_id_t src_ino, dest_ino;
+
+    if (lio_realpath(src->lc, src->creds, src->path, rp_src) != 0) return(0);  //** One of them doesn't exist
+    if (lio_realpath(dest->lc, dest->creds, dest->path, rp_dest) != 0) return(0);
+    if (strcmp(rp_src, rp_dest) == 0) return(1);
+
+    //** Hard links have different names but the same inode
+    _open_exists_inode(src->lc, src->creds, rp_src, &ftype, &src_ino);
+    _open_exists_inode(dest->lc, dest->creds, rp_dest, &ftype, &dest_ino);
+    return((src_ino != 0) && (src_ino == dest_ino));
+}
+
+//*************************************************************************
 // lio_file_copy_op - Actual cp function.  Copies a regex to a dest *dir*
 //*************************************************************************
 
@@ -2988,7 +3052,7 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
     gop_op_status_t status, close_status;
     FILE *sffd, *dffd;
     lio_fd_t *slfd, *dlfd;
-    int already_exists, ftype, flag;
+    int already_exists, ftype, flag, same;
     char *buffer;
     struct stat stat_link, stat_object;
 
@@ -3035,14 +3099,16 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
             info_printf(lio_ifd, 0, "copy %s %s\n", cp->src_tuple.path, cp->dest_tuple.path);
             ftype = os_local_filetype_stat(cp->src_tuple.path, &stat_link, &stat_object);
             already_exists = lio_os_local_filetype(cp->dest_tuple.path); //** Track if the file was already there for cleanup
-            dffd = tbx_io_fopen(cp->dest_tuple.path, "w");
-            if ((dffd) && (cp->cp_hints & LIO_COPY_DIRECT_IO_WRITE)) tbx_dio_init(dffd);
 
-            //** Check if the src and dest are the same if so kick out
+            //** Check if the src and dest are the same if so kick out.  This has to be done before opening the dest since that truncates it
             if (realpath(cp->src_tuple.path, rp_src) == NULL) rp_src[0] = '\0';
             if (realpath(cp->dest_tuple.path, rp_dest) == NULL) rp_dest[0] = '\0';
+            same = (strcmp(rp_src, rp_dest) == 0) ? 1 : 0;
 
-            if (strcmp(rp_src, rp_dest) == 0) {  //** Src/dest are the same
+            dffd = (same) ? NULL : tbx_io_fopen(cp->dest_tuple.path, "w");
+            if ((dffd) && (cp->cp_hints & LIO_COPY_DIRECT_IO_WRITE)) tbx_dio_init(dffd);
+
+            if (same) {  //** Src/dest are the same
                 info_printf(lio_ifd, 0, "ERROR: Source and destination are the same! src=%s dest=%s\n", cp->src_tuple.path, cp->dest_tuple.path);
                 status = gop_failure_status;
             } else if ((sffd == NULL) || (dffd == NULL)) { //** Got an error
@@ -3104,12 +3170,13 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         ftype = lio_exists(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path); //** Get the source's type
         already_exists = lio_exists(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path); //** Track if the file was already there for cleanup
         gop_sync_exec(lio_open_gop(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path, LIO_READ_MODE, NULL, &slfd, 60));
-        gop_sync_exec(lio_open_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, lio_fopen_flags("w"), NULL, &dlfd, 60));
 
-        if (lio_realpath(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path, rp_src) != 0) rp_src[0] = '\0';
-        if (lio_realpath(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, rp_dest) != 0) rp_dest[0] = '\0';
+        //** Check if the src and dest are the same if so kick out.  This has to be done before opening the dest since that truncates it
+        same = (already_exists) ? _cp_same_file(&(cp->src_tuple), &(cp->dest_tuple)) : 0;
+        dlfd = NULL;
+        if (!same) gop_sync_exec(lio_open_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, lio_fopen_flags("w"), NULL, &dlfd, 60));
 
-        if (strcmp(rp_src, rp_dest) == 0) {  //** Src/dest are the same
+        if (same) {  //** Src/dest are the same
             info_printf(lio_ifd, 0, "ERROR: Source and destination are the same! src=%s dest=%s\n", cp->src_tuple.path, cp->dest_tuple.path);
             status = gop_failure_status;
         } else if ((dlfd == NULL) || (slfd == NULL)) { //** Got an error
