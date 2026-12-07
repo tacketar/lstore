@@ -145,6 +145,8 @@ void *_tm_realloc(void *ptr, size_t nbytes)
     tm_handle_t *handle;
     int slot;
 
+    if (ptr == NULL) return(_tm_malloc(nbytes));  //** Same as realloc.  There isn't a handle to update
+
     handle = (tm_handle_t *)(((char *)ptr) - offsetof(tm_handle_t, data));
 
     tbx_atomic_inc(mem_bin[handle->slot].free_count);
