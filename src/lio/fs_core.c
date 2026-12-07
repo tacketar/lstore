@@ -1655,7 +1655,7 @@ ssize_t lio_fs_pread(lio_fs_t *fs, lio_fd_t *fd, char *buf, size_t size, off_t o
 
 ssize_t lio_fs_readv(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int iovcnt, off_t offset)
 {
-    ex_off_t n, nbytes, ret, dti;
+    ex_off_t n, nbytes, dti;
     int i;
     apr_time_t now;
 
@@ -1677,11 +1677,9 @@ ssize_t lio_fs_readv(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int io
     fd->tally_dt[0] += dti;
     segment_unlock(fd->fh->seg);
 
-    ret = (n == nbytes) ? nbytes : 0;
-
     FS_MON_OBJ_DESTROY();
 
-    return(ret);
+    return(n);  //** This can be less than what was asked for if we hit the EOF
 }
 
 //*****************************************************************
