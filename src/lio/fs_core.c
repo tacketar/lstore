@@ -2132,7 +2132,7 @@ int lio_fs_copy_local2lio(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *sr
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_FS_LOCAL2LIO].finished);
     }
     tbx_io_fclose(sfd);
-    lio_fs_close(fs, dfd);
+    if (lio_fs_close(fs, dfd) != 0) err = -1;  //** The data may not get written until now
 
     return(err);
 }
@@ -2189,7 +2189,7 @@ int lio_fs_copy_lio2lio(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *src_
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_FS_LIO2LIO].finished);
     }
     lio_fs_close(fs, sfd);
-    lio_fs_close(fs, dfd);
+    if (lio_fs_close(fs, dfd) != 0) err = -1;  //** The data may not get written until now
 
     return(err);
 }
