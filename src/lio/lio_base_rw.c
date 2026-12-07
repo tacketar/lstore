@@ -60,28 +60,166 @@ void _lio_dec_in_flight_and_unlock(lio_fd_t *fd, int in_flight);
 //==========================================================================
 
 //*************************************************************************
+// _stream_flush - Writes the stream buffer's dirty data to the segment
+//
+//    Just the dirty range is written.  The rest of the buffer was read from
+//    the segment, which someone could have changed since.
+//
+//    If it fails the data is kept, and still flagged as dirty, so it'll be tried
+//    again.  The caller has to leave the buffer's dirty data alone in that case.
+//
+//    NOTE: Assumes the fh lock is held
+//*************************************************************************
 
-void _stream_flush(lio_fd_t *fd)
+int _stream_flush(lio_fd_t *fd)
 {
     int err;
     ex_tbx_iovec_t iov;
     ex_off_t n_stream;
+    stream_buf_t *stream = fd->fh->stream;
 
-    iov.offset = fd->fh->stream->offset;
-    iov.len = fd->fh->stream->used;
-    if (iov.len == 0) return;  //** Nothing to do so kick out
+    if (stream->is_dirty == 0) return(OP_STATE_SUCCESS);  //** Nothing to do so kick out
+
+    iov.offset = stream->dirty_lo;
+    iov.len = stream->dirty_hi - stream->dirty_lo + 1;
+    if (iov.len == 0) {  //** It was a 0 byte write
+        stream->is_dirty = 0;
+        return(OP_STATE_SUCCESS);
+    }
 
     tbx_monitor_obj_message(&fd->fh->mo, "_stream_flush");
     n_stream = iov.offset + iov.len;  //** Get our size and post it while we flush
     tbx_atomic_set(fd->fh->is_stream_flushing_size, n_stream);
-    err = gop_sync_exec(segment_write(fd->fh->seg, fd->fh->lc->da, NULL, 1, &iov, &(fd->fh->stream->tbuf), 0, fd->fh->lc->timeout));
+    err = gop_sync_exec(segment_write(fd->fh->seg, fd->fh->lc->da, NULL, 1, &iov, &(stream->tbuf), iov.offset - stream->offset, fd->fh->lc->timeout));
     tbx_atomic_set(fd->fh->is_stream_flushing_size, 0);  //** Clear it when we're done
-    fd->fh->stream->is_dirty = 0;
     if (err != OP_STATE_SUCCESS) {
-        log_printf(1, "ERROR: WRITE_ERROR while flushing the stream at fname=%s sid=" XIDT " offset=" XOT " len=" XOT "\n", fd->fh->fname, segment_id(fd->fh->seg), fd->fh->stream->offset, fd->fh->stream->used);
+        log_printf(1, "ERROR: WRITE_ERROR while flushing the stream at fname=%s sid=" XIDT " offset=" XOT " len=" XOT "\n", fd->fh->fname, segment_id(fd->fh->seg), iov.offset, iov.len);
+        return(OP_STATE_FAILURE);
     }
+
+    stream->is_dirty = 0;
+    return(OP_STATE_SUCCESS);
 }
 
+//*************************************************************************
+// _stream_trim - Throws away everything in the stream buffer that's not dirty.
+//
+//    NOTE: Assumes the fh lock is held
+//*************************************************************************
+
+void _stream_trim(stream_buf_t *stream)
+{
+    if (stream->is_dirty == 0) {
+        stream->offset = 0;
+        stream->offset_end = -1;
+        stream->used = 0;
+        return;
+    }
+
+    stream->used = stream->dirty_hi - stream->dirty_lo + 1;
+    memmove(stream->buf, stream->buf + (stream->dirty_lo - stream->offset), stream->used);
+    stream->offset = stream->dirty_lo;
+    stream->offset_end = stream->dirty_hi;
+}
+
+//*************************************************************************
+// _stream_drop - Flushes any dirty data and empties the stream buffer.
+//
+//    Anything changing the segment without going through the buffer needs to
+//    do this when it's done.  Otherwise the buffer holds what used to be there.
+//    If there could be dirty data in the way it should be done before as well.
+//
+//    If the flush fails just the dirty data is left in the buffer.
+//
+//    NOTE: Assumes the fh lock is held
+//*************************************************************************
+
+int _stream_drop(lio_fd_t *fd)
+{
+    int err;
+
+    err = _stream_flush(fd);
+    _stream_trim(fd->fh->stream);
+
+    return(err);
+}
+
+//*************************************************************************
+// stream_flush/stream_drop - Same as above but these get the fh lock and
+//    handle not having a stream buffer
+//*************************************************************************
+
+int stream_flush(lio_fd_t *fd)
+{
+    int err;
+
+    if (fd->fh->stream == NULL) return(OP_STATE_SUCCESS);
+
+    apr_thread_mutex_lock(fd->fh->lock);
+    err = _stream_flush(fd);
+    apr_thread_mutex_unlock(fd->fh->lock);
+
+    return(err);
+}
+
+int stream_drop(lio_fd_t *fd)
+{
+    int err;
+
+    if (fd->fh->stream == NULL) return(OP_STATE_SUCCESS);
+
+    apr_thread_mutex_lock(fd->fh->lock);
+    err = _stream_drop(fd);
+    apr_thread_mutex_unlock(fd->fh->lock);
+
+    return(err);
+}
+
+//*************************************************************************
+// _stream_overlap - Returns 1 if any of the ranges overlap the stream buffer
+//*************************************************************************
+
+int _stream_overlap(stream_buf_t *stream, int n_iov, ex_tbx_iovec_t *iov)
+{
+    int i;
+
+    for (i=0; i<n_iov; i++) {
+        if ((iov[i].offset <= stream->offset_end) && ((iov[i].offset + iov[i].len) > stream->offset)) return(1);
+    }
+
+    return(0);
+}
+
+//*************************************************************************
+// _stream_add_dirty - Flags the range as dirty.  If it fails nothing is changed.
+//*************************************************************************
+
+int _stream_add_dirty(lio_fd_t *fd, ex_off_t lo, ex_off_t hi)
+{
+    stream_buf_t *stream = fd->fh->stream;
+
+    //** We only keep up with a single dirty range so if this doesn't overlap or touch it then it needs to be flushed
+    if ((stream->is_dirty) && ((lo > stream->dirty_hi + 1) || (hi < stream->dirty_lo - 1))) {
+        if (_stream_flush(fd) != OP_STATE_SUCCESS) return(OP_STATE_FAILURE);
+    }
+
+    if (stream->is_dirty) {
+        if (lo < stream->dirty_lo) stream->dirty_lo = lo;
+        if (hi > stream->dirty_hi) stream->dirty_hi = hi;
+    } else {
+        stream->is_dirty = 1;
+        stream->dirty_lo = lo;
+        stream->dirty_hi = hi;
+    }
+
+    return(OP_STATE_SUCCESS);
+}
+
+//*************************************************************************
+// stream_read - Does the read using the stream buffer
+//
+//    Returns OP_STATE_RETRY if the caller should read it from the segment instead
+//    and OP_STATE_FAILURE if it can't be read.
 //*************************************************************************
 
 int stream_read(lio_rw_op_t *op)
@@ -93,7 +231,7 @@ int stream_read(lio_rw_op_t *op)
     tbx_tbuf_t *buffer = op->buffer;
     stream_buf_t *stream = fd->fh->stream;
     ex_off_t boff, pend, dn, dm, len;
-    int i;
+    int i, err;
 
     tbx_monitor_thread_group(&fd->fh->mo, MON_MY_THREAD);
 
@@ -104,10 +242,12 @@ int stream_read(lio_rw_op_t *op)
 
         pend = iov[i].offset + iov[i].len - 1;
         if (iov[i].len > stream->max_size) { //** Kick out if request is bigger than the stream buf
-            //** See if the streambuf overlaps with the request
-            if ((stream->is_dirty) && (iov[i].offset <= stream->offset_end) && (pend >= stream->offset)) {
-                _stream_flush(fd);  //** Overlaps with a dirty stream buffer so flush before kicking out
+            //** If it overlaps flush before kicking out.  We check all the ranges since they're all going to be read from the segment.
+            //** We also flush if the dirty data goes past the end of the segment.  Otherwise reading a hole in front of it looks like it's past EOF.
+            if ((_stream_overlap(stream, op->n_iov, iov)) || ((stream->is_dirty) && (stream->dirty_hi >= segment_size(fd->fh->seg)))) {
+                if (_stream_flush(fd) != OP_STATE_SUCCESS) goto flush_failed;
             }
+            err = OP_STATE_RETRY;
             goto failure;
         }
 
@@ -126,16 +266,21 @@ int stream_read(lio_rw_op_t *op)
             }
 
             //** Now flush and get the rest
-            if (stream->is_dirty) _stream_flush(fd);
+            if (_stream_flush(fd) != OP_STATE_SUCCESS) goto flush_failed;
             stream->offset = iov[i].offset + dm;
             stream->offset_end = stream->offset + stream->max_size - 1;
             dn = segment_size(fd->fh->seg);
-            if (stream->offset_end > dn) stream->offset_end = dn - 1;
+            if (stream->offset_end >= dn) stream->offset_end = dn - 1;
             stream->used = stream->offset_end - stream->offset + 1;
             siov.offset = iov[i].offset + dm;
             siov.len = stream->used;
             tbx_monitor_obj_message(&fd->fh->mo, "stream_read: i=%d offset=" XOT " len=" XOT " GOP_SYNC_EXEC", i, iov[i].offset, iov[i].len);
-            if (gop_sync_exec(segment_read(fd->fh->seg, lc->da, op->rw_hints, 1, &siov, &(stream->tbuf), 0, lc->timeout)) != OP_STATE_SUCCESS) goto failure;
+            if ((siov.len <= 0) ||  //** The file could have been truncated after the size was checked
+                (gop_sync_exec(segment_read(fd->fh->seg, lc->da, op->rw_hints, 1, &siov, &(stream->tbuf), 0, lc->timeout)) != OP_STATE_SUCCESS)) {
+                _stream_trim(stream);  //** The buffer's contents aren't any good
+                err = OP_STATE_RETRY;
+                goto failure;
+            }
             tbx_tbuf_copy(&(stream->tbuf), 0, buffer, boff+dm, len, 1);
         }
 
@@ -146,13 +291,24 @@ int stream_read(lio_rw_op_t *op)
 
     return(OP_STATE_SUCCESS);
 
+flush_failed:  //** The dirty data has to stay in the buffer but as long as we don't need any of it we can still get the rest from the segment
+    _stream_trim(stream);
+    err = (_stream_overlap(stream, op->n_iov, iov)) ? OP_STATE_FAILURE : OP_STATE_RETRY;
+
 failure:
     apr_thread_mutex_unlock(fd->fh->lock);
     tbx_monitor_thread_ungroup(&fd->fh->mo, MON_MY_THREAD);
 
-    return(OP_STATE_FAILURE);
+    return(err);
 }
 
+//*************************************************************************
+// stream_write - Does the write using the stream buffer
+//
+//    Returns OP_STATE_RETRY if the caller should write it to the segment instead
+//    and OP_STATE_FAILURE if what's already in the buffer is in the way and can't
+//    be flushed.  Sending it to the segment isn't an option then since the older
+//    data would land on top of it when it's finally flushed.
 //*************************************************************************
 
 int stream_write(lio_rw_op_t *op)
@@ -162,7 +318,7 @@ int stream_write(lio_rw_op_t *op)
     tbx_tbuf_t *buffer = op->buffer;
     stream_buf_t *stream = fd->fh->stream;
     ex_off_t boff, pend, dn;
-    int i;
+    int i, err;
 
     boff = op->boff;
     apr_thread_mutex_lock(fd->fh->lock);
@@ -170,10 +326,10 @@ int stream_write(lio_rw_op_t *op)
         tbx_monitor_obj_message(&fd->fh->mo, "stream_write: i=%d offset=" XOT " len=" XOT, i, iov[i].offset, iov[i].len);
         pend = iov[i].offset + iov[i].len - 1;
         if (iov[i].len > stream->max_size) { //** Kick out if request is bigger than the stream buf
-            //** See if we need to flush due to a partial overlap
-            if ((stream->is_dirty) && (iov[i].offset <= stream->offset_end) && (pend >= stream->offset)) {
-                _stream_flush(fd);  //** Overlaps with a dirty stream buffer so flush before kicking out
-            }
+            //** If it overlaps flush before kicking out so the older data doesn't land on top of it later.  We check all the
+            //** ranges since they're all going to be written to the segment.
+            err = OP_STATE_RETRY;
+            if ((_stream_overlap(stream, op->n_iov, iov)) && (_stream_flush(fd) != OP_STATE_SUCCESS)) err = OP_STATE_FAILURE;
             goto failure;   //** Now we can kick out since we flushed the data if needed.
         }
 
@@ -182,25 +338,28 @@ int stream_write(lio_rw_op_t *op)
         dn = stream->offset + stream->max_size - 1;
         if ((iov[i].offset >= stream->offset) && (pend <= dn)) { //** **Could** be a full overlap
             if (iov[i].offset <= (stream->offset_end+1))  { //** Starts within the existing range so fully in or can be grown
-                stream->is_dirty = 1;
+                err = _stream_add_dirty(fd, iov[i].offset, pend);
+                if (err != OP_STATE_SUCCESS) goto failure;
                 if (pend > stream->offset_end) stream->offset_end = pend;
                 stream->used = stream->offset_end - stream->offset + 1;
                 tbx_tbuf_copy(buffer, boff, &(stream->tbuf), iov[i].offset - stream->offset, iov[i].len, 1);
             } else {  //**It's a hole. So flush and reposition
-                if (stream->is_dirty) _stream_flush(fd);
+                err = _stream_flush(fd);
+                if (err != OP_STATE_SUCCESS) goto failure;
 
                 //** Reposition the stream and dump the data
-                stream->is_dirty = 1;
+                _stream_add_dirty(fd, iov[i].offset, pend);
                 stream->offset = iov[i].offset;
                 stream->offset_end = pend;
                 stream->used = iov[i].len;
                 tbx_tbuf_copy(buffer, boff, &(stream->tbuf), 0, iov[i].len, 1);
             }
         } else {  //** Need to reposition the buffer
-            if (stream->is_dirty) _stream_flush(fd);  //** Flush the existing data
+            err = _stream_flush(fd);  //** Flush the existing data
+            if (err != OP_STATE_SUCCESS) goto failure;
 
             //** Reposition the stream and dump the data
-            stream->is_dirty = 1;
+            _stream_add_dirty(fd, iov[i].offset, pend);
             stream->offset = iov[i].offset;
             stream->offset_end = pend;
             stream->used = iov[i].len;
@@ -215,7 +374,7 @@ int stream_write(lio_rw_op_t *op)
 
 failure:
     apr_thread_mutex_unlock(fd->fh->lock);
-    return(OP_STATE_FAILURE);
+    return(err);
 }
 
 //*************************************************************************
@@ -303,9 +462,9 @@ gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
         }
         size = ret_size;
         goto done;
-    } else if ((err = lio_tier_check_and_handle(op, 0, &in_flight)) != OP_STATE_SUCCESS) {
+    } else if ((err = lio_tier_check_and_handle(op, 0, &in_flight)) == OP_STATE_RETRY) {
         if (fd->fh->stream) {
-            if ((err = stream_read(op)) != OP_STATE_SUCCESS) {
+            if ((err = stream_read(op)) == OP_STATE_RETRY) {
                 err = gop_sync_exec(segment_read(fd->fh->seg, lc->da, op->rw_hints, op->n_iov, iov, buffer, op->boff, lc->timeout));
             }
         } else {
@@ -417,8 +576,6 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
 
     now = apr_time_now();
 
-    if (fd->fh->is_special == 0) tbx_atomic_set(fd->fh->modified, 1);  //** Flag it as modified
-
     //** Do the write op
     if (fd->fh->is_special) {
         size = special_write(op);
@@ -429,10 +586,15 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
             err = OP_STATE_SUCCESS;
         }
         goto done;
-    } else if ((err = lio_tier_check_and_handle(op, 1, &in_flight)) != OP_STATE_SUCCESS) {
+    } else if ((err = lio_tier_check_and_handle(op, 1, &in_flight)) == OP_STATE_RETRY) {
         if (fd->fh->stream) {
-            if ((err = stream_write(op)) != OP_STATE_SUCCESS) {
+            if ((err = stream_write(op)) == OP_STATE_RETRY) {
                 err = gop_sync_exec(segment_write(fd->fh->seg, lc->da, op->rw_hints, op->n_iov, iov, op->buffer, op->boff, lc->timeout));
+
+                //** The buffer could have the old data.  This has to be done after the write since a small read could load it at any time up to now
+                apr_thread_mutex_lock(fd->fh->lock);
+                if (_stream_overlap(fd->fh->stream, op->n_iov, iov)) _stream_drop(fd);
+                apr_thread_mutex_unlock(fd->fh->lock);
             }
         } else {
             err = gop_sync_exec(segment_write(fd->fh->seg, lc->da, op->rw_hints, op->n_iov, iov, op->buffer, op->boff, lc->timeout));

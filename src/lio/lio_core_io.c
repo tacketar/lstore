@@ -66,8 +66,6 @@
 #define LFH_KEY_DATA   2
 #define LFH_NKEYS      3
 
-void _stream_flush(lio_fd_t *fd);
-
 gop_op_status_t lio_read_ex_fn_aio(void *op, int id);
 gop_op_status_t lio_write_ex_fn_aio(void *op, int id);
 gop_op_generic_t *lio_read_ex_gop_aio(lio_rw_op_t *op);
@@ -910,15 +908,8 @@ int _lio_adjust_data_snap(lio_fd_t *fd, ex_off_t new_size, ex_off_t *used)
     int v_size[2];
     char buffer[128];
 
-    //** See if we need to flush the stream
-    if (fh->stream) {
-        _stream_flush(fd);
-        n = new_size - 1;
-        if ((fh->stream->offset <= n) && (fh->stream->offset_end > n)) {
-            fh->stream->offset_end = n;
-            fh->stream->used = fh->stream->offset_end - fh->stream->offset + 1;
-        }
-    }
+    //** The stream buffer isn't used for data stored as metadata so flush and empty it.  Otherwise it'd be out of date if we switch back
+    if ((fh->stream) && (_stream_drop(fd) != OP_STATE_SUCCESS)) return(OP_STATE_FAILURE);
 
     //** Get the data from the segment
     n = segment_size(fh->seg);
@@ -967,7 +958,7 @@ int _lio_adjust_segment_snap(lio_fd_t *fd)
     ex_tbx_iovec_t iov;
 
     //** See if we need to flush the stream
-    if (fh->stream) _stream_flush(fd);
+    if ((fh->stream) && (_stream_flush(fd) != OP_STATE_SUCCESS)) return(OP_STATE_FAILURE);
 
     //** copy the data to the segment
     tbx_tbuf_single(&tbuf, fh->data_size, fh->data);
@@ -977,7 +968,7 @@ int _lio_adjust_segment_snap(lio_fd_t *fd)
 
      //** Now store the updated exnode bits
      err = lio_update_exnode_attrs_full(fd, NULL, 0);
-     err = (err == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;
+     err = (err < 2) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;  //** A 1 is just that there are error counts.  It was still stored.
      return(err);
 }
 
@@ -1011,6 +1002,9 @@ int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
                     changed = 1;
                     tbx_atomic_set(fh->modified, 1);  //** Flag it as modified
                     _metadata_free(fh);
+                } else {  //** The data's staying in the metadata so get rid of anything that made it to the segment
+                    gop_sync_exec(lio_segment_truncate(fh->seg, fh->lc->da, 0, fh->lc->timeout));
+                    tbx_atomic_set(fh->modified, 1);  //** We could have stored an exnode that uses what we just removed
                 }
                 _lio_release_tier_change_flag(fh);
             }
@@ -1037,6 +1031,25 @@ int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
 
 
     return(changed);
+}
+
+//*************************************************************************
+// _lio_set_data_tier - Same as lio_adjust_data_tier but it fails if the data
+//    didn't end up in the tier that goes with the new size.  The data is still
+//    good and where it was.  But a caller that's about to put data directly in
+//    the new tier can't, since no one will ever look there for it.
+//*************************************************************************
+
+int _lio_set_data_tier(lio_fd_t *fd, ex_off_t new_size)
+{
+    int want_segment;
+
+    lio_adjust_data_tier(fd, new_size, 0);
+    want_segment = (new_size > fd->fh->lc->small_files_in_metadata_max_size) ? 1 : 0;
+    if (want_segment == (fd->fh->data_size == -1)) return(OP_STATE_SUCCESS);
+
+    log_printf(0, "ERROR: Unable to move the data to the %s! fname=%s new_size=" XOT "\n", ((want_segment) ? "segment" : "metadata"), fd->path, new_size);
+    return(OP_STATE_FAILURE);
 }
 
 //*************************************************************************
@@ -1068,7 +1081,9 @@ void _lio_dec_in_flight_and_unlock(lio_fd_t *fd, int in_flight)
 //     If so it will do that and also handle the request if the tier
 //     is in the metadata
 //
-//     If the operation was handled internally then 1 is returned
+//     If the operation was handled internally then OP_STATE_SUCCESS is returned.
+//     OP_STATE_RETRY means the data is in the segment and the caller should handle it
+//     and OP_STATE_FAILURE that the tier couldn't be changed so it can't be done.
 //*************************************************************************
 
 int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight)
@@ -1096,6 +1111,10 @@ int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight)
         return(OP_STATE_SUCCESS);
     }
 
+    //** Flag it as modified.  We have to have the lock to do this.  Flushing data stored as metadata clears the flag, so if it was
+    //** done before getting the lock a flush that's already running would clear it and then our data would never get stored.
+    tbx_atomic_set(fh->modified, 1);
+
     //** See which tier the data sits in
     if (fh->data_size == -1) {  //**Stored in the segment
         fh->in_flight += 1;
@@ -1113,7 +1132,11 @@ int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight)
     }
 
     if (oend > fh->lc->small_files_in_metadata_max_size) { //** Need to flip tiers
-        lio_adjust_data_tier(op->fd, oend, 0);
+        if (_lio_set_data_tier(op->fd, oend) != OP_STATE_SUCCESS) {
+            apr_thread_mutex_unlock(fh->lock);
+            *in_flight = 0;
+            return(OP_STATE_FAILURE);
+        }
     } else { //** We handle it in the data tier
         if (oend > fh->max_data_allocated) { //** Need to grow the space
             _metadata_grow(fh, oend);
@@ -1719,12 +1742,19 @@ gop_op_status_t lio_myclose_fn(void *arg, int id)
     //** Get any errors that may have occured
     lio_get_error_counts(lc, fh->seg, &serr);
 
+    //** Same thing if the flush couldn't write what's in the stream buffer
+    if ((fh->stream) && (fh->stream->is_dirty)) {
+        serr.hard++;
+        log_printf(0, "ERROR: fname=%s couldn't write the stream buffer. offset=" XOT " len=" XOT "\n", fd->path, fh->stream->dirty_lo, fh->stream->dirty_hi - fh->stream->dirty_lo + 1);
+    }
+
     now = apr_time_now();
 
     //** Update the exnode and misc attributes
     err = lio_update_exnode_attrs(fd, &serr);
     if (err > 1) {
         log_printf(0, "ERROR updating exnode! fname=%s\n", fd->path);
+        _op_set_status(status, OP_STATE_FAILURE, -EIO);
     }
 
     if ((serr.hard>0) || (serr.soft>0) || (serr.write>0)) {
@@ -2366,6 +2396,8 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
 
     cp_read = (op->cp_hints & LIO_COPY_DIRECT_IO_READ) ? tbx_dio_read : tbx_normal_read;
 
+    if (stream_drop(op->dlfd) != OP_STATE_SUCCESS) return(gop_failure_status);  //** We don't go through the stream buffer
+
     localbuf = 0;
     buffer = op->buffer;
     bufsize = (op->bufsize <= 0) ? LIO_COPY_BUFSIZE-1 : op->bufsize-1;
@@ -2396,7 +2428,10 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
     //** Read the initial block to determine where the data goes metadata vs depot
     got = (op->len != -1) ? op->len + op->offset : op->offset;
     if (got > lfh->lc->small_files_in_metadata_max_size) {  //** Goes in the segment
-        lio_adjust_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1, 0);
+        if (_lio_set_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
+            status = gop_failure_status;
+            goto cleanup;
+        }
         status = gop_sync_exec_status(segment_put_gop(lfh->lc->tpc_unlimited, lfh->lc->da, op->rw_hints, cp_read, ffd, lfh->seg, op->offset, op->len, bufsize, buffer, op->truncate, 3600));
         goto cleanup;
     }
@@ -2421,7 +2456,10 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
                 if ((op->offset+got) > lfh->data_size) lfh->data_size = op->offset + got;
             } else { //** Stored in the segment currently
                 if (op->truncate) {  //** We can truncate so switch tiers and store the data
-                    lio_adjust_data_tier(op->dlfd, off, 0);
+                    if (_lio_set_data_tier(op->dlfd, off) != OP_STATE_SUCCESS) {
+                        status = gop_failure_status;
+                        goto cleanup;
+                    }
                     memcpy(lfh->data + op->offset, buffer, got);
                     if ((op->offset+got) > lfh->data_size) lfh->data_size = op->offset + got;
                 } else { //** Dump it in the segment
@@ -2436,7 +2474,10 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
                 len2 = lio_size_fh(lfh);
                 if (len2 < off) len2 = off;
             }
-            lio_adjust_data_tier(op->dlfd, len2, 0);
+            if (_lio_set_data_tier(op->dlfd, len2) != OP_STATE_SUCCESS) {
+                status = gop_failure_status;
+                goto cleanup;
+            }
             iov.offset = op->offset; iov.len = got;
             status = gop_sync_exec_status(segment_write(lfh->seg, lfh->lc->da, NULL, 1, &iov, &tbuf, 0, lfh->lc->timeout));
         }
@@ -2445,7 +2486,10 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
     }
 
     //** Force it to be in the segment
-    lio_adjust_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1, 0);
+    if (_lio_set_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
+        status = gop_failure_status;
+        goto cleanup;
+    }
     iov.offset = op->offset; iov.len = got;
     status = gop_sync_exec_status(segment_write(lfh->seg, lfh->lc->da, NULL, 1, &iov, &tbuf, 0, lfh->lc->timeout));
     if (status.op_status == OP_STATE_SUCCESS) {
@@ -2455,6 +2499,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
     }
 
 cleanup:
+    stream_drop(op->dlfd);  //** Someone could have loaded the old data
     tbx_atomic_set(lfh->modified, 1); //** Flag it as modified so the new exnode gets stored
 
     //** Clean up
@@ -2525,6 +2570,8 @@ gop_op_status_t lio_cp_lio2local_fn(void *arg, int id)
 
     cp_write = (op->cp_hints & LIO_COPY_DIRECT_IO_WRITE) ? tbx_dio_write : tbx_normal_write;
 
+    if (stream_flush(op->slfd) != OP_STATE_SUCCESS) return(gop_failure_status);  //** We don't go through the stream buffer
+
     if (lfh->data_size == -1) {   //** Data stored in the segment
         buffer = op->buffer;
         bufsize = (op->bufsize <= 0) ? LIO_COPY_BUFSIZE-1 : op->bufsize-1;
@@ -2586,7 +2633,7 @@ gop_op_status_t cp_md2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
 
     //** Make sure the destination is in the metadata tier
     dfinal = (dend > dsize) ? dend : dsize;
-    lio_adjust_data_tier(op->dlfd, dfinal, 0);
+    if (_lio_set_data_tier(op->dlfd, dfinal) != OP_STATE_SUCCESS) return(gop_failure_status);
 
     //** Now do the copy
     memcpy(dfh->data + op->offset2, sfh->data + op->offset, op->len);
@@ -2614,7 +2661,7 @@ gop_op_status_t cp_md2seg(lio_cp_fn_t *op, ex_off_t dsize)
     if (send > sfh->data_size) return(gop_failure_status);
 
     //** Make sure the destination is in the segment tier
-    lio_adjust_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1, 0);
+    if (_lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) return(gop_failure_status);
 
     //** Setup the buffer for the write
     tbx_tbuf_single(&tbuf, op->len, sfh->data + op->offset);
@@ -2649,7 +2696,7 @@ gop_op_status_t cp_seg2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
 
     //** Make sure the destination is in the metadata tier
     dfinal = (dend > dsize) ? dend : dsize;
-    lio_adjust_data_tier(op->dlfd, dfinal, 0);
+    if (_lio_set_data_tier(op->dlfd, dfinal) != OP_STATE_SUCCESS) return(gop_failure_status);
 
     //** Get the data from the segment and dump it in the dest
     tbx_tbuf_single(&tbuf, op->len, dfh->data + op->offset2);
@@ -2677,6 +2724,9 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     int used, dmd;
     const int sigsize = 10*1024;
     char sig1[sigsize], sig2[sigsize];
+
+    //** We don't go through the stream buffers
+    if ((stream_flush(op->slfd) != OP_STATE_SUCCESS) || (stream_drop(op->dlfd) != OP_STATE_SUCCESS)) return(gop_failure_status);
 
     //** Get the range and the destination's size when we're done.  Only what's in the source can be copied, so a range
     //** running past its end stops there.  The destination keeps anything past the range unless it's truncated.
@@ -2709,7 +2759,10 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     }
 
     //** If we made it there then both source and dest should be in the segment
-    lio_adjust_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1, 0);  //** Make sure the destintation is in the segment tier
+    if (_lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {  //** Make sure the destintation is in the segment tier
+        status = gop_failure_status;
+        goto finished;
+    }
 
     //** Check if we can do a depot->depot direct copy.  The clone makes the destination an exact copy of the whole
     //** source, so it can only stand in for a copy of all of the source to the start of a destination that's no bigger.
@@ -2747,6 +2800,8 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     }
 
 finished:
+    stream_drop(op->dlfd);  //** Someone could have loaded the old data
+
     notify_printf(op->slfd->lc->notify, 1, op->slfd->creds, "COPY_READ: fname=%s fd=" XIDT " STATUS=%s\n", op->slfd->path, op->slfd->id, ((status.op_status == OP_STATE_SUCCESS) ? "SUCCESS" : "FAIL"));
     notify_printf(op->dlfd->lc->notify, 1, op->dlfd->creds, "COPY_WRITE: fname=%s fd=" XIDT " STATUS=%s\n", op->dlfd->path, op->dlfd->id, ((status.op_status == OP_STATE_SUCCESS) ? "SUCCESS" : "FAIL"));
 
@@ -3253,7 +3308,7 @@ gop_op_status_t lio_flush_fn(void *arg, int id)
     if (fh->data_size > -1) { //** Data is stored as an attribute.
         if (tbx_atomic_get(fh->modified)) { //** Changed so flush it to the LServer
             err = lio_update_exnode_attrs(op->slfd, NULL);
-            tbx_atomic_set(fh->modified, 0);
+            if (err < 2) tbx_atomic_set(fh->modified, 0);  //** It was stored.  If not leave the flag so it's tried again
             if (err) status = gop_failure_status;
         }
         if (op->which_align) apr_thread_mutex_unlock(fh->lock);
@@ -3261,11 +3316,12 @@ gop_op_status_t lio_flush_fn(void *arg, int id)
     }
 
     //** See if we have some small I/O buffering to flush
-    if ((fh->stream) && (fh->stream->is_dirty)) _stream_flush(fd);
+    err = (fh->stream) ? _stream_flush(fd) : OP_STATE_SUCCESS;
 
     if (op->which_align) apr_thread_mutex_unlock(fh->lock);
 
     status = gop_sync_exec_status(segment_flush(fh->seg, fh->lc->da, lo, (hi == -1) ? segment_size(fh->seg)+1 : hi, fh->lc->timeout));
+    if (err != OP_STATE_SUCCESS) status = gop_failure_status;
     return(status);
 }
 
@@ -3320,7 +3376,10 @@ gop_op_status_t lio_truncate_fn(void *arg, int id)
 
     //** Go ahead and adjust the tier based on the new size. Then we'll do the truncate.
     if (op->which_align) apr_thread_mutex_lock(fh->lock);
-    lio_adjust_data_tier(op->slfd, op->bufsize, 0);
+    if ((_lio_set_data_tier(op->slfd, op->bufsize) != OP_STATE_SUCCESS) && (fh->data_size > -1)) {  //** Too big for the metadata but we couldn't move it
+        if (op->which_align) apr_thread_mutex_unlock(fh->lock);
+        return(gop_failure_status);
+    }
 
     if (fh->data_size > -1) { //** Data is stored as an attribute.
         if (fh->max_data_allocated < op->bufsize) { //** Growing the file
@@ -3334,8 +3393,14 @@ gop_op_status_t lio_truncate_fn(void *arg, int id)
         }
         if (op->which_align) apr_thread_mutex_unlock(fh->lock);
     } else { //** Data is in the segment
+        //** Empty the stream buffer or it could put back data past the new size.  It's done again after the truncate in case a read loaded it.
+        if ((fh->stream) && (_stream_drop(op->slfd) != OP_STATE_SUCCESS)) {  //** Can't write it so we can't do the truncate
+            if (op->which_align) apr_thread_mutex_unlock(fh->lock);
+            return(gop_failure_status);
+        }
         if (op->which_align) apr_thread_mutex_unlock(fh->lock);
         status = gop_sync_exec_status(lio_segment_truncate(fh->seg, fh->lc->da, op->bufsize, fh->lc->timeout));
+        if (op->which_align) stream_drop(op->slfd);  //** If the caller has the lock then no one could have used it
     }
 
     //** Adjust the file position

@@ -67,6 +67,8 @@ typedef struct {  //** This is used for small I/O buffering to minimize having t
     ex_off_t used;
     ex_off_t offset;
     ex_off_t offset_end;
+    ex_off_t dirty_lo;   //** Range that's dirty, inclusive.  Only valid if is_dirty=1
+    ex_off_t dirty_hi;
     int is_dirty;
     char buf[];
 } stream_buf_t;
@@ -147,6 +149,11 @@ wq_context_t *wq_context_create(lio_fd_t *fd, int max_tasks);
 void wq_context_destroy(wq_context_t *ctx);
 void wq_backend_shutdown(wq_context_t *ctx);
 gop_op_generic_t *wq_op_new(wq_context_t *ctx, lio_rw_op_t *rw_op, int rw_mode);
+
+int _stream_flush(lio_fd_t *fd);
+int _stream_drop(lio_fd_t *fd);
+int stream_flush(lio_fd_t *fd);
+int stream_drop(lio_fd_t *fd);
 
 extern tbx_sl_compare_t ex_id_compare;
 
