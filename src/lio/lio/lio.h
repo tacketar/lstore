@@ -73,6 +73,7 @@ LIO_API int lio_writev(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_off_t size,
 LIO_API int lio_write_ex(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, lio_segment_rw_hints_t *rw_hints);
 LIO_API int lio_stat(lio_config_t *lc, lio_creds_t *creds, char *fname, struct stat *stat, char **readlink, int stat_symlink, int no_cache_stat_if_file);
 LIO_API int lio_wq_enable(lio_fd_t *fd, int max_in_flight);
+LIO_API void lio_append_enable(lio_fd_t *fd, int enable);
 
 LIO_API void lio_store_stat_size(struct stat *stat, ex_off_t nbytes);
 LIO_API void lio_update_stat_open_file_size(lio_config_t *lc, ex_id_t ino, struct stat *stat, int do_lock);
