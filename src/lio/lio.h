@@ -91,6 +91,8 @@ struct lio_file_handle_t {  //** Shared file handle
     ex_id_t sid;
     int in_flight;
     int adjust_tier_pending;
+    unsigned int resize_ticket;   //** Appends and truncates take turns. This is the next ticket to hand out
+    unsigned int resize_serving;  //** and this is the one whose turn it is.  Both are protected by the lock
     int ref_count;
     int ref_write;
     int ref_read;
@@ -113,6 +115,7 @@ typedef struct {
     lio_fd_t *fd;
     int n_iov;
     int skip_in_flight_update;
+    int append;                //** Put it at the end of the file.  The offset isn't known until it's actually written
     ex_tbx_iovec_t *iov;
     tbx_tbuf_t *buffer;
     lio_segment_rw_hints_t *rw_hints;

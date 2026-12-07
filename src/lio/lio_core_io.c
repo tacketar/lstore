@@ -784,8 +784,8 @@ int lio_wq_enable(lio_fd_t *fd, int max_in_flight)
 int _lio_metadata_io_fn(lio_rw_op_t *op, int rw_mode)
 {
     int i;
-    ex_off_t bpos;
-    tbx_tbuf_t tbmd;
+    ex_off_t bpos, n, nblank;
+    tbx_tbuf_t tbmd, tbzero;
     lio_file_handle_t *fh = op->fd->fh;
     ex_tbx_iovec_t *iov = op->iov;
 
@@ -793,7 +793,20 @@ int _lio_metadata_io_fn(lio_rw_op_t *op, int rw_mode)
     tbx_tbuf_single(&tbmd, fh->data_size, fh->data);
     if (rw_mode == 0) { //** Read mode
         for (i=0; i<op->n_iov; i++) {
-            tbx_tbuf_copy(&tbmd, iov[i].offset, op->buffer, bpos, iov[i].len, 1);
+            n = fh->data_size - iov[i].offset;  //** This is how much we have
+            if (n < 0) n = 0;
+            if (n > iov[i].len) n = iov[i].len;
+            if (n > 0) tbx_tbuf_copy(&tbmd, iov[i].offset, op->buffer, bpos, n, 1);
+
+            //** The file could have been truncated after the size was checked.  If so blank the rest so we don't hand back whatever
+            //** happened to be in the buffer.  The buffer can be smaller than the range if there's some readahead.
+            nblank = iov[i].len - n;
+            if ((bpos + n + nblank) > (ex_off_t)tbx_tbuf_size(op->buffer)) nblank = tbx_tbuf_size(op->buffer) - bpos - n;
+            if (nblank > 0) {
+                tbx_tbuf_single(&tbzero, nblank, NULL);  //** Copying from a NULL buffer blanks the destination
+                tbx_tbuf_copy(&tbzero, 0, op->buffer, bpos + n, nblank, 1);
+            }
+
             bpos += iov[i].len;
         }
     } else { //** Write mode
@@ -886,10 +899,75 @@ void _lio_release_tier_change_flag(lio_file_handle_t *fh)
 {
     segment_lock(fh->seg);
     fh->adjust_tier_pending--;
-    apr_thread_cond_signal(fh->cond);  //** Wake up anybody listening
+    apr_thread_cond_broadcast(fh->cond);  //** Wake up everybody listening.  They could all be waiting on this and won't get another notice
     segment_unlock(fh->seg);
 }
 
+//*************************************************************************
+// lio_wait_for_tier_change - Waits for anyone that's changing tiers to finish
+//
+//    A tier change can't start until there's nothing in flight.  So all new I/O needs to
+//    get in line behind it or it might never get a turn.  This has to be done when the op
+//    is created, before it uses the file size to check for EOF or find where to append.
+//    The tier change is usually part of a truncate, so the size is about to change.
+//
+//    NOTE: The fh lock can't be held.
+//*************************************************************************
+
+void lio_wait_for_tier_change(lio_file_handle_t *fh)
+{
+    if (fh->adjust_tier_pending == 0) return;  //** If it gets set after this then we were just in line first
+
+    apr_thread_mutex_lock(fh->lock);
+    while (fh->adjust_tier_pending > 0) {
+        apr_thread_cond_wait(fh->cond, fh->lock);
+    }
+    apr_thread_mutex_unlock(fh->lock);
+}
+
+//*************************************************************************
+// _lio_resize_start/_lio_resize_end - Used by appends and truncates to take turns
+//
+//    An append has to land at the end of the file.  So the size can't change between
+//    looking it up and the write finishing, which is done without the fh lock if the data
+//    is in the segment.  It's first come first served so no one can get starved.
+//
+//    NOTE: The fh lock is held on entry and _lio_resize_start can release/reacquire it
+//*************************************************************************
+
+void _lio_resize_start(lio_file_handle_t *fh)
+{
+    unsigned int ticket = fh->resize_ticket++;
+
+    while (fh->resize_serving != ticket) {
+        apr_thread_cond_wait(fh->cond, fh->lock);
+    }
+}
+
+//*************************************************************************
+
+void _lio_resize_end(lio_file_handle_t *fh)
+{
+    fh->resize_serving++;
+    apr_thread_cond_broadcast(fh->cond);
+}
+
+//*************************************************************************
+// _lio_append_offset - Returns where an append should go
+//
+//    NOTE: The fh lock is held and it's our turn to resize
+//*************************************************************************
+
+ex_off_t _lio_append_offset(lio_file_handle_t *fh)
+{
+    ex_off_t n;
+
+    if (fh->data_size >= 0) return(fh->data_size);
+
+    n = segment_size(fh->seg);
+    if ((fh->stream) && (fh->stream->offset_end >= n)) n = fh->stream->offset_end + 1;
+    return(n);
+}
 
 //*************************************************************************
 //  _lio_adjust_data_snap - Update the (meta)data info when flipping tiers
@@ -1038,6 +1116,8 @@ int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
 //    didn't end up in the tier that goes with the new size.  The data is still
 //    good and where it was.  But a caller that's about to put data directly in
 //    the new tier can't, since no one will ever look there for it.
+//
+//    NOTE: Assumes the fh lock is held.  Use lio_set_data_tier if it isn't.
 //*************************************************************************
 
 int _lio_set_data_tier(lio_fd_t *fd, ex_off_t new_size)
@@ -1050,6 +1130,19 @@ int _lio_set_data_tier(lio_fd_t *fd, ex_off_t new_size)
 
     log_printf(0, "ERROR: Unable to move the data to the %s! fname=%s new_size=" XOT "\n", ((want_segment) ? "segment" : "metadata"), fd->path, new_size);
     return(OP_STATE_FAILURE);
+}
+
+//*************************************************************************
+
+int lio_set_data_tier(lio_fd_t *fd, ex_off_t new_size)
+{
+    int err;
+
+    apr_thread_mutex_lock(fd->fh->lock);
+    err = _lio_set_data_tier(fd, new_size);
+    apr_thread_mutex_unlock(fd->fh->lock);
+
+    return(err);
 }
 
 //*************************************************************************
@@ -1084,6 +1177,9 @@ void _lio_dec_in_flight_and_unlock(lio_fd_t *fd, int in_flight)
 //     If the operation was handled internally then OP_STATE_SUCCESS is returned.
 //     OP_STATE_RETRY means the data is in the segment and the caller should handle it
 //     and OP_STATE_FAILURE that the tier couldn't be changed so it can't be done.
+//
+//     NOTE: If it's an append the caller needs to call _lio_resize_end when finished
+//         no matter what's returned.
 //*************************************************************************
 
 int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight)
@@ -1109,6 +1205,12 @@ int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight)
         apr_thread_mutex_unlock(fh->lock);
         *in_flight = 0;
         return(OP_STATE_SUCCESS);
+    }
+
+    //** If it's an append wait for our turn and then we can get the offset
+    if (op->append) {
+        _lio_resize_start(fh);
+        iov[0].offset = _lio_append_offset(fh);
     }
 
     //** Flag it as modified.  We have to have the lock to do this.  Flushing data stored as metadata clears the flag, so if it was
@@ -1635,6 +1737,17 @@ gop_op_status_t lio_myclose_fn(void *arg, int id)
     ocl_slot = fh->ino % lc->open_close_lock_size;
     apr_thread_mutex_lock(lc->open_close_lock[ocl_slot]);
 
+    //** Now that no one else can open it check again that we're the only user.  If someone got in before we had the lock they
+    //** could already be writing to it and the truncate below would throw that away.
+    lio_lock(lc);
+    if (fh->ref_count > 1) {
+        fh->ref_count--;  //** Remove ourselves
+        lio_unlock(lc);
+        apr_thread_mutex_unlock(lc->open_close_lock[ocl_slot]);
+        goto finished;
+    }
+    lio_unlock(lc);
+
     final_size = lio_size_fh(fh);  //** Get this before we engage the lock since it also uses it
 
     //** Flush and truncate everything which could take some time
@@ -1882,6 +1995,8 @@ gop_op_generic_t *lio_read_ex_gop(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *ex_io
 {
     lio_rw_op_t *op;
 
+    lio_wait_for_tier_change(fd->fh);
+
     tbx_type_malloc_clear(op, lio_rw_op_t, 1);
 
     op->fd = fd;
@@ -1909,8 +2024,30 @@ int lio_read_ex(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *ex_iov, tbx_tbuf_t *buf
 gop_op_generic_t *lio_readv_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_off_t size, ex_off_t off, lio_segment_rw_hints_t *rw_hints)
 {
     lio_rw_op_t *op;
-    ex_off_t offset;
-    tbx_type_malloc_clear(op, lio_rw_op_t, 1);
+    tbx_iovec_t *my_iov;
+    ex_off_t offset, n;
+    int i;
+
+    lio_wait_for_tier_change(fd->fh);
+
+    //** Tweak the size based on how much data there is.
+    offset = (off < 0) ? fd->curr_offset : off;
+    if (fd->fh->is_special == 0) {
+        n = lio_size(fd) - offset;
+        if (size > n) size = n;
+    }
+    if (size <= 0) return(gop_dummy(gop_success_status));  //** Nothing to read
+
+    //** The iovec has to match the size so make our own copy.  It's tacked on to the end of the op so it's freed along with it
+    tbx_malloc(op, sizeof(lio_rw_op_t) + n_iov*sizeof(tbx_iovec_t));
+    memset(op, 0, sizeof(lio_rw_op_t));
+    my_iov = (tbx_iovec_t *)(op + 1);
+    n = size;
+    for (i=0; (i<n_iov) && (n>0); i++) {
+        my_iov[i] = iov[i];
+        if ((ex_off_t)my_iov[i].iov_len > n) my_iov[i].iov_len = n;
+        n -= my_iov[i].iov_len;
+    }
 
     op->fd = fd;
     op->n_iov = 1;
@@ -1919,8 +2056,7 @@ gop_op_generic_t *lio_readv_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_of
     op->boff = 0;
     op->rw_hints = rw_hints;
 
-    tbx_tbuf_vec(&(op->buffer_dummy), size, n_iov, iov);
-    offset = (off < 0) ? fd->curr_offset : off;
+    tbx_tbuf_vec(&(op->buffer_dummy), size, i, my_iov);
     ex_iovec_single(op->iov, offset, size);
     return(fd->read_gop(op));
 }
@@ -2020,6 +2156,8 @@ gop_op_generic_t *lio_read_gop(lio_fd_t *fd, char *buf, ex_off_t size, off_t off
     gop_op_status_t status;
     int err;
 
+    lio_wait_for_tier_change(fd->fh);
+
     tbx_type_malloc_clear(op, lio_rw_op_t, 1);
 
     err = _lio_read_gop(op, fd, buf, size, off, rw_hints);
@@ -2066,8 +2204,8 @@ gop_op_generic_t *lio_write_ex_gop_wq(lio_rw_op_t *op)
     tbx_tbuf_var_t tv;
     ex_off_t total;
 
-    //** Handle some edge cases using the old method
-    if (op->n_iov > 1) return(lio_write_ex_gop_aio(op));
+    //** Handle some edge cases using the old method.  Appends can't be sorted and merged since they don't have an offset yet.
+    if ((op->n_iov > 1) || (op->append)) return(lio_write_ex_gop_aio(op));
 
     tbx_tbuf_var_init(&tv);
     total = tbx_tbuf_size(op->buffer);
@@ -2083,6 +2221,8 @@ gop_op_generic_t *lio_write_ex_gop_wq(lio_rw_op_t *op)
 gop_op_generic_t *lio_write_ex_gop(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, lio_segment_rw_hints_t *rw_hints)
 {
     lio_rw_op_t *op;
+
+    lio_wait_for_tier_change(fd->fh);
 
     tbx_type_malloc_clear(op, lio_rw_op_t, 1);
 
@@ -2111,8 +2251,11 @@ int lio_write_ex(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *ex_iov, tbx_tbuf_t *bu
 gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_off_t size, ex_off_t off, lio_segment_rw_hints_t *rw_hints)
 {
     lio_rw_op_t *op;
-    tbx_type_malloc_clear(op, lio_rw_op_t, 1);
     ex_off_t offset;
+
+    lio_wait_for_tier_change(fd->fh);
+
+    tbx_type_malloc_clear(op, lio_rw_op_t, 1);
 
     op->fd = fd;
     op->n_iov = 1;
@@ -2123,6 +2266,7 @@ gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_o
 
     tbx_tbuf_vec(&(op->buffer_dummy), size, n_iov, iov);
     offset = (off < 0) ? fd->curr_offset : off;
+    op->append = ((fd->mode & LIO_APPEND_MODE) && (fd->fh->is_special == 0)) ? 1 : 0;
     ex_iovec_single(op->iov, offset, size);
     return(fd->write_gop(op));
 }
@@ -2144,6 +2288,8 @@ gop_op_generic_t *lio_write_gop(lio_fd_t *fd, char *buf, ex_off_t size, off_t of
     lio_rw_op_t *op;
     ex_off_t offset;
 
+    lio_wait_for_tier_change(fd->fh);
+
     tbx_type_malloc_clear(op, lio_rw_op_t, 1);
 
     op->fd = fd;
@@ -2155,7 +2301,7 @@ gop_op_generic_t *lio_write_gop(lio_fd_t *fd, char *buf, ex_off_t size, off_t of
 
     tbx_tbuf_single(op->buffer, size, buf);
     offset = (off < 0) ? fd->curr_offset : off;
-    if (fd->mode & LIO_APPEND_MODE) { offset = lio_size_fh(fd->fh); }
+    op->append = ((fd->mode & LIO_APPEND_MODE) && (fd->fh->is_special == 0)) ? 1 : 0;
     ex_iovec_single(op->iov, offset, size);
     return(fd->write_gop(op));
 }
@@ -2428,7 +2574,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
     //** Read the initial block to determine where the data goes metadata vs depot
     got = (op->len != -1) ? op->len + op->offset : op->offset;
     if (got > lfh->lc->small_files_in_metadata_max_size) {  //** Goes in the segment
-        if (_lio_set_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
+        if (lio_set_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
             status = gop_failure_status;
             goto cleanup;
         }
@@ -2456,7 +2602,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
                 if ((op->offset+got) > lfh->data_size) lfh->data_size = op->offset + got;
             } else { //** Stored in the segment currently
                 if (op->truncate) {  //** We can truncate so switch tiers and store the data
-                    if (_lio_set_data_tier(op->dlfd, off) != OP_STATE_SUCCESS) {
+                    if (lio_set_data_tier(op->dlfd, off) != OP_STATE_SUCCESS) {
                         status = gop_failure_status;
                         goto cleanup;
                     }
@@ -2474,7 +2620,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
                 len2 = lio_size_fh(lfh);
                 if (len2 < off) len2 = off;
             }
-            if (_lio_set_data_tier(op->dlfd, len2) != OP_STATE_SUCCESS) {
+            if (lio_set_data_tier(op->dlfd, len2) != OP_STATE_SUCCESS) {
                 status = gop_failure_status;
                 goto cleanup;
             }
@@ -2486,7 +2632,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
     }
 
     //** Force it to be in the segment
-    if (_lio_set_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
+    if (lio_set_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
         status = gop_failure_status;
         goto cleanup;
     }
@@ -2633,7 +2779,7 @@ gop_op_status_t cp_md2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
 
     //** Make sure the destination is in the metadata tier
     dfinal = (dend > dsize) ? dend : dsize;
-    if (_lio_set_data_tier(op->dlfd, dfinal) != OP_STATE_SUCCESS) return(gop_failure_status);
+    if (lio_set_data_tier(op->dlfd, dfinal) != OP_STATE_SUCCESS) return(gop_failure_status);
 
     //** Now do the copy
     memcpy(dfh->data + op->offset2, sfh->data + op->offset, op->len);
@@ -2661,7 +2807,7 @@ gop_op_status_t cp_md2seg(lio_cp_fn_t *op, ex_off_t dsize)
     if (send > sfh->data_size) return(gop_failure_status);
 
     //** Make sure the destination is in the segment tier
-    if (_lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) return(gop_failure_status);
+    if (lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) return(gop_failure_status);
 
     //** Setup the buffer for the write
     tbx_tbuf_single(&tbuf, op->len, sfh->data + op->offset);
@@ -2696,7 +2842,7 @@ gop_op_status_t cp_seg2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
 
     //** Make sure the destination is in the metadata tier
     dfinal = (dend > dsize) ? dend : dsize;
-    if (_lio_set_data_tier(op->dlfd, dfinal) != OP_STATE_SUCCESS) return(gop_failure_status);
+    if (lio_set_data_tier(op->dlfd, dfinal) != OP_STATE_SUCCESS) return(gop_failure_status);
 
     //** Get the data from the segment and dump it in the dest
     tbx_tbuf_single(&tbuf, op->len, dfh->data + op->offset2);
@@ -2759,7 +2905,7 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     }
 
     //** If we made it there then both source and dest should be in the segment
-    if (_lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {  //** Make sure the destintation is in the segment tier
+    if (lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {  //** Make sure the destintation is in the segment tier
         status = gop_failure_status;
         goto finished;
     }
@@ -3374,9 +3520,13 @@ gop_op_status_t lio_truncate_fn(void *arg, int id)
     status = gop_success_status;  //** Default status
     if (fh->is_special) return(status);
 
-    //** Go ahead and adjust the tier based on the new size. Then we'll do the truncate.
+    //** Wait for our turn so an append can't end up at the old end of the file
     if (op->which_align) apr_thread_mutex_lock(fh->lock);
+    _lio_resize_start(fh);
+
+    //** Go ahead and adjust the tier based on the new size. Then we'll do the truncate.
     if ((_lio_set_data_tier(op->slfd, op->bufsize) != OP_STATE_SUCCESS) && (fh->data_size > -1)) {  //** Too big for the metadata but we couldn't move it
+        _lio_resize_end(fh);
         if (op->which_align) apr_thread_mutex_unlock(fh->lock);
         return(gop_failure_status);
     }
@@ -3391,16 +3541,23 @@ gop_op_status_t lio_truncate_fn(void *arg, int id)
         } else {
             fh->data_size = op->bufsize;
         }
+        _lio_resize_end(fh);
         if (op->which_align) apr_thread_mutex_unlock(fh->lock);
     } else { //** Data is in the segment
         //** Empty the stream buffer or it could put back data past the new size.  It's done again after the truncate in case a read loaded it.
         if ((fh->stream) && (_stream_drop(op->slfd) != OP_STATE_SUCCESS)) {  //** Can't write it so we can't do the truncate
+            _lio_resize_end(fh);
             if (op->which_align) apr_thread_mutex_unlock(fh->lock);
             return(gop_failure_status);
         }
         if (op->which_align) apr_thread_mutex_unlock(fh->lock);
         status = gop_sync_exec_status(lio_segment_truncate(fh->seg, fh->lc->da, op->bufsize, fh->lc->timeout));
-        if (op->which_align) stream_drop(op->slfd);  //** If the caller has the lock then no one could have used it
+        if (op->which_align) {  //** If the caller has the lock then no one could have used the stream
+            apr_thread_mutex_lock(fh->lock);
+            if (fh->stream) _stream_drop(op->slfd);
+        }
+        _lio_resize_end(fh);
+        if (op->which_align) apr_thread_mutex_unlock(fh->lock);
     }
 
     //** Adjust the file position
