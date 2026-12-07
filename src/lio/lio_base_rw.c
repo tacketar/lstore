@@ -554,7 +554,7 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
 
     in_flight = 0;
 
-    if ((fd->mode & LIO_WRITE_MODE) == 0) { _op_set_status(status, OP_STATE_FAILURE, -EINVAL); return(gop_failure_status); }
+    if ((fd->mode & LIO_WRITE_MODE) == 0) { _op_set_status(status, OP_STATE_FAILURE, -EINVAL); return(status); }
     if (op->n_iov <=0) return(gop_success_status);
 
     t1 = iov[0].len;
@@ -1080,7 +1080,7 @@ void wq_execute_tasks(wq_context_t *ctx)
                 t->rw->fd->tally_bytes[rw] += t->rw->iov->len;
                 segment_unlock(t->rw->fd->fh->seg);
             } else {
-                status.error_code = 0;
+                if (status.error_code >= 0) status.error_code = -EIO;  //** A 0 would look like an EOF
                 segment_lock(t->rw->fd->fh->seg);
                 t->rw->fd->tally_error_ops[rw]++;
                 t->rw->fd->tally_error_bytes[rw] += t->rw->iov->len;
