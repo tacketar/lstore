@@ -53,6 +53,7 @@
 gop_op_generic_t *lio_read_ex_gop_aio(lio_rw_op_t *op);
 gop_op_generic_t *lio_write_ex_gop_aio(lio_rw_op_t *op);
 int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight);
+void _lio_resize_end(lio_file_handle_t *fh);
 void _lio_dec_in_flight_and_unlock(lio_fd_t *fd, int in_flight);
 
 //==========================================================================
@@ -650,6 +651,7 @@ done:
         segment_lock(fd->fh->seg);
         fd->tally_error_ops[1]++;
         fd->tally_error_bytes[1] += size;
+        if (op->append) _lio_resize_end(fd->fh);
         _lio_dec_in_flight_and_unlock(fd, in_flight);
         return(status);
     }
@@ -660,6 +662,7 @@ done:
     if (fd->fh->is_special == 0) fd->curr_offset = iov[op->n_iov-1].offset+iov[op->n_iov-1].len;
     fd->tally_ops[1]++;
     fd->tally_bytes[1] += size;
+    if (op->append) _lio_resize_end(fd->fh);
      _lio_dec_in_flight_and_unlock(fd, in_flight);
     _op_set_status(status, OP_STATE_SUCCESS, size);
     return(status);
@@ -1020,13 +1023,13 @@ void wq_sort_and_merge_tasks(wq_context_t *ctx)
 
 void wq_execute_tasks(wq_context_t *ctx)
 {
-    int rw, i;
+    int rw, i, end_index;
     gop_opque_t *q;
     gop_op_generic_t *gop;
     gop_op_status_t status;
     wq_work_t *w;
     wq_merged_t *m;
-    wq_op_t *t;
+    wq_op_t *t, **tasks;
     lio_rw_op_t *op;
 
     q = gop_opque_new();
@@ -1063,20 +1066,24 @@ void wq_execute_tasks(wq_context_t *ctx)
         rw = gop_get_myid(gop);
         log_printf(10, "rw=%d off=" XOT " len=" XOT " status=%d SUCCESS=%d\n", rw, m->offset, m->len, status.op_status, OP_STATE_SUCCESS);
 
-        for (i=m->task_start_index; i<=m->task_end_index; i++) {
-            t = ctx->work[rw].tasks[i];
+        //** Once the last task is marked as completed the file can be closed, which destroys the ctx.  That includes the
+        //** merged task (m), so get what we need to finish the loop now and don't touch either after that.
+        tasks = ctx->work[rw].tasks;
+        end_index = m->task_end_index;
+        for (i=m->task_start_index; i<=end_index; i++) {
+            t = tasks[i];
             if (status.op_status == OP_STATE_SUCCESS) {
-                status.error_code = ctx->work[rw].tasks[i]->rw->iov->len;  //** Store the bytes read corresponding to the task.
+                status.error_code = t->rw->iov->len;  //** Store the bytes read corresponding to the task.
                 segment_lock(t->rw->fd->fh->seg);
-                t->rw->fd->curr_offset = ctx->work[rw].tasks[i]->rw->iov->offset + ctx->work[rw].tasks[i]->rw->iov->len;
+                t->rw->fd->curr_offset = t->rw->iov->offset + t->rw->iov->len;
                 t->rw->fd->tally_ops[rw]++;
-                t->rw->fd->tally_bytes[rw] += ctx->work[rw].tasks[i]->rw->iov->len;
+                t->rw->fd->tally_bytes[rw] += t->rw->iov->len;
                 segment_unlock(t->rw->fd->fh->seg);
             } else {
                 status.error_code = 0;
                 segment_lock(t->rw->fd->fh->seg);
                 t->rw->fd->tally_error_ops[rw]++;
-                t->rw->fd->tally_error_bytes[rw] += ctx->work[rw].tasks[i]->rw->iov->len;
+                t->rw->fd->tally_error_bytes[rw] += t->rw->iov->len;
                 segment_unlock(t->rw->fd->fh->seg);
             }
             gop_mark_completed(&t->gop, status);
