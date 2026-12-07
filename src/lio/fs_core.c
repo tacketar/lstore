@@ -1791,7 +1791,7 @@ ssize_t lio_fs_write(lio_fs_t *fs, lio_fd_t *fd, const char *buf, size_t size)
 
 ssize_t lio_fs_writev(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int iovcnt, off_t offset)
 {
-    ex_off_t n, nbytes, ret, dti;
+    ex_off_t n, nbytes, dti;
     int i;
     apr_time_t now;
 
@@ -1815,9 +1815,7 @@ ssize_t lio_fs_writev(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int i
 
     FS_MON_OBJ_DESTROY();
 
-    ret = (n == nbytes) ? nbytes : 0;
-
-    return(ret);
+    return(n);  //** This is the error if it failed
 }
 
 //*****************************************************************
