@@ -273,6 +273,7 @@ struct lio_fs_t {
     int enable_socket;
     int readdir_prefetch_size;
     int chown_errno;               //** Currently chown isn't supported on the client so this controls what to do
+    int real_paths;                //** All the paths have already had their symlinks resolved, see lio_fs_real_paths_set()
     ex_off_t copy_bufsize;
     lio_config_t *lc;
     apr_pool_t *mpool;
@@ -424,8 +425,70 @@ int lio_fs_realpath(lio_fs_t *fs, const char *path, char *realpath)
 }
 
 //***********************************************************************
+// lio_fs_real_paths_set - Controls if we need to resolve any symlinks in the paths.
+//     If they've already been resolved, for example by the kernel with FUSE, then
+//     we can skip the extra calls to the LServer.
+//***********************************************************************
 
-int lio_fs_is_open(lio_fs_t *fs, const char *path)
+void lio_fs_real_paths_set(lio_fs_t *fs, int state)
+{
+    fs->real_paths = state;
+}
+
+//***********************************************************************
+// fs_real_path - Returns the path with all the symlinks resolved.  The file itself
+//     doesn't have to exist.  If the path can't be resolved NULL is returned.
+//
+//     NOTE: The returned path should be freed
+//***********************************************************************
+
+char *fs_real_path(lio_fs_t *fs, const char *path)
+{
+    char rpath[OS_PATH_MAX];
+
+    if (fs->real_paths) return(tbx_stk_strdup(path));
+    if (lio_realpath(fs->lc, fs->lc->creds, path, rpath) != 0) return(NULL);
+
+    return(tbx_stk_strdup(rpath));
+}
+
+//***********************************************************************
+// fs_real_name - Returns the name with all the symlinked directories resolved.
+//     Unlike fs_real_path() if the object itself is a symlink it's left alone.
+//     If the directory can't be resolved the original name is returned.
+//
+//     NOTE: The returned name should be freed
+//***********************************************************************
+
+char *fs_real_name(lio_fs_t *fs, const char *fname)
+{
+    char rpath[OS_PATH_MAX];
+    char *dir, *file, *name;
+    int n;
+
+    if (fs->real_paths) return(tbx_stk_strdup(fname));
+
+    name = NULL;
+    lio_os_path_split(fname, &dir, &file);
+    if ((file) && (file[0] != '\0') && (strcmp(file, "/") != 0) && (strcmp(file, ".") != 0) && (strcmp(file, "..") != 0)) {
+        if (lio_realpath(fs->lc, fs->lc->creds, dir, rpath) == 0) {
+            if (strcmp(rpath, "/") == 0) rpath[0] = '\0';
+            n = strlen(rpath) + 1 + strlen(file) + 1;
+            tbx_type_malloc(name, char, n);
+            snprintf(name, n, "%s/%s", rpath, file);
+        }
+    }
+    if (dir) tbx_free(dir);
+    if (file) tbx_free(file);
+
+    return((name) ? name : tbx_stk_strdup(fname));
+}
+
+//***********************************************************************
+// fs_open_ftype - Returns the file type if it's open using the name and 0 otherwise
+//***********************************************************************
+
+int fs_open_ftype(lio_fs_t *fs, const char *path)
 {
     fs_open_file_t *fop;
     int ftype = 0;
@@ -440,12 +503,31 @@ int lio_fs_is_open(lio_fs_t *fs, const char *path)
 
 //***********************************************************************
 
+int lio_fs_is_open(lio_fs_t *fs, const char *path)
+{
+    char *rname;
+    int ftype;
+
+    ftype = fs_open_ftype(fs, path);
+    if (ftype == 0) {  //** The open files are tracked by their real names so try that
+        rname = fs_real_path(fs, path);
+        if (rname) {
+            ftype = fs_open_ftype(fs, rname);
+            tbx_free(rname);
+        }
+    }
+
+    return(ftype);
+}
+
+//***********************************************************************
+
 int lio_fs_exists(lio_fs_t *fs, const char *path)
 {
     int ftype;
 
     //** If it's open we know it exists and it's ftype already
-    ftype = lio_fs_is_open(fs, path);
+    ftype = fs_open_ftype(fs, path);
     if (ftype != 0) return(ftype);
 
     return(lio_exists(fs->lc, fs->lc->creds, (char *)path));
@@ -1395,6 +1477,51 @@ void _fs_wait(lio_fs_t *fs)
 }
 
 //*************************************************************************
+// _fs_moving_start - Waits until no one else is moving, opening, or closing any of the paths and
+//     keeps it that way until _fs_moving_finish() is called.  If recurse is set then anything
+//     inside the paths counts as well.
+//
+//     NOTE: The fs lock should be held.  It's released while waiting.
+//*************************************************************************
+
+void _fs_moving_start(lio_fs_t *fs, const char **path, char **moving, int n, int recurse)
+{
+    int i;
+
+    //** Wait for any other moves to finish
+    for (i=0; i<n; i++) {
+        if (_fs_path_is_moving(fs, path[i])) {
+            _fs_wait(fs);
+            i = -1;  //** Have to check them all again
+        }
+    }
+
+    for (i=0; i<n; i++) moving[i] = _fs_path_add(fs->moving, path[i]);  //** This keeps any more from being opened or closed
+
+    //** Some files may already be in the process of being opened or closed using the current name
+    //** so we have to wait for them to finish.
+    for (i=0; i<n; i++) {
+        if (_fs_path_is_busy(fs, path[i], recurse)) {
+            _fs_wait(fs);
+            i = -1;
+        }
+    }
+}
+
+//*************************************************************************
+// _fs_moving_finish - Lets others use the paths
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+void _fs_moving_finish(lio_fs_t *fs, char **moving, int n)
+{
+    int i;
+
+    for (i=0; i<n; i++) _fs_path_remove(fs->moving, moving[i]);
+}
+
+//*************************************************************************
 // _fs_open_file_rename - Changes the name of an open file
 //
 //     NOTE: The fs lock should be held
@@ -1579,7 +1706,8 @@ int fs_actual_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
 int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int ftype)
 {
     fs_open_file_t *fop;
-    char *moving;
+    const char *path[2];
+    char *moving[2], *rname;
     int err, slot;
 
     FS_MON_OBJ_CREATE("FS_OBJECT_REMOVE: fname=%s ftype=%d", fname,ftype);
@@ -1596,11 +1724,11 @@ int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
 
     //** Check if it's open.  If so do a delayed removal
     TBX_STATS_INC(fs->stats.op[slot].submitted);
+    rname = fs_real_name(fs, fname);  //** The open files are tracked by their real names
+    path[0] = rname; path[1] = fname;
     fs_lock(fs);
-    while (_fs_path_is_moving(fs, fname)) _fs_wait(fs);
-    moving = _fs_path_add(fs->moving, fname);  //** This keeps any more from being opened or closed
-    while (_fs_path_is_busy(fs, fname, 0)) _fs_wait(fs);
-    fop = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING);
+    _fs_moving_start(fs, path, moving, 2, 0);
+    fop = apr_hash_get(fs->open_files, rname, APR_HASH_KEY_STRING);
     if (fop != NULL) {
         TBX_STATS_INC(fs->stats.op[slot].errors);
         TBX_STATS_INC(fs->stats.op[slot].finished);
@@ -1608,17 +1736,19 @@ int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
         fop->move_count++;
         fs_unlock(fs);
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("In use. Remove on close");
-        err = _fs_pending_delete_relocate_object(fs, fname);
+        err = _fs_pending_delete_relocate_object(fs, rname);
         fs_lock(fs);
         fop->move_count--;
-        _fs_path_remove(fs->moving, moving);
+        _fs_moving_finish(fs, moving, 2);
         fs_unlock(fs);
+        tbx_free(rname);
         return(0);
     }
-    _fs_path_remove(fs->moving, moving);
+    _fs_moving_finish(fs, moving, 2);
     fs_unlock(fs);
 
-    err = fs_actual_remove(fs, ug, fname, ftype);
+    err = fs_actual_remove(fs, ug, rname, ftype);
+    tbx_free(rname);
     if (err) {
         TBX_STATS_INC(fs->stats.op[slot].errors);
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("error=%d", err);
@@ -1732,6 +1862,87 @@ const char *_fs_open_file_path(lio_fs_t *fs, lio_fd_t *fd)
 }
 
 //*****************************************************************
+// _fs_open_finish - Cleans up from fs_open_start()
+//
+//     NOTE: The fs lock should be held
+//*****************************************************************
+
+void _fs_open_finish(lio_fs_t *fs, char *rpath, char **opening)
+{
+    if (opening[0]) _fs_path_remove(fs->busy, opening[0]);
+    if (opening[1]) _fs_path_remove(fs->busy, opening[1]);
+    if (rpath) tbx_free(rpath);
+}
+
+//*****************************************************************
+// fs_open_start - Returns the real path to use for opening and tracking the file.
+//     It also keeps the file from being moved or removed until _fs_open_finish() is called.
+//
+//     If the path can't be resolved NULL is returned.  We can't use the original path in
+//     this case.  If the symlink is fixed before we open the file we'd be tracking it using the symlink.
+//*****************************************************************
+
+char *fs_open_start(lio_fs_t *fs, const char *fname, char **opening)
+{
+    char *rpath;
+
+    opening[0] = opening[1] = NULL;
+
+    //** NOTE: We skip this if using locks.  In that case the open could be waiting for another thread to close
+    //**       the file and the close would be waiting on the move.
+    if (fs->enable_internal_lock_mode != 0) return(fs_real_path(fs, fname));
+
+    fs_lock(fs);
+    for (;;) {
+        while (_fs_path_is_moving(fs, fname)) _fs_wait(fs);
+        opening[0] = _fs_path_add(fs->busy, fname);  //** This keeps a symlink from being changed while we use it
+        fs_unlock(fs);
+
+        rpath = fs_real_path(fs, fname);
+
+        fs_lock(fs);
+        if (rpath == NULL) {
+            _fs_open_finish(fs, NULL, opening);
+            break;
+        }
+        if (strcmp(rpath, fname) == 0) break;  //** No symlinks
+        if (_fs_path_is_moving(fs, rpath) == 0) {
+            opening[1] = _fs_path_add(fs->busy, rpath);
+            break;
+        }
+
+        //** It's being moved so we need to start over after it's done.  We can't make others wait on us
+        //** while we're waiting or we could end up waiting on each other
+        _fs_path_remove(fs->busy, opening[0]);
+        while (_fs_path_is_moving(fs, rpath)) _fs_wait(fs);
+        tbx_free(rpath);
+    }
+    fs_unlock(fs);
+
+    return(rpath);
+}
+
+//*****************************************************************
+// fs_open_changed - Returns 1 if the file's real path is different than when
+//     we started opening it and 0 otherwise.
+//*****************************************************************
+
+int fs_open_changed(lio_fs_t *fs, const char *fname, const char *rpath)
+{
+    char *now;
+    int changed;
+
+    if (strcmp(rpath, fname) == 0) return(0);  //** There aren't any symlinks
+
+    now = fs_real_path(fs, fname);
+    if (now == NULL) return(0);
+    changed = (strcmp(now, rpath) != 0);
+    tbx_free(now);
+
+    return(changed);
+}
+
+//*****************************************************************
 // lio_fs_open - Opens a file for I/O
 //*****************************************************************
 
@@ -1740,8 +1951,9 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     lio_fd_t *fd;
     fs_open_file_t *fop;
     const char *path;
-    char *opening;
-    int os_mode;
+    char *opening[2], *rpath;
+    gop_op_status_t status;
+    int os_mode, again;
 
     log_printf(10, "fname=%s lflags=%d O_RDONLY=%d O_WRONLY=%d O_RDWR=%d LIO_READ=%d LIO_WRITE=%d\n", fname, lflags, O_RDONLY, O_WRONLY, O_RDWR, LIO_READ_MODE, LIO_WRITE_MODE);
 
@@ -1773,27 +1985,26 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
         lflags |= LIO_ILOCK_TRACK_MODE;  //** Add the internal tracking lock mode
     }
 
-    //** Keep it from being moved or removed until it's added to the open files.
-    //** NOTE: We skip this if using locks.  In that case the open could be waiting for another thread to close
-    //**       the file and the close would be waiting on the move.
-    opening = NULL;
-    if (fs->enable_internal_lock_mode == 0) {
-        fs_lock(fs);
-        while (_fs_path_is_moving(fs, fname)) _fs_wait(fs);
-        opening = _fs_path_add(fs->busy, fname);
-        fs_unlock(fs);
-    }
-
     //** Ok we can access the file if we made it here
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].submitted);
-    gop_op_status_t status = gop_sync_exec_status(lio_open_gop(fs->lc, fs->lc->creds, (char *)fname, lflags, fs->id, &fd, fs->internal_locks_max_wait));
-    log_printf(2, "fname=%s fd=%p\n", fname, fd);
-    if (fd == NULL) {
-        if (opening) {
+    fd = NULL;
+    status = gop_failure_status;
+    do {  //** If it fails because a symlink was changed then we try again
+        again = 0;
+        rpath = fs_open_start(fs, fname, opening);  //** This keeps it from being moved until it's added to the open files
+        if (rpath == NULL) break;
+
+        status = gop_sync_exec_status(lio_open_gop(fs->lc, fs->lc->creds, rpath, lflags, fs->id, &fd, fs->internal_locks_max_wait));
+        log_printf(2, "fname=%s rpath=%s fd=%p\n", fname, rpath, fd);
+        if (fd == NULL) {
+            again = fs_open_changed(fs, fname, rpath);
             fs_lock(fs);
-            _fs_path_remove(fs->busy, opening);
+            _fs_open_finish(fs, rpath, opening);
             fs_unlock(fs);
         }
+    } while (again);
+
+    if (fd == NULL) {
         log_printf(0, "Failed opening file!  path=%s errno=%d\n", fname, status.error_code);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].finished);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
@@ -1830,7 +2041,7 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
         lio_unlock(fs->lc);
     }
 
-    if (opening) _fs_path_remove(fs->busy, opening);
+    _fs_open_finish(fs, rpath, opening);
     fs_unlock(fs);
 
     //** See if we have WQ enabled
@@ -2443,7 +2654,8 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
 {
     fs_open_file_t *dest;
     tbx_stack_t *files;
-    char *moving[2];
+    const char *path[4];
+    char *moving[4], *rold, *rnew;
     int err, relocated;
 
     log_printf(2, "oldname=%s newname=%s\n", oldname, newname);
@@ -2460,19 +2672,18 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].submitted);
 
+    //** The open files are tracked by their real names
+    rold = fs_real_name(fs, oldname);
+    rnew = fs_real_name(fs, newname);
+    path[0] = rold; path[1] = rnew;
+    path[2] = oldname; path[3] = newname;
+
     //** Wait for any other moves to finish and then flag all the open files we're moving.
     //** This also keeps them from being closed until we're done.
     fs_lock(fs);
-    while ((_fs_path_is_moving(fs, oldname)) || (_fs_path_is_moving(fs, newname))) _fs_wait(fs);
-    moving[0] = _fs_path_add(fs->moving, oldname);
-    moving[1] = _fs_path_add(fs->moving, newname);
-
-    //** Some files may already be in the process of being opened or closed using the current name
-    //** so we have to wait for them to finish.
-    while ((_fs_path_is_busy(fs, oldname, 1)) || (_fs_path_is_busy(fs, newname, 1))) _fs_wait(fs);
-
-    files = _fs_move_start(fs, oldname);
-    dest = (strcmp(oldname, newname) == 0) ? NULL : apr_hash_get(fs->open_files, newname, APR_HASH_KEY_STRING);
+    _fs_moving_start(fs, path, moving, 4, 1);
+    files = _fs_move_start(fs, rold);
+    dest = (strcmp(rold, rnew) == 0) ? NULL : apr_hash_get(fs->open_files, rnew, APR_HASH_KEY_STRING);
     if (dest) dest->move_count++;
     fs_unlock(fs);
 
@@ -2480,18 +2691,18 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
     //** It's moved out of the way and gets removed when it's closed
     err = relocated = 0;
     if (dest) {
-        err = (lio_fs_exists(fs, oldname) != 0) ? _fs_pending_delete_relocate_object(fs, newname) : -ENOENT;
+        err = (lio_fs_exists(fs, rold) != 0) ? _fs_pending_delete_relocate_object(fs, rnew) : -ENOENT;
         fs_lock(fs);
-        relocated = strcmp(dest->fname, newname);
+        relocated = strcmp(dest->fname, rnew);
         fs_unlock(fs);
     }
 
     //** Do the move
     if (err == 0) {
-        err = fs_move_object(fs, oldname, newname);
+        err = fs_move_object(fs, rold, rnew);
         if (relocated) {
-            if ((err) && (lio_fs_exists(fs, newname) == 0)) {
-                fs_move_back(fs, dest, newname);
+            if ((err) && (lio_fs_exists(fs, rnew) == 0)) {
+                fs_move_back(fs, dest, rnew);
             } else {
                 fs_lock(fs);
                 dest->remove_on_close = 1;
@@ -2504,9 +2715,11 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
     fs_lock(fs);
     _fs_move_finish(fs, files);
     if (dest) dest->move_count--;
-    _fs_path_remove(fs->moving, moving[0]);
-    _fs_path_remove(fs->moving, moving[1]);
+    _fs_moving_finish(fs, moving, 4);
     fs_unlock(fs);
+
+    tbx_free(rold);
+    tbx_free(rnew);
 
     if (err) {
         TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].errors);
@@ -3244,7 +3457,7 @@ int lio_fs_getxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
     lio_file_handle_t *fh;
     char *val[2];
     char *attrs[2];
-    char *use_instead;
+    char *use_instead, *rname;
     int v_size[2], err, ftype, na, vs;
     ex_id_t ino;
     gop_op_status_t status;
@@ -3347,8 +3560,10 @@ use_alternate:
         //** See if we throw other errors for files  with unrecoverable blocks
         if (fs->xattr_error_for_hard_errors) {
             //** 1st check if the file is already open. If so snag the hard_errors from there
+            rname = fs_real_path(fs, fname);
             fs_lock(fs);
-            fop = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING);
+            fop = (rname) ? apr_hash_get(fs->open_files, rname, APR_HASH_KEY_STRING) : NULL;
+            if (rname) tbx_free(rname);
             if (fop != NULL) {  //** The file is open so check here 1st
                 ino = fop->sid;
                 fs_unlock(fs);

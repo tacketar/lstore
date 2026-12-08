@@ -1636,6 +1636,7 @@ void *lfs_init_real(struct fuse_config *fuse_cfg, struct fuse_conn_info *conn, l
 
     //** Most of the heavy lifting is done in the filesystem object
     lfs->fs = lio_fs_create(lfs->lc->ifd, section, lfs->lc, getuid(), getgid());
+    lio_fs_real_paths_set(lfs->fs, 1);  //** The kernel's already resolved any symlinks
     lfs->fs_checks_acls = tbx_inip_get_integer(lfs->lc->ifd, section, "fs_checks_acls", 1);
     lfs->enable_osaz_acl_mappings = tbx_inip_get_integer(lfs->lc->ifd, section, "enable_osaz_acl_mappings", 0);
     lfs->no_cache_stat_if_file = tbx_inip_get_integer(lfs->lc->ifd, section, "no_cache_stat_if_file", 1);

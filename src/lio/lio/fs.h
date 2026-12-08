@@ -50,6 +50,7 @@ LIO_API int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char 
 LIO_API int lio_fs_fstat(lio_fs_t *fs, lio_fd_t *fd, struct stat *sbuf);
 LIO_API lio_fs_dir_iter_t *lio_fs_opendir(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int stat_symlink);
 LIO_API int lio_fs_realpath(lio_fs_t *fs, const char *path, char *realpath);
+LIO_API void lio_fs_real_paths_set(lio_fs_t *fs, int state);
 LIO_API int lio_fs_exists(lio_fs_t *fs, const char *path);
 LIO_API int lio_fs_is_open(lio_fs_t *fs, const char *path);
 LIO_API int lio_fs_access(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int mode);
