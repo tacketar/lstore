@@ -278,6 +278,8 @@ struct lio_fs_t {
     apr_pool_t *mpool;
     apr_thread_mutex_t *lock;
     apr_hash_t *open_files;
+    tbx_stack_t *moving;   //** Paths being moved or removed
+    tbx_stack_t *busy;     //** Files being opened or closed
     char *pending_delete_prefix;
     int pending_delete_prefix_len;
     char *id;
@@ -1292,23 +1294,104 @@ int lio_fs_mkpath(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, mod
 }
 
 //*************************************************************************
-// _fs_open_file_get - Returns the open file entry or NULL if it's not open.
-//     If it's being moved then we wait for it to finish.
-//
-//     NOTE: The fs lock should be held.  It's released while waiting.
+// _fs_path_len - Returns the path length ignoring any trailing slashes
 //*************************************************************************
 
-fs_open_file_t *_fs_open_file_get(lio_fs_t *fs, const char *fname)
+int _fs_path_len(const char *path)
 {
-    fs_open_file_t *fop;
+    int n = strlen(path);
 
-    while (((fop = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING)) != NULL) && (fop->move_count > 0)) {
-        fs_unlock(fs);
-        usleep(10000);
-        fs_lock(fs);
+    while ((n > 1) && (path[n-1] == '/')) n--;
+    return(n);
+}
+
+//*************************************************************************
+// _fs_path_inside - Returns 1 if fname is the path or it's inside it and 0 otherwise
+//*************************************************************************
+
+int _fs_path_inside(const char *path, const char *fname)
+{
+    int n = _fs_path_len(path);
+
+    return((strncmp(path, fname, n) == 0) && ((fname[n] == '\0') || (fname[n] == '/')));
+}
+
+//*************************************************************************
+// _fs_path_add - Adds the path to the list, either fs->moving or fs->busy.
+//     Returns the entry to use when removing it
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+char *_fs_path_add(tbx_stack_t *list, const char *path)
+{
+    char *entry = tbx_stk_strdup(path);
+
+    tbx_stack_push(list, entry);
+    return(entry);
+}
+
+//*************************************************************************
+// _fs_path_remove - Removes the entry from the list
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+void _fs_path_remove(tbx_stack_t *list, char *entry)
+{
+    char *e;
+
+    for (e = tbx_stack_top_first(list); e; e = tbx_stack_next_down(list)) {
+        if (e == entry) {
+            tbx_stack_delete_current(list, 0, 1);
+            return;
+        }
+    }
+}
+
+//*************************************************************************
+// _fs_path_is_moving - Returns 1 if the path, something inside it, or a directory it's in is being moved
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+int _fs_path_is_moving(lio_fs_t *fs, const char *path)
+{
+    char *e;
+
+    for (e = tbx_stack_top_first(fs->moving); e; e = tbx_stack_next_down(fs->moving)) {
+        if ((_fs_path_inside(path, e)) || (_fs_path_inside(e, path))) return(1);
     }
 
-    return(fop);
+    return(0);
+}
+
+//*************************************************************************
+// _fs_path_is_busy - Returns 1 if the path is being opened or closed.  If recurse is set then any file inside it counts as well
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+int _fs_path_is_busy(lio_fs_t *fs, const char *path, int recurse)
+{
+    char *e;
+
+    for (e = tbx_stack_top_first(fs->busy); e; e = tbx_stack_next_down(fs->busy)) {
+        if ((recurse) ? _fs_path_inside(path, e) : (strcmp(path, e) == 0)) return(1);
+    }
+
+    return(0);
+}
+
+//*************************************************************************
+// _fs_wait - Releases the fs lock for a bit to let others finish what they're doing
+//*************************************************************************
+
+void _fs_wait(lio_fs_t *fs)
+{
+    fs_unlock(fs);
+    usleep(1000);
+    fs_lock(fs);
 }
 
 //*************************************************************************
@@ -1349,31 +1432,96 @@ void _fs_open_file_rename(lio_fs_t *fs, fs_open_file_t *fop, const char *fname)
 }
 
 //*************************************************************************
+// _fs_move_start - Returns all the open files for the path, which could be a directory.
+//     They're flagged as being moved so they can't be closed until _fs_move_finish() is called.
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+tbx_stack_t *_fs_move_start(lio_fs_t *fs, const char *path)
+{
+    apr_hash_index_t *hi;
+    fs_open_file_t *fop;
+    tbx_stack_t *files;
+
+    files = tbx_stack_new();
+    for (hi=apr_hash_first(NULL, fs->open_files); hi; hi = apr_hash_next(hi)) {
+        apr_hash_this(hi, NULL, NULL, (void **)&fop);
+        if (_fs_path_inside(path, fop->fname)) {
+            fop->move_count++;
+            tbx_stack_push(files, fop);
+        }
+    }
+
+    return(files);
+}
+
+//*************************************************************************
+// _fs_move_rename - Changes the names of the files to reflect the move
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+void _fs_move_rename(lio_fs_t *fs, tbx_stack_t *files, const char *oldname, const char *newname)
+{
+    fs_open_file_t *fop;
+    char fname[OS_PATH_MAX];
+
+    for (fop = tbx_stack_top_first(files); fop; fop = tbx_stack_next_down(files)) {
+        if (_fs_path_inside(oldname, fop->fname)) {
+            snprintf(fname, OS_PATH_MAX, "%.*s%s", _fs_path_len(newname), newname, fop->fname + _fs_path_len(oldname));
+            _fs_open_file_rename(fs, fop, fname);
+        }
+    }
+}
+
+//*************************************************************************
+// _fs_move_finish - Lets the files be closed
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+void _fs_move_finish(lio_fs_t *fs, tbx_stack_t *files)
+{
+    fs_open_file_t *fop;
+
+    while ((fop = tbx_stack_pop(files)) != NULL) {
+        fop->move_count--;
+    }
+
+    tbx_stack_free(files, 0);
+}
+
+//*************************************************************************
 // fs_move_object - Does the actual move and keeps the open file info in sync
 //*************************************************************************
 
 int fs_move_object(lio_fs_t *fs, const char *oldname, const char *newname)
 {
+    tbx_stack_t *files, *replaced;
     fs_open_file_t *fop;
     gop_op_status_t status;
 
+    //** Any open files need to be moved as well
     fs_lock(fs);
-    fop = apr_hash_get(fs->open_files, oldname, APR_HASH_KEY_STRING);
-    if (fop) {  //** Got an open file so need to move the entry there as well.
-        fop->move_count++;
-        _fs_open_file_rename(fs, fop, newname);
-    }
+    files = _fs_move_start(fs, oldname);
+    replaced = _fs_move_start(fs, newname);
+    _fs_move_rename(fs, files, oldname, newname);
     fs_unlock(fs);
 
     //** Do the move
     status = gop_sync_exec_status(lio_move_object_gop(fs->lc, fs->lc->creds, (char *)oldname, (char *)newname));
 
-    if (fop) {
-        fs_lock(fs);
-        if ((status.op_status != OP_STATE_SUCCESS) && (strcmp(fop->fname, newname) == 0)) _fs_open_file_rename(fs, fop, oldname);  //** It failed so put the name back
-        fop->move_count--;   //** Let it be closed
-        fs_unlock(fs);
+    fs_lock(fs);
+    if (status.op_status != OP_STATE_SUCCESS) {  //** It failed so put everything back
+        _fs_move_rename(fs, files, newname, oldname);
+        for (fop = tbx_stack_top_first(replaced); fop; fop = tbx_stack_next_down(replaced)) {
+            if (apr_hash_get(fs->open_files, fop->fname, APR_HASH_KEY_STRING) == NULL) apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
+        }
     }
+    _fs_move_finish(fs, files);
+    _fs_move_finish(fs, replaced);
+    fs_unlock(fs);
 
     if (status.op_status == OP_STATE_SUCCESS) return(0);
     return((status.error_code != 0) ? -status.error_code : -EREMOTEIO);
@@ -1431,6 +1579,7 @@ int fs_actual_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
 int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int ftype)
 {
     fs_open_file_t *fop;
+    char *moving;
     int err, slot;
 
     FS_MON_OBJ_CREATE("FS_OBJECT_REMOVE: fname=%s ftype=%d", fname,ftype);
@@ -1448,7 +1597,10 @@ int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
     //** Check if it's open.  If so do a delayed removal
     TBX_STATS_INC(fs->stats.op[slot].submitted);
     fs_lock(fs);
-    fop = _fs_open_file_get(fs, fname);
+    while (_fs_path_is_moving(fs, fname)) _fs_wait(fs);
+    moving = _fs_path_add(fs->moving, fname);  //** This keeps any more from being opened or closed
+    while (_fs_path_is_busy(fs, fname, 0)) _fs_wait(fs);
+    fop = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING);
     if (fop != NULL) {
         TBX_STATS_INC(fs->stats.op[slot].errors);
         TBX_STATS_INC(fs->stats.op[slot].finished);
@@ -1459,9 +1611,11 @@ int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
         err = _fs_pending_delete_relocate_object(fs, fname);
         fs_lock(fs);
         fop->move_count--;
+        _fs_path_remove(fs->moving, moving);
         fs_unlock(fs);
         return(0);
     }
+    _fs_path_remove(fs->moving, moving);
     fs_unlock(fs);
 
     err = fs_actual_remove(fs, ug, fname, ftype);
@@ -1586,6 +1740,7 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     lio_fd_t *fd;
     fs_open_file_t *fop;
     const char *path;
+    char *opening;
     int os_mode;
 
     log_printf(10, "fname=%s lflags=%d O_RDONLY=%d O_WRONLY=%d O_RDWR=%d LIO_READ=%d LIO_WRITE=%d\n", fname, lflags, O_RDONLY, O_WRONLY, O_RDWR, LIO_READ_MODE, LIO_WRITE_MODE);
@@ -1618,11 +1773,27 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
         lflags |= LIO_ILOCK_TRACK_MODE;  //** Add the internal tracking lock mode
     }
 
+    //** Keep it from being moved or removed until it's added to the open files.
+    //** NOTE: We skip this if using locks.  In that case the open could be waiting for another thread to close
+    //**       the file and the close would be waiting on the move.
+    opening = NULL;
+    if (fs->enable_internal_lock_mode == 0) {
+        fs_lock(fs);
+        while (_fs_path_is_moving(fs, fname)) _fs_wait(fs);
+        opening = _fs_path_add(fs->busy, fname);
+        fs_unlock(fs);
+    }
+
     //** Ok we can access the file if we made it here
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].submitted);
     gop_op_status_t status = gop_sync_exec_status(lio_open_gop(fs->lc, fs->lc->creds, (char *)fname, lflags, fs->id, &fd, fs->internal_locks_max_wait));
     log_printf(2, "fname=%s fd=%p\n", fname, fd);
     if (fd == NULL) {
+        if (opening) {
+            fs_lock(fs);
+            _fs_path_remove(fs->busy, opening);
+            fs_unlock(fs);
+        }
         log_printf(0, "Failed opening file!  path=%s errno=%d\n", fname, status.error_code);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].finished);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
@@ -1658,6 +1829,8 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
         apr_thread_mutex_unlock(fd->fh->lock);
         lio_unlock(fs->lc);
     }
+
+    if (opening) _fs_path_remove(fs->busy, opening);
     fs_unlock(fs);
 
     //** See if we have WQ enabled
@@ -1749,19 +1922,14 @@ int _fs_link_count(lio_fs_t *fs, const char *fname)
 }
 
 //*****************************************************************
-// _fs_wait_for_moves - If we're the last one using the name then wait for any
-//     moves to finish since the name is changing
+// _fs_wait_for_moves - Wait for any moves to finish since the name is changing
 //
 //     NOTE: The fs lock should be held.  It's released while waiting.
 //*****************************************************************
 
 void _fs_wait_for_moves(lio_fs_t *fs, fs_open_file_t *fop)
 {
-    while ((fop->ref_count == 1) && (fop->move_count > 0)) {
-        fs_unlock(fs);
-        usleep(10000);
-        fs_lock(fs);
-    }
+    while (((fop->ref_count == 1) && (fop->move_count > 0)) || (_fs_path_is_moving(fs, fop->fname))) _fs_wait(fs);
 }
 
 //*****************************************************************
@@ -1798,10 +1966,11 @@ int _fs_remove_on_close(lio_fs_t *fs, lio_fd_t *fd, fs_open_file_t *fop)
 int lio_fs_close(lio_fs_t *fs, lio_fd_t *fd)
 {
     fs_open_file_t *fop;
-    char *fname;
+    char *fname, *closing;
     int err, n_links, remove_name;
 
     n_links = remove_name = 0;
+    closing = NULL;
 
     FS_MON_OBJ_CREATE("FS_CLOSE: fname=%s", fd->path);
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FCLOSE].submitted);
@@ -1839,6 +2008,9 @@ int lio_fs_close(lio_fs_t *fs, lio_fd_t *fd)
                 remove_name = _fs_remove_on_close(fs, fd, fop);
             }
         }
+
+        //** This keeps it from being moved or removed while we're storing any changes
+        closing = _fs_path_add(fs->busy, fd->fh->fname);
     }
     fs_unlock(fs);
 
@@ -1846,6 +2018,12 @@ int lio_fs_close(lio_fs_t *fs, lio_fd_t *fd)
 
     if (remove_name) {
         if (gop_sync_exec(lio_remove_gop(fs->lc, fs->lc->creds, fop->fname, NULL, 0)) != OP_STATE_SUCCESS) err = OP_STATE_FAILURE;
+    }
+
+    if (closing) {
+        fs_lock(fs);
+        _fs_path_remove(fs->busy, closing);
+        fs_unlock(fs);
     }
 
     if (fop) {
@@ -2263,7 +2441,9 @@ void fs_move_back(lio_fs_t *fs, fs_open_file_t *fop, const char *fname)
 
 int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, const char *newname)
 {
-    fs_open_file_t *src, *dest;
+    fs_open_file_t *dest;
+    tbx_stack_t *files;
+    char *moving[2];
     int err, relocated;
 
     log_printf(2, "oldname=%s newname=%s\n", oldname, newname);
@@ -2280,16 +2460,19 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].submitted);
 
-    //** Wait for any other moves of the files to finish and then flag that we're moving them.
+    //** Wait for any other moves to finish and then flag all the open files we're moving.
     //** This also keeps them from being closed until we're done.
     fs_lock(fs);
-    do {
-        _fs_open_file_get(fs, oldname);
-        dest = _fs_open_file_get(fs, newname);
-        src = apr_hash_get(fs->open_files, oldname, APR_HASH_KEY_STRING);  //** It may have changed while waiting on the dest
-    } while ((src) && (src->move_count > 0));
-    if (dest == src) dest = NULL;  //** Same name
-    if (src) src->move_count++;
+    while ((_fs_path_is_moving(fs, oldname)) || (_fs_path_is_moving(fs, newname))) _fs_wait(fs);
+    moving[0] = _fs_path_add(fs->moving, oldname);
+    moving[1] = _fs_path_add(fs->moving, newname);
+
+    //** Some files may already be in the process of being opened or closed using the current name
+    //** so we have to wait for them to finish.
+    while ((_fs_path_is_busy(fs, oldname, 1)) || (_fs_path_is_busy(fs, newname, 1))) _fs_wait(fs);
+
+    files = _fs_move_start(fs, oldname);
+    dest = (strcmp(oldname, newname) == 0) ? NULL : apr_hash_get(fs->open_files, newname, APR_HASH_KEY_STRING);
     if (dest) dest->move_count++;
     fs_unlock(fs);
 
@@ -2319,8 +2502,10 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
 
     //** Let them be closed
     fs_lock(fs);
-    if (src) src->move_count--;
+    _fs_move_finish(fs, files);
     if (dest) dest->move_count--;
+    _fs_path_remove(fs->moving, moving[0]);
+    _fs_path_remove(fs->moving, moving[1]);
     fs_unlock(fs);
 
     if (err) {
@@ -3747,6 +3932,8 @@ lio_fs_t *lio_fs_create(tbx_inip_file_t *fd, const char *fs_section, lio_config_
     tbx_apr_pool_create(&(fs->mpool), NULL);
     apr_thread_mutex_create(&(fs->lock), APR_THREAD_MUTEX_DEFAULT, fs->mpool);
     fs->open_files = apr_hash_make(fs->mpool);
+    fs->moving = tbx_stack_new();
+    fs->busy = tbx_stack_new();
 
     //** Load the OS AuthZ framework
     fs->authz_section = tbx_inip_get_string(fd, fs->fs_section, "authz", OSAZ_TYPE_FAKE);
@@ -3815,6 +4002,8 @@ void lio_fs_destroy(lio_fs_t *fs)
         tbx_free(fop->fname);
         tbx_free(fop);
     }
+    tbx_stack_free(fs->moving, 1);
+    tbx_stack_free(fs->busy, 1);
 
     //** Release our global hint if used
     osaz_ug_hint_release(fs->osaz, fs->lc->creds, &(fs->ug));
