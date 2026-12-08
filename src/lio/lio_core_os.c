@@ -674,11 +674,25 @@ gop_op_status_t lio_remove_object_fn(void *arg, int id)
     //** First remove and data associated with the object
     v_size = -op->lc->max_attr;
 
-    //** If no object type need to retrieve it
-    if (op->type == 0) op->type = lio_exists(op->lc, op->creds, op->src_path);
+    //** If no object type need to retrieve it.  If we can't then kick out because there's no way to tell if
+    //** it's a link and someone else is still using the data.
+    if (op->type == 0) {
+        status = gop_sync_exec_status(lio_exists_gop(op->lc, op->creds, op->src_path));
+        if (status.op_status != OP_STATE_SUCCESS) {
+            log_printf(1, "ERROR: Unable to get the object type! fname=%s\n", op->src_path);
+            notify_printf(op->lc->notify, 1, op->creds, "ERROR: Unable to get the object type for removal! fname=%s\n", op->src_path);
+            return(gop_failure_status);
+        }
+        op->type = status.error_code;
+        status = gop_success_status;
+    }
 
+    //** Links and directories don't have any data to remove.  This has to be checked before the hard link because
+    //** a symlink to a hard linked file has both flags set, but the exnode is the file's and the link count isn't.
     ex_remove = 0;
-    if ((op->type & OS_OBJECT_HARDLINK_FLAG) > 0) { //** Got a hard link so check if we do a data removal
+    if (op->type & (OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_DIR_FLAG)) {
+        ex_remove = 0;
+    } else if ((op->type & OS_OBJECT_HARDLINK_FLAG) > 0) { //** Got a hard link so check if we do a data removal
         val[0] = val[1] = NULL;
         vs[0] = vs[1] = -op->lc->max_attr;
         lio_get_multiple_attrs(op->lc, op->creds, op->src_path, op->id, hkeys, (void **)val, vs, 2, 1);
@@ -703,7 +717,7 @@ gop_op_status_t lio_remove_object_fn(void *arg, int id)
         } else {
             if (val[1] != NULL) tbx_free(val[1]);
         }
-    } else if ((op->type & (OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_DIR_FLAG)) == 0) {
+    } else {
         ex_remove = 1;
     }
 

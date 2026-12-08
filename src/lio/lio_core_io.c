@@ -574,6 +574,21 @@ int lio_load_file_handle_attrs(lio_config_t *lc, lio_creds_t *creds, char *fname
 
 
 //***********************************************************************
+// _lio_file_handle_set_fname - Changes the name used by the file handle.
+//    The name is also used without locking so the old one isn't freed until
+//    the handle is destroyed.
+//
+//    NOTE: Both the lio and file handle locks should be held
+//***********************************************************************
+
+void _lio_file_handle_set_fname(lio_file_handle_t *fh, const char *fname)
+{
+    if (fh->old_fnames == NULL) fh->old_fnames = tbx_stack_new();
+    tbx_stack_push(fh->old_fnames, fh->fname);
+    fh->fname = tbx_stk_strdup(fname);
+}
+
+//***********************************************************************
 //  _lio_get_file_handle - Returns the file handle associated with the view ID
 //     number if the file is already open.  Otherwise NULL is returned
 //  ****NOTE: assumes that lio_lock(lfs) has been called ****
@@ -1749,7 +1764,7 @@ gop_op_status_t lio_myclose_fn(void *arg, int id)
     lio_segment_errors_t serr;
     ex_off_t final_size;
     apr_time_t now;
-    int n, modified, ftype, tier_change, ocl_slot;
+    int n, modified, tier_change, ocl_slot;
     double dt, dsec[3];
 
     CIO_DEBUG_NOTIFY("CLOSE: fname=%s fname=%s ino=" XIDT " modified=" AIT " count=%d remove_on_close=%d START\n", fd->path, fd->fh->fname, fd->fh->ino, tbx_atomic_get(fd->fh->modified), fd->fh->ref_count, fd->fh->remove_on_close);
@@ -1763,7 +1778,6 @@ gop_op_status_t lio_myclose_fn(void *arg, int id)
 
     //** Get the handles
     fh = fd->fh;
-    ftype = fd->ftype;
 
     if (fd->sfd != -1) close(fd->sfd);  //** Go ahead close the special file handle is used
 
@@ -1893,8 +1907,11 @@ gop_op_status_t lio_myclose_fn(void *arg, int id)
         if (fh->write_table != NULL) {
             lio_store_and_release_adler32(lc, fd->creds, fh->write_table, fd->ofd, fd->fh->fname);
         }
-        if (fh->remove_on_close == 1) status = gop_sync_exec_status(lio_remove_gop(lc, fd->creds, fd->fh->fname, NULL, ftype));
+
+        //** We don't use the type from when we opened it since it could have been hard linked since then
+        if (fh->remove_on_close == 1) status = gop_sync_exec_status(lio_remove_gop(lc, fd->creds, fd->fh->fname, NULL, 0));
         if (fh->fname) tbx_free(fh->fname);
+        if (fh->old_fnames) tbx_stack_free(fh->old_fnames, 1);
         if (fh->data) tbx_free(fh->data);
         if (fh->stream) tbx_free(fh->stream);
         apr_thread_cond_destroy(fh->cond);
@@ -1974,8 +1991,10 @@ gop_op_status_t lio_myclose_fn(void *arg, int id)
         lio_store_and_release_adler32(lc, fd->creds, fh->write_table, fd->ofd, fd->fh->fname);
     }
 
-    if (fh->remove_on_close) status = gop_sync_exec_status(lio_remove_gop(lc, fd->creds, fd->fh->fname, NULL, ftype));
+    //** We don't use the type from when we opened it since it could have been hard linked since then
+    if (fh->remove_on_close) status = gop_sync_exec_status(lio_remove_gop(lc, fd->creds, fd->fh->fname, NULL, 0));
     if (fh->fname) tbx_free(fh->fname);
+    if (fh->old_fnames) tbx_stack_free(fh->old_fnames, 1);
     if (fh->data) tbx_free(fh->data);
     if (fh->stream) tbx_free(fh->stream);
     apr_thread_cond_destroy(fh->cond);

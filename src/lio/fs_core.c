@@ -106,6 +106,7 @@
 #endif
 
 lio_file_handle_t *_lio_get_file_handle(lio_config_t *lc, ex_id_t ino);
+void _lio_file_handle_set_fname(lio_file_handle_t *fh, const char *fname);
 
 //#define fs_lock(fs)  log_printf(0, "fs_lock\n"); tbx_log_flush(); apr_thread_mutex_lock((fs)->lock)
 //#define fs_unlock(fs) log_printf(0, "fs_unlock\n");  tbx_log_flush(); apr_thread_mutex_unlock((fs)->lock)
@@ -175,6 +176,7 @@ typedef struct {
     int remove_on_close;
     int ftype;
     int special;
+    int move_count;  //** Number of moves in progress.  It can't be closed until they finish since the name is changing
 }  fs_open_file_t;
 
 typedef struct {  //** This is the que structure for prefetching
@@ -1359,9 +1361,13 @@ int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
         TBX_STATS_INC(fs->stats.op[slot].errors);
         TBX_STATS_INC(fs->stats.op[slot].finished);
         fop->remove_on_close = 1;
+        fop->move_count++;
         fs_unlock(fs);
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("In use. Remove on close");
         err = _fs_pending_delete_relocate_object(fs, fname);
+        fs_lock(fs);
+        fop->move_count--;
+        fs_unlock(fs);
         return(0);
     }
     fs_unlock(fs);
@@ -1517,6 +1523,16 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
         apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
     }
     fop->ref_count++;
+    fd->fs_fop = fop;
+
+    //** The name the file handle is using could have been closed after we opened the file, see _fs_switch_to_other_name().
+    if (apr_hash_get(fs->open_files, fd->fh->fname, APR_HASH_KEY_STRING) == NULL) {
+        lio_lock(fs->lc);
+        apr_thread_mutex_lock(fd->fh->lock);
+        if (fd->fh->remove_on_close == 0) _lio_file_handle_set_fname(fd->fh, fop->fname);
+        apr_thread_mutex_unlock(fd->fh->lock);
+        lio_unlock(fs->lc);
+    }
     fs_unlock(fs);
 
     //** See if we have WQ enabled
@@ -1529,42 +1545,188 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
 }
 
 //*****************************************************************
+// _fs_open_by_other_name - Returns the entry for another name, i.e. a hard
+//     link, being used to access the file or NULL if there isn't one.
+//
+//     NOTE: The fs lock should be held
+//*****************************************************************
+
+fs_open_file_t *_fs_open_by_other_name(lio_fs_t *fs, lio_fd_t *fd, fs_open_file_t *fop)
+{
+    apr_hash_index_t *hi;
+    fs_open_file_t *other;
+
+    if (fd->fh->ref_count <= 1) return(NULL);  //** We're the only one using it so no need to search
+
+    for (hi=apr_hash_first(NULL, fs->open_files); hi; hi = apr_hash_next(hi)) {
+        apr_hash_this(hi, NULL, NULL, (void **)&other);
+        if ((other != fop) && (other->sid == fop->sid)) return(other);
+    }
+
+    return(NULL);
+}
+
+//*****************************************************************
+// _fs_switch_to_other_name - All the hard links share the same file handle and
+//     it uses one of the names to update the metadata.  The name being closed
+//     can now be removed or renamed without us knowing about it so if the file
+//     is open using another name make sure the handle isn't using this one.
+//
+//     Returns 1 if the file is open using another name and 0 otherwise
+//
+//     NOTE: The fs lock should be held
+//*****************************************************************
+
+int _fs_switch_to_other_name(lio_fs_t *fs, lio_fd_t *fd, fs_open_file_t *fop)
+{
+    lio_file_handle_t *fh = fd->fh;
+    fs_open_file_t *other;
+
+    other = _fs_open_by_other_name(fs, fd, fop);
+    if (other == NULL) return(0);
+
+    lio_lock(fs->lc);
+    apr_thread_mutex_lock(fh->lock);
+    if (strcmp(fh->fname, fop->fname) == 0) {
+        //** If the handle is going to remove the name then it has to keep using it, unless we're the one removing it
+        if ((fh->remove_on_close == 0) || (fop->remove_on_close)) {
+            _lio_file_handle_set_fname(fh, other->fname);
+            fh->remove_on_close = 0;
+        }
+    }
+    apr_thread_mutex_unlock(fh->lock);
+    lio_unlock(fs->lc);
+
+    return(1);
+}
+
+//*****************************************************************
+// _fs_link_count - Returns the number of names the file has
+//*****************************************************************
+
+int _fs_link_count(lio_fs_t *fs, const char *fname)
+{
+    char *key[2] = { "os.link_count", "system.exnode" };  //** The exnode is never cached so this makes sure the count comes from the LServer
+    char *val[2];
+    int v_size[2];
+    int n = 0;
+
+    val[0] = val[1] = NULL;
+    v_size[0] = v_size[1] = -fs->lc->max_attr;
+    lio_get_multiple_attrs(fs->lc, fs->lc->creds, fname, fs->id, key, (void **)val, v_size, 2, 1);
+    if (val[0]) {
+        sscanf(val[0], "%d", &n);
+        tbx_free(val[0]);
+    }
+    if (val[1]) tbx_free(val[1]);
+
+    return(n);
+}
+
+//*****************************************************************
+// _fs_wait_for_moves - If we're the last one using the name then wait for any
+//     moves to finish since the name is changing
+//
+//     NOTE: The fs lock should be held.  It's released while waiting.
+//*****************************************************************
+
+void _fs_wait_for_moves(lio_fs_t *fs, fs_open_file_t *fop)
+{
+    while ((fop->ref_count == 1) && (fop->move_count > 0)) {
+        fs_unlock(fs);
+        usleep(10000);
+        fs_lock(fs);
+    }
+}
+
+//*****************************************************************
+// _fs_remove_on_close - Flags the file handle to remove the file when it's closed.
+//
+//     Returns 1 if the handle is already removing a different name
+//*****************************************************************
+
+int _fs_remove_on_close(lio_fs_t *fs, lio_fd_t *fd, fs_open_file_t *fop)
+{
+    lio_file_handle_t *fh = fd->fh;
+    int in_use = 0;
+
+    lio_lock(fs->lc);
+    apr_thread_mutex_lock(fh->lock);
+    if (strcmp(fh->fname, fop->fname) != 0) {
+        if (fh->remove_on_close) {
+            in_use = 1;
+        } else {
+            _lio_file_handle_set_fname(fh, fop->fname);
+        }
+    }
+    fh->remove_on_close = 1;
+    apr_thread_mutex_unlock(fh->lock);
+    lio_unlock(fs->lc);
+
+    return(in_use);
+}
+
+//*****************************************************************
 // lio_fs_close - Closes a file
 //*****************************************************************
 
 int lio_fs_close(lio_fs_t *fs, lio_fd_t *fd)
 {
     fs_open_file_t *fop;
-    int err, remove_on_close;
+    char *fname;
+    int err, n_links, remove_name;
 
-    remove_on_close = 0;
+    n_links = remove_name = 0;
 
     FS_MON_OBJ_CREATE("FS_CLOSE: fname=%s", fd->path);
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FCLOSE].submitted);
 
     //** We lock overthe whole close process to make sure an immediate stat call
     //** doesn't get stale information.
+    //** NOTE: We can't look it up using fh->fname since all the hard links share it.
     fs_lock(fs);
-    fop = apr_hash_get(fs->open_files, fd->fh->fname, APR_HASH_KEY_STRING);
+    fop = fd->fs_fop;
     if (fop) {
-        remove_on_close = fop->remove_on_close;
+        _fs_wait_for_moves(fs, fop);
+
+        //** If we're going to remove it but it's also open using another name then we need to see if it's a hard link.
+        //** It's kept in the open files while we check so that nobody else tries to remove it.
+        if ((fop->ref_count == 1) && (fop->remove_on_close) && (_fs_open_by_other_name(fs, fd, fop))) {
+            fname = tbx_stk_strdup(fop->fname);
+            fs_unlock(fs);
+            n_links = _fs_link_count(fs, fname);
+            fs_lock(fs);
+            tbx_free(fname);
+            _fs_wait_for_moves(fs, fop);
+        }
+
         fop->ref_count--;
-        if (fop->ref_count <= 0) {  //** Last one so remove it.
-            apr_hash_set(fs->open_files, fd->fh->fname, APR_HASH_KEY_STRING, NULL);
-            tbx_free(fop->fname);
-            tbx_free(fop);
+        if (fop->ref_count > 0) {
+            fop = NULL;  //** The name is still being used
+        } else {  //** Last one so remove it.
+            if (apr_hash_get(fs->open_files, fop->fname, APR_HASH_KEY_STRING) == fop) apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, NULL);
+
+            if (fop->remove_on_close == 0) {
+                _fs_switch_to_other_name(fs, fd, fop);
+            } else if ((n_links > 1) && (_fs_switch_to_other_name(fs, fd, fop))) {
+                remove_name = 1;   //** It's also open as a hard link so we just get rid of this name
+            } else {  //** Nothing else is using it so remove it when the file handle is closed
+                remove_name = _fs_remove_on_close(fs, fd, fop);
+            }
         }
     }
     fs_unlock(fs);
 
-    //** See if we need to remove it
-    if (remove_on_close == 1) {
-        apr_thread_mutex_lock(fd->fh->lock);
-        fd->fh->remove_on_close = 1;
-        apr_thread_mutex_unlock(fd->fh->lock);
+    err = gop_sync_exec(lio_close_gop(fd)); // ** Close it but keep track of the error
+
+    if (remove_name) {
+        if (gop_sync_exec(lio_remove_gop(fs->lc, fs->lc->creds, fop->fname, NULL, 0)) != OP_STATE_SUCCESS) err = OP_STATE_FAILURE;
     }
 
-    err = gop_sync_exec(lio_close_gop(fd)); // ** Close it but keep track of the error
+    if (fop) {
+        tbx_free(fop->fname);
+        tbx_free(fop);
+    }
 
     if (err != OP_STATE_SUCCESS) {
         log_printf(0, "Failed closing file!\n");
@@ -1953,7 +2115,7 @@ ex_off_t lio_fs_copy_file_range(lio_fs_t *fs, lio_fd_t *fd_in, off_t offset_in, 
 
 int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, const char *newname)
 {
-    fs_open_file_t *fop;
+    fs_open_file_t *fop, *dest;
     gop_op_status_t status;
     ex_id_t sid;
     lio_file_handle_t *fh;
@@ -1977,23 +2139,24 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
         apr_hash_set(fs->open_files, oldname, APR_HASH_KEY_STRING, NULL);
         tbx_free(fop->fname);
         fop->fname = tbx_stk_strdup(newname);
-        apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
-        if (fop->special) {
-            fop = NULL;
-        } else {
-            sid = fop->sid;
+        dest = apr_hash_get(fs->open_files, newname, APR_HASH_KEY_STRING);
+        if (dest) {  //** The file we're replacing is also open.  It no longer has a name so there's nothing for it to remove
+            apr_hash_set(fs->open_files, newname, APR_HASH_KEY_STRING, NULL);
+            dest->remove_on_close = 0;
         }
+        apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
+        fop->move_count++;
+        sid = fop->sid;
     }
     fs_unlock(fs);
 
     //** If we got an open file hit we also need to change the low level file handle
-    if (fop) {
+    if ((fop) && (fop->special == 0)) {
         lio_lock(fs->lc);
         fh = _lio_get_file_handle(fs->lc, sid);
         if (fh) {
             apr_thread_mutex_lock(fh->lock);
-            tbx_free(fh->fname);
-            fh->fname = tbx_stk_strdup(newname);
+            _lio_file_handle_set_fname(fh, newname);
             apr_thread_mutex_unlock(fh->lock);
         }
         lio_unlock(fs->lc);
@@ -2001,6 +2164,13 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
 
     //** Do the move
     status = gop_sync_exec_status(lio_move_object_gop(fs->lc, fs->lc->creds, (char *)oldname, (char *)newname));
+
+    if (fop) {  //** Let it be closed
+        fs_lock(fs);
+        fop->move_count--;
+        fs_unlock(fs);
+    }
+
     if (status.op_status != OP_STATE_SUCCESS) {
         TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].errors);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].finished);

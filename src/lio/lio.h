@@ -83,7 +83,8 @@ struct lio_file_handle_t {  //** Shared file handle
     apr_pool_t *mpool;
     stream_buf_t *stream;
     tbx_mon_object_t mo;
-    char *fname;         //** This is just used for dumping info and represents the name used for adding the FH
+    char *fname;         //** Name used for updating the metadata.  Use _lio_file_handle_set_fname() to change it
+    tbx_stack_t *old_fnames;  //** Previous names. These are kept since the name is also used without locking
     char *data;          //** This holds small file data which gets stored as metadata
     ex_off_t data_size;  //** And if this is the corresponding size in data
     ex_off_t max_data_allocated;  //** This is how much is allocated already
@@ -135,6 +136,7 @@ struct lio_fd_t {  //** Individual file descriptor
     lio_rw_ex_gop_t *read_gop;
     lio_rw_ex_gop_t *write_gop;
     os_fd_t *ofd;     //** Only used for locking
+    void *fs_fop;     //** Only used by the FS layer to track which name was used to open the file
     int mode;         //** Full LIO mode
     int rw_mode;      //** This just let's me know if it's a special file(0) or it's for R/W
     int sfd;          //** Special FD for FIFO or SOCKET objects
