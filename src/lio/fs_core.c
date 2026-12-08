@@ -677,6 +677,7 @@ int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
 {
     char *val[fs->_inode_key_size];
     int v_size[fs->_inode_key_size], i, err, lflags;
+    char rpath[OS_PATH_MAX];
     fs_open_file_t *fop;
     ex_id_t inode;
     int hit, ocl_slot;
@@ -719,6 +720,11 @@ int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
         fs_lock(fs);
         fop = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING);
         fs_unlock(fs);
+        if ((fop == NULL) && (fs->enable_internal_lock_mode == 1) && (lio_realpath(fs->lc, fs->lc->creds, fname, rpath) == 0)) { //** If it's a symlink check if we have the target open otherwise we'll wait on our own lock
+            fs_lock(fs);
+            fop = apr_hash_get(fs->open_files, rpath, APR_HASH_KEY_STRING);
+            fs_unlock(fs);
+        }
         if (fop) { //** We have the file open so no need to lock it
             err = lio_get_multiple_attrs(fs->lc, fs->lc->creds, fname, fs->id, fs->stat_keys, (void **)val, v_size, fs->_inode_key_size, no_cache_stat_if_file);
         } else {
@@ -1501,13 +1507,13 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     }
 
     fs_lock(fs);
-    fop = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING);
+    fop = apr_hash_get(fs->open_files, fd->path, APR_HASH_KEY_STRING);  //** If fname is a symlink this is what it points to
     if (fop == NULL) {
         tbx_type_malloc_clear(fop, fs_open_file_t, 1);
         fop->fname = tbx_stk_strdup(fd->path);
         fop->sid = segment_id(fd->fh->seg);
         fop->ftype = fd->ftype;
-        if ((fd->ftype & OS_OBJECT_SYMLINK_FLAG) || (fd->sfd != -1)) fop->special = 1;
+        if (fd->sfd != -1) fop->special = 1;
         apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
     }
     fop->ref_count++;

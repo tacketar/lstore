@@ -1374,6 +1374,7 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     ex_off_t data_size, fsize, bsize, n;
     lio_exnode_exchange_t *exp;
     gop_op_status_t status;
+    char rpath[OS_PATH_MAX];
     int dtype, err, exec_flag, is_special, rw_mode, do_lock, ilock_mode;
     int ocl_slot = -1;
 
@@ -1383,6 +1384,22 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
 
     //** Check if it exists
     _open_exists_inode(lc, op->creds, op->path, &dtype, &ino);
+
+    //** If it's a symlink switch to what it points to.  The symlink has its own inode so if we used that we'd end up with
+    //** 2 file handles using the same segment if the file is also opened by name.
+    if (dtype & OS_OBJECT_SYMLINK_FLAG) {
+        if (lio_realpath(lc, op->creds, op->path, rpath) != 0) { //** Kick out since we can't map the file
+            log_printf(1, "ERROR: Unable to get the realpath! fname=%s\n", op->path);
+            notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
+            tbx_free(op->path);
+            *op->fd = NULL;
+            _op_set_status(status, OP_STATE_FAILURE, -EIO);
+            return(status);
+        }
+        tbx_free(op->path);
+        op->path = tbx_stk_strdup(rpath);
+        _open_exists_inode(lc, op->creds, op->path, &dtype, &ino);
+    }
 
     exec_flag = (LIO_EXEC_MODE & op->mode) ? OS_OBJECT_EXEC_FLAG : 0;  //** Peel off the exec flag for use on new files only
     do_lock = (LIO_ILOCK_MODE|LIO_ILOCK_TRACK_MODE) & op->mode;
@@ -1584,16 +1601,7 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     }
     fh->lc = lc;
     fh->is_special = is_special;
-    if (dtype & OS_OBJECT_SYMLINK_FLAG) { //** Got a symlink so need to get the realpath
-        tbx_type_malloc_clear(fh->fname, char, OS_PATH_MAX);
-        if (lio_realpath(lc, op->creds, fd->path, fh->fname) != 0)  { //** Kick out since we can't map the file
-            notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=SUCCESS\n", op->path, op->mode);
-            tbx_monitor_obj_message(&(fh->mo), "OPEN: fname=%s mode=%d ref_count=%d\n", op->path, op->mode, fh->ref_count);
-            goto cleanup;
-        }
-    } else {
-        fh->fname = tbx_stk_strdup(fd->path);
-    }
+    fh->fname = tbx_stk_strdup(fd->path);  //** This is never a symlink
     fh->data = data;
     fh->data_size = data_size;
     fh->max_data_allocated = data_size;
