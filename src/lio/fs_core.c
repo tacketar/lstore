@@ -171,6 +171,7 @@ typedef struct {
 
 typedef struct {
     char *fname;
+    char *prev_fname;  //** Name before it was moved
     ex_id_t sid;
     int ref_count;
     int remove_on_close;
@@ -1291,6 +1292,94 @@ int lio_fs_mkpath(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, mod
 }
 
 //*************************************************************************
+// _fs_open_file_get - Returns the open file entry or NULL if it's not open.
+//     If it's being moved then we wait for it to finish.
+//
+//     NOTE: The fs lock should be held.  It's released while waiting.
+//*************************************************************************
+
+fs_open_file_t *_fs_open_file_get(lio_fs_t *fs, const char *fname)
+{
+    fs_open_file_t *fop;
+
+    while (((fop = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING)) != NULL) && (fop->move_count > 0)) {
+        fs_unlock(fs);
+        usleep(10000);
+        fs_lock(fs);
+    }
+
+    return(fop);
+}
+
+//*************************************************************************
+// _fs_open_file_rename - Changes the name of an open file
+//
+//     NOTE: The fs lock should be held
+//*************************************************************************
+
+void _fs_open_file_rename(lio_fs_t *fs, fs_open_file_t *fop, const char *fname)
+{
+    fs_open_file_t *other;
+    lio_file_handle_t *fh;
+
+    if (apr_hash_get(fs->open_files, fop->fname, APR_HASH_KEY_STRING) == fop) apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, NULL);
+
+    other = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING);
+    if (other) {  //** Something else was just opened using the name.  It's being replaced so there's nothing for it to remove
+        apr_hash_set(fs->open_files, fname, APR_HASH_KEY_STRING, NULL);
+        other->remove_on_close = 0;
+    }
+
+    if (fop->prev_fname) tbx_free(fop->prev_fname);
+    fop->prev_fname = fop->fname;
+    fop->fname = tbx_stk_strdup(fname);
+    apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
+
+    if (fop->special) return;
+
+    //** We also need to change the low level file handle
+    lio_lock(fs->lc);
+    fh = _lio_get_file_handle(fs->lc, fop->sid);
+    if (fh) {
+        apr_thread_mutex_lock(fh->lock);
+        _lio_file_handle_set_fname(fh, fname);
+        apr_thread_mutex_unlock(fh->lock);
+    }
+    lio_unlock(fs->lc);
+}
+
+//*************************************************************************
+// fs_move_object - Does the actual move and keeps the open file info in sync
+//*************************************************************************
+
+int fs_move_object(lio_fs_t *fs, const char *oldname, const char *newname)
+{
+    fs_open_file_t *fop;
+    gop_op_status_t status;
+
+    fs_lock(fs);
+    fop = apr_hash_get(fs->open_files, oldname, APR_HASH_KEY_STRING);
+    if (fop) {  //** Got an open file so need to move the entry there as well.
+        fop->move_count++;
+        _fs_open_file_rename(fs, fop, newname);
+    }
+    fs_unlock(fs);
+
+    //** Do the move
+    status = gop_sync_exec_status(lio_move_object_gop(fs->lc, fs->lc->creds, (char *)oldname, (char *)newname));
+
+    if (fop) {
+        fs_lock(fs);
+        if ((status.op_status != OP_STATE_SUCCESS) && (strcmp(fop->fname, newname) == 0)) _fs_open_file_rename(fs, fop, oldname);  //** It failed so put the name back
+        fop->move_count--;   //** Let it be closed
+        fs_unlock(fs);
+    }
+
+    if (status.op_status == OP_STATE_SUCCESS) return(0);
+    return((status.error_code != 0) ? -status.error_code : -EREMOTEIO);
+}
+
+//*************************************************************************
 //  _fs_pending_delete_relocate_object - Relocates the .fuse_hidden object
 //*************************************************************************
 
@@ -1308,8 +1397,11 @@ int _fs_pending_delete_relocate_object(lio_fs_t *fs, const char *fname)
     snprintf(mapping, OS_PATH_MAX-1, "%s/" TT ".%u.%s", fs->pending_delete_prefix, time(NULL), n, fs->id);
     mapping[OS_PATH_MAX-1] = '\0';
 
-    //** Do the move
-    err = lio_fs_rename(fs , NULL, fname, mapping);
+    //** Make sure we can access it
+    if (!(fs_osaz_object_remove(fs, NULL, fname) && fs_osaz_object_create(fs, NULL, mapping))) return(-EACCES);
+
+    //** Do the move. We don't use lio_fs_rename() since it waits for any moves to finish and our caller is already moving it
+    err = fs_move_object(fs, fname, mapping);
 
     return(err);
 }
@@ -1356,7 +1448,7 @@ int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
     //** Check if it's open.  If so do a delayed removal
     TBX_STATS_INC(fs->stats.op[slot].submitted);
     fs_lock(fs);
-    fop = apr_hash_get(fs->open_files, fname, APR_HASH_KEY_STRING);
+    fop = _fs_open_file_get(fs, fname);
     if (fop != NULL) {
         TBX_STATS_INC(fs->stats.op[slot].errors);
         TBX_STATS_INC(fs->stats.op[slot].finished);
@@ -1460,6 +1552,32 @@ int lio_fs_flock(lio_fs_t *fs, lio_fd_t *fd, int lock_type)
 }
 
 //*****************************************************************
+// _fs_open_file_path - Returns the path to use for tracking an open file.
+//     Normally this is what was opened.  But if another thread renamed, removed, or
+//     replaced the file while we were opening it, the path could now be a different file.
+//     In that case we need to use the file's current name.
+//
+//     NOTE: The fs lock should be held
+//*****************************************************************
+
+const char *_fs_open_file_path(lio_fs_t *fs, lio_fd_t *fd)
+{
+    lio_file_handle_t *fh = fd->fh;
+    fs_open_file_t *fop;
+
+    if (strcmp(fh->fname, fd->path) == 0) return(fd->path);  //** If fname is a symlink this is what it points to
+    if (fh->remove_on_close) return(fh->fname);              //** It's already been removed
+
+    fop = apr_hash_get(fs->open_files, fh->fname, APR_HASH_KEY_STRING);  //** See if it was moved
+    if ((fop) && (fop->sid == fh->sid) && (fop->prev_fname) && (strcmp(fop->prev_fname, fd->path) == 0)) return(fh->fname);
+
+    fop = apr_hash_get(fs->open_files, fd->path, APR_HASH_KEY_STRING);   //** See if the path is another file
+    if ((fop) && (fop->sid != fh->sid)) return(fh->fname);
+
+    return(fd->path);  //** It's a hard link
+}
+
+//*****************************************************************
 // lio_fs_open - Opens a file for I/O
 //*****************************************************************
 
@@ -1467,6 +1585,7 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
 {
     lio_fd_t *fd;
     fs_open_file_t *fop;
+    const char *path;
     int os_mode;
 
     log_printf(10, "fname=%s lflags=%d O_RDONLY=%d O_WRONLY=%d O_RDWR=%d LIO_READ=%d LIO_WRITE=%d\n", fname, lflags, O_RDONLY, O_WRONLY, O_RDWR, LIO_READ_MODE, LIO_WRITE_MODE);
@@ -1513,11 +1632,17 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     }
 
     fs_lock(fs);
-    fop = apr_hash_get(fs->open_files, fd->path, APR_HASH_KEY_STRING);  //** If fname is a symlink this is what it points to
+    path = _fs_open_file_path(fs, fd);
+    fop = apr_hash_get(fs->open_files, path, APR_HASH_KEY_STRING);
+    if ((fop) && (fop->sid != fd->fh->sid)) {  //** It's a different file which means it was replaced without us knowing about it
+        apr_hash_set(fs->open_files, path, APR_HASH_KEY_STRING, NULL);
+        fop->remove_on_close = 0;
+        fop = NULL;
+    }
     if (fop == NULL) {
         tbx_type_malloc_clear(fop, fs_open_file_t, 1);
-        fop->fname = tbx_stk_strdup(fd->path);
-        fop->sid = segment_id(fd->fh->seg);
+        fop->fname = tbx_stk_strdup(path);
+        fop->sid = fd->fh->sid;
         fop->ftype = fd->ftype;
         if (fd->sfd != -1) fop->special = 1;
         apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
@@ -1724,6 +1849,7 @@ int lio_fs_close(lio_fs_t *fs, lio_fd_t *fd)
     }
 
     if (fop) {
+        if (fop->prev_fname) tbx_free(fop->prev_fname);
         tbx_free(fop->fname);
         tbx_free(fop);
     }
@@ -2110,15 +2236,35 @@ ex_off_t lio_fs_copy_file_range(lio_fs_t *fs, lio_fd_t *fd_in, off_t offset_in, 
 }
 
 //*************************************************************************
+// fs_move_back - Moves an open file that we were going to replace back to its original name
+//*************************************************************************
+
+void fs_move_back(lio_fs_t *fs, fs_open_file_t *fop, const char *fname)
+{
+    char *tmp;
+    int err;
+
+    fs_lock(fs);
+    tmp = tbx_stk_strdup(fop->fname);
+    fs_unlock(fs);
+
+    err = fs_move_object(fs, tmp, fname);
+    if (err) {
+        log_printf(0, "ERROR: Failed to move the file back! err=%d temp=%s fname=%s\n", err, tmp, fname);
+        notify_printf(fs->lc->notify, 1, fs->lc->creds, "ERROR: FS_RENAME Failed to move the file back! err=%d temp=%s fname=%s\n", err, tmp, fname);
+    }
+
+    tbx_free(tmp);
+}
+
+//*************************************************************************
 // lio_fs_rename - Renames a file
 //*************************************************************************
 
 int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, const char *newname)
 {
-    fs_open_file_t *fop, *dest;
-    gop_op_status_t status;
-    ex_id_t sid;
-    lio_file_handle_t *fh;
+    fs_open_file_t *src, *dest;
+    int err, relocated;
 
     log_printf(2, "oldname=%s newname=%s\n", oldname, newname);
 
@@ -2133,54 +2279,59 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
 
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].submitted);
+
+    //** Wait for any other moves of the files to finish and then flag that we're moving them.
+    //** This also keeps them from being closed until we're done.
     fs_lock(fs);
-    fop = apr_hash_get(fs->open_files, oldname, APR_HASH_KEY_STRING);
-    if (fop) {  //** Got an open file so need to mve the entry there as well.
-        apr_hash_set(fs->open_files, oldname, APR_HASH_KEY_STRING, NULL);
-        tbx_free(fop->fname);
-        fop->fname = tbx_stk_strdup(newname);
-        dest = apr_hash_get(fs->open_files, newname, APR_HASH_KEY_STRING);
-        if (dest) {  //** The file we're replacing is also open.  It no longer has a name so there's nothing for it to remove
-            apr_hash_set(fs->open_files, newname, APR_HASH_KEY_STRING, NULL);
-            dest->remove_on_close = 0;
-        }
-        apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
-        fop->move_count++;
-        sid = fop->sid;
-    }
+    do {
+        _fs_open_file_get(fs, oldname);
+        dest = _fs_open_file_get(fs, newname);
+        src = apr_hash_get(fs->open_files, oldname, APR_HASH_KEY_STRING);  //** It may have changed while waiting on the dest
+    } while ((src) && (src->move_count > 0));
+    if (dest == src) dest = NULL;  //** Same name
+    if (src) src->move_count++;
+    if (dest) dest->move_count++;
     fs_unlock(fs);
 
-    //** If we got an open file hit we also need to change the low level file handle
-    if ((fop) && (fop->special == 0)) {
-        lio_lock(fs->lc);
-        fh = _lio_get_file_handle(fs->lc, sid);
-        if (fh) {
-            apr_thread_mutex_lock(fh->lock);
-            _lio_file_handle_set_fname(fh, newname);
-            apr_thread_mutex_unlock(fh->lock);
-        }
-        lio_unlock(fs->lc);
-    }
-
-    //** Do the move
-    status = gop_sync_exec_status(lio_move_object_gop(fs->lc, fs->lc->creds, (char *)oldname, (char *)newname));
-
-    if (fop) {  //** Let it be closed
+    //** If we're replacing an open file then handle it the same as removing an open file.
+    //** It's moved out of the way and gets removed when it's closed
+    err = relocated = 0;
+    if (dest) {
+        err = (lio_fs_exists(fs, oldname) != 0) ? _fs_pending_delete_relocate_object(fs, newname) : -ENOENT;
         fs_lock(fs);
-        fop->move_count--;
+        relocated = strcmp(dest->fname, newname);
         fs_unlock(fs);
     }
 
-    if (status.op_status != OP_STATE_SUCCESS) {
-        TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].errors);
-        TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].finished);
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ERROR");
-        return((status.error_code != 0) ? -status.error_code : -EREMOTEIO);
+    //** Do the move
+    if (err == 0) {
+        err = fs_move_object(fs, oldname, newname);
+        if (relocated) {
+            if ((err) && (lio_fs_exists(fs, newname) == 0)) {
+                fs_move_back(fs, dest, newname);
+            } else {
+                fs_lock(fs);
+                dest->remove_on_close = 1;
+                fs_unlock(fs);
+            }
+        }
     }
 
+    //** Let them be closed
+    fs_lock(fs);
+    if (src) src->move_count--;
+    if (dest) dest->move_count--;
+    fs_unlock(fs);
+
+    if (err) {
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].errors);
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ERROR");
+    } else {
+        FS_MON_OBJ_DESTROY();
+    }
     TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].finished);
-    FS_MON_OBJ_DESTROY();
-    return(0);
+
+    return(err);
 }
 
 //*****************************************************************
@@ -3660,6 +3811,7 @@ void lio_fs_destroy(lio_fs_t *fs)
     for (hi=apr_hash_first(fs->mpool, fs->open_files); hi; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, NULL, NULL, (void **)&fop);
         log_printf(0, "ERROR: LFS_OPEN_FILE: fname=%s sid= " XIDT " ref=%d remove=%d\n", fop->fname, fop->sid, fop->ref_count, fop->remove_on_close);
+        if (fop->prev_fname) tbx_free(fop->prev_fname);
         tbx_free(fop->fname);
         tbx_free(fop);
     }

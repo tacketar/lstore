@@ -1006,7 +1006,11 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
     if (dtmp) {  //** If this exists we had to move an object out of the way
         if (status.op_status == OP_STATE_SUCCESS) {  //** All is good so just remove the original
             rm = *op; rm.src_path = dtmp;
-            status = lio_remove_object_fn(&rm, id);
+            s2 = lio_remove_object_fn(&rm, id);
+            if (s2.op_status != OP_STATE_SUCCESS) {  //** The rename worked so just report it
+                log_printf(0, "ERROR: Failed to remove the replaced object! dtmp=%s dest_path=%s\n", dtmp, op->dest_path);
+                notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_move_object_fn - Failed to remove the replaced object! dtmp=%s dest_path=%s\n", dtmp, op->dest_path);
+            }
         } else {  //** A problem occurred so move the object back
             s2 = gop_sync_exec_status(os_move_object(op->lc->os, op->creds, dtmp, op->dest_path));
             if (s2.op_status != OP_STATE_SUCCESS) {  //** Temp move failed so kick out
