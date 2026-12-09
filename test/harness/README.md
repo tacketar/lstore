@@ -8,6 +8,11 @@ Unlike the unit tests in `test/`, almost all of these need a working LStore syst
 directories to work in. The exceptions are `osl` and `lkw` (through `osl.sh`), which run the server's object service
 code inside the test process against a local directory.
 
+**The harness is NOT part of any package.** The CMake build doesn't build or install anything here, so none of it is
+in the RPM, DEB or TGZ packages. A source tarball (`make package_source`) still has these files, but nothing in it
+builds them. Build the harness by hand: build LStore with CMake first, then run `./build.sh` in this directory (see
+"Quick start" and "Building" below). Run `./build.sh` again after changing any program in `c/`.
+
 Every test prints `RESULT: PASS (0 wrong of N)` or `RESULT: FAIL (...)` at the end, with a `WRONG` line for each
 failed check. The scripts print one summary line per run, plus the first few `WRONG` lines. They also show any
 AddressSanitizer error, since LStore is normally built with `ENABLE_ASAN` for testing.
