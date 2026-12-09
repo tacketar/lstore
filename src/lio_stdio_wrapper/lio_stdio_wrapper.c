@@ -2348,6 +2348,18 @@ int WRAPPER_PREFIX(closedir)(DIR *dirp)
 }
 
 //***********************************************************************
+// dentry_type - Returns the dirent type of the object
+//***********************************************************************
+
+static unsigned char dentry_type(const char *dname, mode_t mode)
+{
+    //** These are always directories. If the directory was opened using a symlink we'd have the symlink's mode instead
+    if ((strcmp(dname, ".") == 0) || (strcmp(dname, "..") == 0)) return(DT_DIR);
+
+    return(IFTODT(mode));
+}
+
+//***********************************************************************
 
 struct dirent64 *WRAPPER_PREFIX(readdir64)(DIR *dirp)
 {
@@ -2383,13 +2395,7 @@ struct dirent64 *WRAPPER_PREFIX(readdir64)(DIR *dirp)
     strncpy(dentry->d_name, dname, sizeof(dentry->d_name)-1);
     dentry->d_ino = stat.st_ino;
     dentry->d_reclen = sizeof(struct dirent);
-    if (stat.st_mode & S_IFREG) {
-        dentry->d_type = DT_REG;
-    } else if (stat.st_mode & S_IFDIR) {
-        dentry->d_type = DT_DIR;
-    } else if (stat.st_mode & S_IFLNK) {
-        dentry->d_type = DT_LNK;
-    }
+    dentry->d_type = dentry_type(dname, stat.st_mode);
 
     return(dentry);
 }
@@ -2430,13 +2436,7 @@ struct dirent *WRAPPER_PREFIX(readdir)(DIR *dirp)
     strncpy(dentry->d_name, dname, sizeof(dentry->d_name)-1);
     dentry->d_ino = stat.st_ino;
     dentry->d_reclen = sizeof(struct dirent);
-    if (stat.st_mode & S_IFREG) {
-        dentry->d_type = DT_REG;
-    } else if (stat.st_mode & S_IFDIR) {
-        dentry->d_type = DT_DIR;
-    } else if (stat.st_mode & S_IFLNK) {
-        dentry->d_type = DT_LNK;
-    }
+    dentry->d_type = dentry_type(dname, stat.st_mode);
 
     return(dentry);
 }
@@ -2474,13 +2474,7 @@ int WRAPPER_PREFIX(readdir_r)(DIR *dirp, struct dirent *dentry, struct dirent **
     strncpy(dentry->d_name, dname, sizeof(dentry->d_name)-1);
     dentry->d_ino = stat.st_ino;
     dentry->d_reclen = sizeof(struct dirent);
-    if (stat.st_mode & S_IFREG) {
-        dentry->d_type = DT_REG;
-    } else if (stat.st_mode & S_IFDIR) {
-        dentry->d_type = DT_DIR;
-    } else if (stat.st_mode & S_IFLNK) {
-        dentry->d_type = DT_LNK;
-    }
+    dentry->d_type = dentry_type(dname, stat.st_mode);
 
     *result = dentry;
     return(0);
