@@ -1,0 +1,943 @@
+//** Reproduces suspected races in lio_base_rw.c
+//** usage: race_test LIO_COMMON_OPTIONS path mode [n]
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <dlfcn.h>
+#include <apr_time.h>
+#include <gop/gop.h>
+#include <gop/opque.h>
+#include <lio/lio.h>
+#include "lio.h"
+#include "cache.h"
+
+static const char *ht_env(const char *k, const char *def) { const char *v = getenv(k); return((v && v[0]) ? v : def); }   //** Harness settings from env.sh
+static lio_path_tuple_t t;
+#define KI 1024LL
+#define MI (1024LL*1024)
+
+//** Interposes gop_mark_completed().  When wq_delay is set the WQ thread sleeps right after it completes an op, which
+//** is what being descheduled there would look like.  Only calls that come from liblio are delayed.
+static int wq_delay = 0;
+void gop_mark_completed(gop_op_generic_t *gop, gop_op_status_t status)
+{
+    static void (*real)(gop_op_generic_t *, gop_op_status_t) = NULL;
+    Dl_info info;
+    if (!real) real = dlsym(RTLD_NEXT, "gop_mark_completed");
+    real(gop, status);
+    if (wq_delay && dladdr(__builtin_return_address(0), &info) && info.dli_fname && strstr(info.dli_fname, "liblio")) usleep(wq_delay);
+}
+
+static lio_fd_t *fopen_lio(const char *mode)
+{
+    lio_fd_t *fd = NULL;
+    gop_sync_exec(lio_open_gop(t.lc, t.creds, t.path, lio_fopen_flags(mode), NULL, &fd, 60));
+    if (!fd) { printf("open(%s) failed\n", mode); exit(1); }
+    return(fd);
+}
+static int fclose_lio(lio_fd_t *fd) { return(gop_sync_exec(lio_close_gop(fd))); }
+
+static void fill(char c, ex_off_t size)   //** Makes a fresh file
+{
+    char *b = malloc(size);
+    lio_fd_t *fd = fopen_lio("w+");
+    memset(b, c, size);
+    if (lio_write(fd, b, size, 0, NULL) != size) printf("fill write failed\n");
+    fclose_lio(fd);
+    free(b);
+}
+
+//** --- 1. write vs flush on a file kept in metadata
+static apr_time_t flush_dt = 0;
+static void *flush_thread(void *arg) { apr_time_t s = apr_time_now(); long e = gop_sync_exec(lio_flush_gop((lio_fd_t *)arg, 0, -1)); flush_dt += apr_time_now() - s; return((void *)e); }
+
+static int wait_us = 3000;
+static void flush_test(int n, int overlap)
+{
+    char want[32], got[32];
+    int i, lost = 0, errs = 0, other = 0;
+    void *fe;
+    pthread_t th;
+    lio_fd_t *fd;
+    fill('x', 1000);
+    for (i=0; i<n; i++) {
+        fd = fopen_lio("r+");
+        snprintf(want, sizeof(want), "base%011d", i);
+        if (lio_write(fd, want, 16, 0, NULL) != 16) errs++;
+        pthread_create(&th, NULL, flush_thread, fd);
+        if (!overlap) pthread_join(th, &fe);      //** Control: same calls, but the flush has finished first
+        usleep(random() % wait_us);
+        snprintf(want, sizeof(want), "NEW %011d", i);
+        if (lio_write(fd, want, 16, 0, NULL) != 16) errs++;
+        if (overlap) pthread_join(th, &fe);
+        if ((long)fe != OP_STATE_SUCCESS) errs++;
+        if (gop_sync_exec(lio_flush_gop(fd, 0, -1)) != OP_STATE_SUCCESS) errs++;   //** fsync() after the write
+        if (fclose_lio(fd) != OP_STATE_SUCCESS) errs++;
+        fd = fopen_lio("r");
+        memset(got, 0, sizeof(got));
+        if (lio_read(fd, got, 16, 0, NULL) != 16) errs++;
+        fclose_lio(fd);
+        if (memcmp(got, want, 16) != 0) { if (strncmp(got, "base", 4) == 0) lost++; else other++; }
+    }
+    printf("(average flush took %.2f ms) ", flush_dt/1000.0/n); flush_dt = 0;
+    printf("write/flush %-12s: %d of %d acknowledged writes LOST after fsync+close (other mismatch=%d, calls that returned an error=%d)\n", overlap ? "overlapping" : "control", lost, n, other, errs);
+}
+
+//** --- 2. stream buffer
+static ex_off_t count_bad(char *b, ex_off_t lo, ex_off_t hi, char c, ex_off_t *first)
+{
+    ex_off_t i, bad = 0;
+    *first = -1;
+    for (i=lo; i<hi; i++) if (b[i] != c) { if (*first < 0) *first = i; bad++; }
+    return(bad);
+}
+
+static void stream_seq()
+{
+    char *b = malloc(8*MI), *w = malloc(2*MI);
+    ex_off_t bad, first;
+    lio_fd_t *fd;
+    fill('A', 8*MI);
+    fd = fopen_lio("r+");
+    printf("stream buffer: %s", fd->fh->stream ? "on" : "OFF"); if (fd->fh->stream) printf(" max_size=" XOT, fd->fh->stream->max_size); printf("\n");
+    lio_read(fd, b, 4*KI, 0, NULL);
+    memset(w, 'B', 2*MI);
+    lio_write(fd, w, 2*MI, 512*KI, NULL);
+    lio_read(fd, b, 4*KI, 512*KI, NULL);
+    bad = count_bad(b, 0, 4*KI, 'B', &first);
+    printf("stream 1 thread: read 4K after writing it: %" PRId64 " of 4096 bytes stale%s\n", bad, bad ? " (got the old 'A')" : "");
+    memset(w, 'C', 4*KI);
+    lio_write(fd, w, 4*KI, 0, NULL);
+    fclose_lio(fd);
+    fd = fopen_lio("r");
+    lio_read(fd, b, 8*MI, 0, NULL);
+    bad = count_bad(b, 512*KI, 2560*KI, 'B', &first);
+    printf("stream 1 thread: after close, %" PRId64 " of 2097152 bytes of the big write are wrong, first at %" PRId64 "%s\n", bad, first, bad ? " <-- CORRUPT" : "");
+    fclose_lio(fd);
+    free(b); free(w);
+}
+
+static pthread_barrier_t bar;
+static lio_fd_t *sfd;
+static void *small_writer(void *arg)
+{
+    char b[4096]; int i;
+    memset(b, 'C', sizeof(b));
+    pthread_barrier_wait(&bar);
+    for (i=0; i<64; i++) if (lio_write(sfd, b, 4096, i*4096, NULL) != 4096) printf("small write failed\n");
+    return(NULL);
+}
+static void *big_writer(void *arg)
+{
+    char *b = malloc(2*MI);
+    memset(b, 'B', 2*MI);
+    pthread_barrier_wait(&bar);
+    if (lio_write(sfd, b, 2*MI, 512*KI, NULL) != 2*MI) printf("big write failed\n");
+    free(b);
+    return(NULL);
+}
+static void stream_conc(int n)
+{
+    char *b = malloc(8*MI);
+    ex_off_t bad, first; int i, nbad = 0;
+    pthread_t a, c;
+    for (i=0; i<n; i++) {
+        fill('A', 4*MI);
+        sfd = fopen_lio("r+");
+        lio_read(sfd, b, 4*KI, 0, NULL);
+        pthread_barrier_init(&bar, NULL, 2);
+        pthread_create(&a, NULL, small_writer, NULL); pthread_create(&c, NULL, big_writer, NULL);
+        pthread_join(a, NULL); pthread_join(c, NULL);
+        fclose_lio(sfd);
+        sfd = fopen_lio("r");
+        lio_read(sfd, b, 4*MI, 0, NULL);
+        bad = count_bad(b, 512*KI, 2560*KI, 'B', &first);
+        if (bad) nbad++;
+        fclose_lio(sfd);
+    }
+    printf("stream 2 threads, ranges don't overlap: %d of %d runs corrupted the other thread's data\n", nbad, n);
+    free(b);
+}
+
+//** --- 3. WQ
+static void wq_mode()
+{
+    lio_fd_t *r, *w; char b[4096]; int n;
+    fill('A', 4*MI);
+    memset(b, 'B', sizeof(b));
+    w = fopen_lio("r+"); lio_wq_enable(w, 64);
+    n = lio_write(w, b, 4096, 0, NULL);
+    printf("WQ writer alone:                               write returned %d\n", n);
+    fclose_lio(w);
+    r = fopen_lio("r");  lio_wq_enable(r, 64);
+    w = fopen_lio("r+"); lio_wq_enable(w, 64);
+    n = lio_write(w, b, 4096, 0, NULL);
+    printf("WQ reader opened first, then a writer:         write returned %d%s\n", n, (n != 4096) ? "  <-- valid write refused" : "");
+    fclose_lio(w); fclose_lio(r);
+    w = fopen_lio("r+"); lio_wq_enable(w, 64);
+    r = fopen_lio("r");  lio_wq_enable(r, 64);
+    n = lio_write(r, b, 4096, 0, NULL);
+    printf("WQ writer opened first, write on READ-ONLY fd: write returned %d%s\n", n, (n == 4096) ? "  <-- should have been refused" : "");
+    fclose_lio(r); fclose_lio(w);
+}
+
+static void wq_close(int n, int delay)
+{
+    lio_fd_t *fd; char b[4096]; int i;
+    fill('A', 4*MI);
+    wq_delay = delay;
+    for (i=0; i<n; i++) {
+        fd = fopen_lio("r"); lio_wq_enable(fd, 64);
+        if (lio_read(fd, b, 4096, 0, NULL) != 4096) printf("read failed\n");
+        fclose_lio(fd);
+    }
+    wq_delay = 0;
+    usleep(2*delay);
+    printf("WQ read then close x%d delay=%d: finished without a fault\n", n, delay);
+}
+
+static void wq_boff()
+{
+    lio_fd_t *fd; char *b = malloc(8192); tbx_tbuf_t tb; ex_tbx_iovec_t iov; int e;
+    fill('A', 4*MI);
+    fd = fopen_lio("r+"); lio_wq_enable(fd, 64);
+    memset(b, 'x', 4096); memset(b+4096, 'B', 4096);
+    tbx_tbuf_single(&tb, 8192, b);
+    ex_iovec_single(&iov, 0, 4096);
+    e = lio_write_ex(fd, 1, &iov, &tb, 4096, NULL);
+    printf("WQ write_ex with boff=4096 returned %d\n", e);
+    e = lio_read(fd, b, 4096, 0, NULL);
+    ex_off_t first, bad = count_bad(b, 0, 4096, 'B', &first);
+    printf("   read back %d bytes, %" PRId64 " wrong\n", e, bad);
+    fclose_lio(fd);
+}
+
+//** --- 4. append
+static void *append_thread(void *arg)
+{
+    lio_fd_t *fd = fopen_lio("a+"); char b[1000]; int i; (void)arg;
+    memset(b, 'a', sizeof(b));
+    pthread_barrier_wait(&bar);
+    for (i=0; i<100; i++) if (lio_write(fd, b, 1000, 0, NULL) != 1000) printf("append failed\n");
+    fclose_lio(fd);
+    return(NULL);
+}
+static void append_test(int nt)
+{
+    pthread_t th[16]; int i; lio_fd_t *fd;
+    fd = fopen_lio("w+"); fclose_lio(fd);
+    pthread_barrier_init(&bar, NULL, nt);
+    for (i=0; i<nt; i++) pthread_create(&th[i], NULL, append_thread, NULL);
+    for (i=0; i<nt; i++) pthread_join(th[i], NULL);
+    fd = fopen_lio("r");
+    printf("append with %d threads: %d bytes acknowledged, file is %" PRId64 " bytes\n", nt, nt*100*1000, lio_size(fd));
+    fclose_lio(fd);
+}
+
+//** --- 5. concurrent shrinking truncates vs I/O
+static int stop = 0;
+static long n_trunc[16], n_io, n_iobad; static apr_time_t max_trunc[16];
+static void *trunc_thread(void *arg)
+{
+    long me = (long)arg;
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) { apr_time_t s0 = apr_time_now(); gop_sync_exec(lio_truncate_gop(sfd, 100000)); s0 = apr_time_now() - s0; if (s0 > max_trunc[me]) max_trunc[me] = s0; __sync_fetch_and_add(&n_trunc[me], 1); }
+    return(NULL);
+}
+static void *io_thread(void *arg)
+{
+    char *b = malloc(256*KI); unsigned s = (long)arg;
+    memset(b, 'w', 256*KI);
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) { if (lio_write(sfd, b, 256*KI, 1*MI + (rand_r(&s) % 12)*256*KI, NULL) != 256*KI) __sync_fetch_and_add(&n_iobad, 1); __sync_fetch_and_add(&n_io, 1); }
+    return(NULL);
+}
+static void trunc_test(int secs, int nt)
+{
+    pthread_t th[16], io[8]; long i; int s, nstuck;
+    fill('A', 4*MI);
+    sfd = fopen_lio("r+");
+    for (i=0; i<4; i++) pthread_create(&io[i], NULL, io_thread, (void *)(i+1));
+    for (i=0; i<nt; i++) pthread_create(&th[i], NULL, trunc_thread, (void *)i);
+    sleep(secs);
+    __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);   //** Everyone finishes the op they're on and leaves.  Anyone who can't is hung
+    for (s=0; s<40; s++) {
+        sleep(1);
+        nstuck = 0;
+        for (i=0; i<nt; i++) if (th[i] && pthread_tryjoin_np(th[i], NULL) == 0) th[i] = 0;
+        int all = 1; for (i=0; i<nt; i++) if (th[i]) all = 0;
+        if (all) break;
+    }
+    nstuck = 0; for (i=0; i<nt; i++) if (th[i]) nstuck++;
+    printf("truncate with %d threads: truncates done:", nt); for (i=0; i<nt; i++) printf(" %ld", n_trunc[i]);
+    printf("  writes=%ld failed=%ld\n   %d truncate threads still stuck 40s after everything stopped. fh: adjust_tier_pending=%d in_flight=%d data_size=" XOT "\n", n_io, n_iobad, nstuck, sfd->fh->adjust_tier_pending, sfd->fh->in_flight, sfd->fh->data_size);
+    { apr_time_t mx = 0; for (i=0; i<nt; i++) if (max_trunc[i] > mx) mx = max_trunc[i]; printf("   longest truncate that finished: %.2fs\n", mx/1000000.0); }
+    fflush(stdout);
+    if (nstuck) { char c[4400]; snprintf(c, sizeof(c), "gdb -p %d -batch -ex 'thread apply all bt 12' > %s/trunc_bt.txt 2>/dev/null", getpid(), ht_env("HT_WORK", ".")); if (system(c)) {} _exit(3); }
+    for (i=0; i<4; i++) pthread_join(io[i], NULL);
+    fclose_lio(sfd);
+}
+
+//** --- 6. The other ways data changes underneath the stream buffer
+static int nfail = 0;
+static void check(const char *what, int ok, const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    printf("  %-58s %s  ", what, ok ? "OK   " : "WRONG"); vprintf(fmt, ap); printf("\n"); va_end(ap);
+    if (!ok) nfail++;
+}
+static void check_bytes(const char *what, lio_fd_t *fd, ex_off_t off, ex_off_t len, char c)
+{
+    char *b = calloc(1, len); ex_off_t first, bad; int n = lio_read(fd, b, len, off, NULL);
+    bad = count_bad(b, 0, len, c, &first);
+    check(what, (bad == 0) && (n == len), "read=%d bad=%" PRId64 " want='%c' got='%c'", n, bad, c ? c : '0', (bad && b[first]) ? b[first] : (bad ? '0' : (c ? c : '0')));
+    free(b);
+}
+static void pw(lio_fd_t *fd, char c, ex_off_t len, ex_off_t off)
+{
+    char *b = malloc(len); memset(b, c, len);
+    if (lio_write(fd, b, len, off, NULL) != len) { printf("  write failed off=%" PRId64 "\n", off); nfail++; }
+    free(b);
+}
+static void stream_paths()
+{
+    lio_fd_t *fd, *sfd2; char b[4096], *big = malloc(4*MI); ex_tbx_iovec_t iov[2]; tbx_tbuf_t tb; ex_off_t first, bad;
+    lio_path_tuple_t t0 = t; char p2[1024]; int e;
+
+    fill('A', 8*MI); fd = fopen_lio("r+");
+    printf("stream buffer is %s\n", fd->fh->stream ? "on" : "off");
+    lio_read(fd, b, 4096, 0, NULL); pw(fd, 'B', 2*MI, 512*KI);
+    check_bytes("large write, then read it", fd, 512*KI, 4096, 'B');
+    pw(fd, 'C', 4096, 0); fclose_lio(fd); fd = fopen_lio("r");
+    check_bytes("large write, small write next to it, close", fd, 512*KI, 2*MI, 'B'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_lio("r+"); lio_read(fd, b, 4096, 6*MI, NULL); gop_sync_exec(lio_truncate_gop(fd, 3*MI));
+    check("truncate with the buffer past the new end: size", lio_size(fd) == 3*MI, "size=%" PRId64, lio_size(fd));
+    fclose_lio(fd); fd = fopen_lio("r"); check("   size after reopen", lio_size(fd) == 3*MI, "size=%" PRId64, lio_size(fd)); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_lio("r+"); pw(fd, 'D', 4096, 6*MI); gop_sync_exec(lio_truncate_gop(fd, 3*MI));
+    check("truncate with dirty data past the new end: size", lio_size(fd) == 3*MI, "size=%" PRId64, lio_size(fd));
+    fclose_lio(fd); fd = fopen_lio("r"); check("   size after reopen", lio_size(fd) == 3*MI, "size=%" PRId64, lio_size(fd)); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_lio("r+"); lio_read(fd, b, 4096, 0, NULL); gop_sync_exec(lio_truncate_gop(fd, 500*KI));
+    pw(fd, 'B', 100*KI, 0); pw(fd, 'C', 2*MI, 1*MI);
+    check_bytes("shrink to metadata, rewrite, grow back: read", fd, 0, 4096, 'B');
+    pw(fd, 'D', 4096, 200*KI); fclose_lio(fd); fd = fopen_lio("r"); check_bytes("   after close", fd, 0, 100*KI, 'B'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_lio("r"); lio_read(fd, b, 4096, 7*MI+1, NULL);
+    check("read that ends the buffer at EOF: size", lio_size(fd) == 8*MI, "size=%" PRId64, lio_size(fd)); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_lio("r+"); pw(fd, 'D', 4096, 0);
+    tbx_tbuf_single(&tb, 4096+2*MI, big); ex_iovec_single(&iov[0], 0, 4096); ex_iovec_single(&iov[1], 2*MI, 2*MI); memset(big, 0, 4*MI);
+    e = gop_sync_exec(lio_read_ex_gop(fd, 2, iov, &tb, 0, NULL)); bad = count_bad(big, 0, 4096, 'D', &first);
+    check("2 range read, small (dirty) then large", (e == OP_STATE_SUCCESS) && (bad == 0), "bad=%" PRId64, bad);
+    memset(big, 'E', 4*MI); ex_iovec_single(&iov[0], 2*MI, 2*MI); ex_iovec_single(&iov[1], 0, 4096); pw(fd, 'D', 4096, 0);
+    e = gop_sync_exec(lio_write_ex_gop(fd, 2, iov, &tb, 0, NULL)); fclose_lio(fd); fd = fopen_lio("r");
+    check_bytes("2 range write, large then small (over dirty)", fd, 0, 4096, 'E'); fclose_lio(fd);
+
+    //** Copies.  The 2nd file is the other end
+    snprintf(p2, sizeof(p2), "%s.2", t.path);
+    fill('A', 8*MI); t.path = p2; fill('S', 8*MI); sfd2 = fopen_lio("r"); t = t0;
+    fd = fopen_lio("r+"); lio_read(fd, b, 4096, 0, NULL);
+    e = gop_sync_exec(lio_cp_lio2lio_gop(sfd2, fd, 0, NULL, 0, 0, 4*MI, LIO_COPY_INDIRECT, NULL));
+    if (e != OP_STATE_SUCCESS) { printf("  copy failed\n"); nfail++; }
+    check_bytes("copy over data in the buffer: read", fd, 0, 4096, 'S'); pw(fd, 'C', 4096, 0);
+    fclose_lio(fd); fclose_lio(sfd2); fd = fopen_lio("r"); check_bytes("   after a small write and close", fd, 4096, 1*MI, 'S'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_lio("r+"); pw(fd, 'D', 4096, 0); t.path = p2; sfd2 = fopen_lio("r+"); t = t0;
+    e = gop_sync_exec(lio_cp_lio2lio_gop(fd, sfd2, 0, NULL, 0, 0, 4*MI, LIO_COPY_INDIRECT, NULL));
+    if (e != OP_STATE_SUCCESS) { printf("  copy failed\n"); nfail++; }
+    check_bytes("copy from data still dirty in the buffer", sfd2, 0, 4096, 'D'); fclose_lio(fd); fclose_lio(sfd2);
+
+    fill('A', 8*MI); fd = fopen_lio("r+"); pw(fd, 'D', 4096, 12*MI);   //** Leaves a hole from 8M to 12M with the new end still in the buffer
+    memset(big, 'x', 2*MI); e = lio_read(fd, big, 2*MI, 9*MI, NULL); bad = count_bad(big, 0, 2*MI, 0, &first);
+    check("large read of a hole in front of dirty data", (e == 2*MI) && (bad == 0), "read=%d bad=%" PRId64, e, bad); fclose_lio(fd);
+    { FILE *fp = tmpfile(); char *lb = calloc(1, 4*MI);
+    fill('A', 8*MI); fd = fopen_lio("r+"); pw(fd, 'D', 4096, 0);
+    gop_sync_exec(lio_cp_lio2local_gop(fd, fp, 0, NULL, 0, 4*MI, 0, NULL)); fflush(fp); rewind(fp);
+    if (fread(lb, 1, 4*MI, fp) != (size_t)(4*MI)) printf("  short local file\n");
+    bad = count_bad(lb, 0, 4096, 'D', &first); check("copy dirty data to a local file", bad == 0, "bad=%" PRId64, bad); fclose_lio(fd); fclose(fp);
+    fp = tmpfile(); memset(lb, 'L', 4*MI); fwrite(lb, 1, 4*MI, fp); fflush(fp); rewind(fp);
+    fill('A', 8*MI); fd = fopen_lio("r+"); lio_read(fd, b, 4096, 0, NULL);
+    gop_sync_exec(lio_cp_local2lio_gop(fp, fd, 0, NULL, 0, -1, 0, 0, NULL)); check_bytes("copy a local file over data in the buffer: read", fd, 0, 4096, 'L');
+    pw(fd, 'C', 4096, 0); fclose_lio(fd); fd = fopen_lio("r"); check_bytes("   after a small write and close", fd, 4096, 1*MI, 'L'); fclose_lio(fd); fclose(fp); free(lb); }
+    free(big);
+    printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail);
+}
+
+//** --- 7. Stress. [256K small area][1.25M large area] x 8.  Each 4K slot in the small areas belongs to 1 small thread and each large area
+//** to 1 large thread, so nobody ever writes anybody else's bytes.  Owners check what they read against what they last wrote.
+#define ST_UNIT (1536*KI)
+#define ST_N 8
+#define ST_SMALL 3
+#define ST_BIG 3
+static char st_slot[ST_N][64], st_big[ST_N];
+static long st_bad, st_ops;
+static void st_check(const char *b, ex_off_t len, char c) { ex_off_t i; for (i=0; i<len; i++) if (b[i] != c) { __sync_fetch_and_add(&st_bad, 1); return; } }
+static void *st_small(void *arg)
+{
+    long me = (long)arg; unsigned r = me*77+1; char b[4096]; int u, sl; char c;
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
+        u = rand_r(&r) % ST_N; sl = (rand_r(&r) % 21)*ST_SMALL + me;
+        if (rand_r(&r) % 2) { c = 'a' + rand_r(&r)%26; memset(b, c, 4096); if (lio_write(sfd, b, 4096, u*ST_UNIT + sl*4096, NULL) == 4096) st_slot[u][sl] = c; else __sync_fetch_and_add(&st_bad, 1); }
+        else { if (lio_read(sfd, b, 4096, u*ST_UNIT + sl*4096, NULL) != 4096) __sync_fetch_and_add(&st_bad, 1); st_check(b, 4096, st_slot[u][sl]); }
+        __sync_fetch_and_add(&st_ops, 1);
+    }
+    return(NULL);
+}
+static void *st_large(void *arg)
+{
+    long me = (long)arg; unsigned r = me*99+5; char *b = malloc(ST_UNIT), s[4096]; int u; char c; ex_off_t len = 1280*KI, o;
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
+        u = rand_r(&r) % ST_N; if ((u % ST_BIG) != me) continue;
+        switch (rand_r(&r) % 3) {
+        case 0: c = 'A' + rand_r(&r)%26; memset(b, c, len); if (lio_write(sfd, b, len, u*ST_UNIT + 256*KI, NULL) == len) st_big[u] = c; else __sync_fetch_and_add(&st_bad, 1); break;
+        case 1: if (lio_read(sfd, b, len, u*ST_UNIT + 256*KI, NULL) != len) __sync_fetch_and_add(&st_bad, 1); st_check(b, len, st_big[u]); break;
+        default: o = (rand_r(&r) % 320)*4096; if (lio_read(sfd, s, 4096, u*ST_UNIT + 256*KI + o, NULL) != 4096) __sync_fetch_and_add(&st_bad, 1); st_check(s, 4096, st_big[u]);
+        }
+        __sync_fetch_and_add(&st_ops, 1);
+    }
+    free(b);
+    return(NULL);
+}
+static void stream_stress(int secs)
+{
+    pthread_t th[ST_SMALL+ST_BIG]; long i; int u, sl; char *b = malloc(ST_UNIT*ST_N); long bad_live, bad_end = 0; ex_off_t first;
+    fill('0', ST_UNIT*ST_N); memset(st_slot, '0', sizeof(st_slot)); memset(st_big, '0', sizeof(st_big));
+    sfd = fopen_lio("r+");
+    for (i=0; i<ST_SMALL; i++) pthread_create(&th[i], NULL, st_small, (void *)i);
+    for (i=0; i<ST_BIG; i++) pthread_create(&th[ST_SMALL+i], NULL, st_large, (void *)i);
+    sleep(secs); __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
+    for (i=0; i<ST_SMALL+ST_BIG; i++) pthread_join(th[i], NULL);
+    bad_live = st_bad;
+    printf("stream %s: ", sfd->fh->stream ? "on " : "off");
+    fclose_lio(sfd); sfd = fopen_lio("r");
+    if (lio_read(sfd, b, ST_UNIT*ST_N, 0, NULL) != ST_UNIT*ST_N) bad_end++;
+    for (u=0; u<ST_N; u++) { for (sl=0; sl<64; sl++) if (count_bad(b, u*ST_UNIT + sl*4096, u*ST_UNIT + (sl+1)*4096, st_slot[u][sl], &first)) bad_end++;
+        if (count_bad(b, u*ST_UNIT + 256*KI, (u+1)*ST_UNIT, st_big[u], &first)) bad_end++; }
+    fclose_lio(sfd);
+    printf("stress %ds ops=%ld  wrong reads while running=%ld  blocks wrong after close=%ld of %d\n", secs, st_ops, bad_live, bad_end, ST_N*65);
+    free(b);
+}
+
+//** Empty file: flush vs a write that's too big for the metadata
+static void flush_empty(int n)
+{
+    char *b = malloc(2*MI), *r = malloc(2*MI); int i, lost = 0, errs = 0; void *fe; pthread_t th; lio_fd_t *fd;
+    for (i=0; i<n; i++) {
+        memset(b, 'a' + i%26, 2*MI);
+        fd = fopen_lio("w+"); fclose_lio(fd); fd = fopen_lio("r+");   //** Now it's an empty file stored as metadata
+        gop_sync_exec(lio_truncate_gop(fd, 0));  //** and this flags it as modified
+        if (fd->fh->data_size != 0) errs++;
+        pthread_create(&th, NULL, flush_thread, fd);
+        usleep(random() % 3000);
+        if (lio_write(fd, b, 2*MI, 0, NULL) != 2*MI) errs++;
+        pthread_join(th, &fe); if ((long)fe != OP_STATE_SUCCESS) errs++;
+        if (fclose_lio(fd) != OP_STATE_SUCCESS) errs++;
+        fd = fopen_lio("r"); memset(r, 0, 2*MI); lio_read(fd, r, 2*MI, 0, NULL); fclose_lio(fd);
+        if (memcmp(r, b, 2*MI) != 0) lost++;
+    }
+    printf("empty file, 2 MiB write overlapping a flush: %d of %d LOST (errors=%d)\n", lost, n, errs);
+    free(b); free(r);
+}
+
+//** Reads racing truncates.  The reads can come up short or fail but they have to survive and not return anything but what was written
+static long tr_reads, tr_short, tr_bad;
+static void *tr_reader(void *arg)
+{
+    unsigned r = (long)arg; char b[4096]; int n, i;
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
+        n = lio_read(sfd, b, 4096, (rand_r(&r) % 2000)*4096LL, NULL);
+        if (n != 4096) __sync_fetch_and_add(&tr_short, 1);
+        else for (i=0; i<n; i++) if ((b[i] != 'A') && (b[i] != 0)) { __sync_fetch_and_add(&tr_bad, 1); break; }
+        __sync_fetch_and_add(&tr_reads, 1);
+    }
+    return(NULL);
+}
+static void trunc_read(int secs)
+{
+    pthread_t th[4]; long i, n = 0, wrong = 0; apr_time_t end; ex_off_t sz;
+    fill('A', 8*MI); sfd = fopen_lio("r+");
+    for (i=0; i<4; i++) pthread_create(&th[i], NULL, tr_reader, (void *)(i+1));
+    end = apr_time_now() + secs*1000000LL;
+    while (apr_time_now() < end) { sz = (n & 1) ? 8*MI : 2*MI + (random() % 1000)*1000; if (gop_sync_exec(lio_truncate_gop(sfd, sz)) != OP_STATE_SUCCESS) wrong++; if (lio_size(sfd) != sz) wrong++; n++; }
+    stop = 1; for (i=0; i<4; i++) pthread_join(th[i], NULL);
+    printf("stream %s reads vs truncates: truncates=%ld (wrong size or failed=%ld) reads=%ld short/failed=%ld bad data=%ld\n", sfd->fh->stream ? "on " : "off", n, wrong, tr_reads, tr_short, tr_bad);
+    fclose_lio(sfd);
+}
+
+//** --- 9. Failed writes.  The segment's write() and the OS's set attribute calls are wrapped so they can be told to fail
+#include <lio/os.h>
+#include <lio/segment.h>
+static volatile int fail_once = 0, soft_err = 0, fail_writes = 0, fail_attrs = 0, n_inj = 0;
+static void (*write_hook)(void) = NULL;
+static const lio_segment_vtable_t *real_vt = NULL;
+static lio_segment_vtable_t my_vt;
+static lio_os_set_multiple_attrs_fn_t real_sma; static lio_os_set_multiple_attrs_immediate_fn_t real_smai;
+static gop_op_generic_t *bad_write(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t *hints, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, int timeout)
+{
+    if (write_hook) { void (*f)(void) = write_hook; write_hook = NULL; f(); gop_op_generic_t *g = real_vt->write(seg, da, hints, n_iov, iov, buffer, boff, timeout); return(g); }
+    if (fail_writes || (fail_once > 0)) { if (fail_once > 0) fail_once--; n_inj++; return(gop_dummy(gop_failure_status)); }
+    return(real_vt->write(seg, da, hints, n_iov, iov, buffer, boff, timeout));
+}
+static gop_op_generic_t *bad_sma(lio_object_service_fn_t *os, lio_creds_t *c, os_fd_t *fd, char **k, void **v, int *vs, int n)
+{
+    if (fail_attrs) { n_inj++; return(gop_dummy(gop_failure_status)); }
+    return(real_sma(os, c, fd, k, v, vs, n));
+}
+static gop_op_generic_t *bad_smai(lio_object_service_fn_t *os, lio_creds_t *c, char *path, char **k, void **v, int *vs, int n)
+{
+    if (fail_attrs) { n_inj++; return(gop_dummy(gop_failure_status)); }
+    return(real_smai(os, c, path, k, v, vs, n));
+}
+static gop_op_generic_t *bad_inspect(lio_segment_t *seg, data_attr_t *da, tbx_log_fd_t *fd, int mode, ex_off_t buffer_size, lio_inspect_args_t *args, int timeout)
+{
+    gop_op_status_t st = gop_success_status;
+    if (soft_err && (mode == INSPECT_SOFT_ERRORS)) { st.error_code = 1; return(gop_dummy(st)); }
+    return(real_vt->inspect(seg, da, fd, mode, buffer_size, args, timeout));
+}
+static lio_fd_t *fopen_bad(const char *mode)   //** Opens the file so that its segment writes can be failed
+{
+    lio_fd_t *fd = fopen_lio(mode);
+    const lio_segment_vtable_t *vt = (const lio_segment_vtable_t *)fd->fh->seg->obj.vtable;
+    if (vt != &my_vt) { real_vt = vt; my_vt = *vt; my_vt.write = bad_write; my_vt.inspect = bad_inspect; fd->fh->seg->obj.vtable = (tbx_vtable_t *)&my_vt; }
+    return(fd);
+}
+static int wr(lio_fd_t *fd, char c, ex_off_t len, ex_off_t off) { char *b = malloc(len); memset(b, c, len); int n = lio_write(fd, b, len, off, NULL); free(b); return(n); }
+static int rd1(lio_fd_t *fd, ex_off_t len, ex_off_t off) { char *b = malloc(len); int n = lio_read(fd, b, len, off, NULL); free(b); return(n); }
+static int sync_lio(lio_fd_t *fd) { return(gop_sync_exec(lio_flush_gop(fd, 0, -1))); }
+#define OKST(e) ((e) == OP_STATE_SUCCESS)
+#define CLOSE_OK(what, fd) do { int _e = fclose_lio(fd); check(what, OKST(_e), "status=%d", _e); } while (0)
+static lio_fd_t *hfd;
+static void hook_small_write(void) { char b[4096]; lio_read(hfd, b, 4096, 1*MI, NULL); wr(hfd, 'S', 4096, 1*MI + 300*KI); fail_writes = 1; }
+static void rm_file() { gop_sync_exec(lio_remove_gop(t.lc, t.creds, t.path, NULL, 0)); }
+
+static void fail_stream()
+{
+    lio_fd_t *fd, *fd2; int e, n; lio_path_tuple_t t0 = t; char p2[1024]; char *hv = NULL; int hs;
+    fill('A', 8*MI); fd = fopen_bad("r+");
+    if (!fd->fh->stream) { printf("stream buffer is off\n"); fclose_lio(fd); return; }
+    printf("stream buffer is on\n");
+
+    wr(fd, 'B', 4096, 100*KI); fail_writes = 1; e = sync_lio(fd);
+    check("fsync when the buffer can't be written", !OKST(e), "status=%d", e);
+    check_bytes("   the data can still be read", fd, 100*KI, 4096, 'B');
+    e = sync_lio(fd); check("   a second fsync fails too", !OKST(e), "status=%d", e);
+    fail_writes = 0; e = sync_lio(fd); check("   fsync once it's working again", OKST(e), "status=%d", e);
+    CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   after reopening", fd, 100*KI, 4096, 'B'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); wr(fd, 'B', 4096, 100*KI); fail_writes = 1; sync_lio(fd); fail_writes = 0;
+    CLOSE_OK("failed fsync, then a close that works", fd); fd = fopen_lio("r"); check_bytes("   close saved it", fd, 100*KI, 4096, 'B'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); wr(fd, 'B', 4096, 8*MI); fail_writes = 1; e = fclose_lio(fd); fail_writes = 0;
+    check("close when the buffer can't be written", !OKST(e), "status=%d", e);
+    hs = -t.lc->max_attr; lio_getattr(t.lc, t.creds, t.path, NULL, "system.hard_errors", (void **)&hv, &hs);
+    check("   it's recorded in system.hard_errors", hv && (atoi(hv) > 0), "hard_errors=%s", hv ? hv : "(none)");
+    fd = fopen_lio("r"); check("   size doesn't count what was lost", lio_size(fd) == 8*MI, "size=%" PRId64, lio_size(fd)); check_bytes("   the rest is fine", fd, 0, 8*MI, 'A'); fclose_lio(fd); rm_file();
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); wr(fd, 'B', 4096, 0); fail_writes = 1; n = wr(fd, 'C', 4096, 4*MI);
+    check("small write that needs the buffer emptied", n < 0, "write=%d", n);
+    check_bytes("   the 1st write can still be read", fd, 0, 4096, 'B'); fail_writes = 0;
+    CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   1st write is there", fd, 0, 4096, 'B'); check_bytes("   the failed one isn't", fd, 4*MI, 4096, 'A'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); rd1(fd, 4096, 0); wr(fd, 'B', 4096, 0); fail_writes = 1; n = wr(fd, 'C', 4096, 100*KI);
+    check("small write that doesn't touch the dirty range", n < 0, "write=%d", n); fail_writes = 0;
+    CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   1st write is there", fd, 0, 4096, 'B'); check_bytes("   the failed one isn't", fd, 100*KI, 4096, 'A'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); wr(fd, 'B', 4096, 0); fail_writes = 1; n = wr(fd, 'B', 4096, 4096);
+    check("small write that fits in the buffer is still taken", n == 4096, "write=%d", n); fail_writes = 0;
+    CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   both writes are there", fd, 0, 8192, 'B'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); wr(fd, 'B', 4096, 1*MI); fail_writes = 1; n_inj = 0; n = wr(fd, 'C', 2*MI, 512*KI);
+    check("large write over dirty data", (n < 0) && (n_inj == 1), "write=%d segment writes tried=%d", n, n_inj); fail_writes = 0;
+    CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   the small write is there", fd, 1*MI, 4096, 'B'); check_bytes("   the large one isn't", fd, 2*MI, 4096, 'A'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); rd1(fd, 4096, 0); wr(fd, 'B', 4096, 100*KI); fail_writes = 1;
+    check_bytes("small read somewhere else", fd, 6*MI, 4096, 'A'); check_bytes("   large read somewhere else", fd, 4*MI, 2*MI, 'A');
+    check_bytes("   of the clean data right after it", fd, 104*KI, 1*MI, 'A');
+    n = rd1(fd, 1*MI, 102*KI); check("   partly over the unwritten data", n < 0, "read=%d", n);
+    n = rd1(fd, 2*MI, 0); check("   large read over it", n < 0, "read=%d", n);
+    check_bytes("   just the unwritten data", fd, 100*KI, 4096, 'B'); fail_writes = 0;
+    check_bytes("   partly over it once it's working", fd, 103*KI, 1*KI, 'B'); CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   after reopening", fd, 100*KI, 4096, 'B'); check_bytes("   and next to it", fd, 104*KI, 1*MI, 'A'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); wr(fd, 'B', 4096, 0); fail_writes = 1; e = gop_sync_exec(lio_truncate_gop(fd, 3*MI));
+    check("truncate", !OKST(e), "status=%d", e); check("   size is unchanged", lio_size(fd) == 8*MI, "size=%" PRId64, lio_size(fd)); fail_writes = 0;
+    e = gop_sync_exec(lio_truncate_gop(fd, 3*MI)); check("   truncate once it's working", OKST(e) && (lio_size(fd) == 3*MI), "status=%d size=%" PRId64, e, lio_size(fd));
+    CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   after reopening", fd, 0, 4096, 'B'); fclose_lio(fd);
+
+    fill('A', 8*MI); fd = fopen_bad("r+"); wr(fd, 'B', 4096, 0); fail_writes = 1; e = gop_sync_exec(lio_truncate_gop(fd, 500*KI));
+    check("truncate to a size kept in metadata", !OKST(e), "status=%d", e); check("   size is unchanged", lio_size(fd) == 8*MI, "size=%" PRId64, lio_size(fd)); check_bytes("   the data can still be read", fd, 0, 4096, 'B'); fail_writes = 0;
+    e = gop_sync_exec(lio_truncate_gop(fd, 500*KI)); check("   truncate once it's working", OKST(e) && (lio_size(fd) == 500*KI), "status=%d size=%" PRId64, e, lio_size(fd));
+    CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   after reopening", fd, 0, 4096, 'B'); check_bytes("   and past it", fd, 4096, 400*KI, 'A'); fclose_lio(fd);
+
+    //** A small write lands in the buffer, on top of old data, while a large write is running and then can't be written
+    fill('A', 8*MI); fd = fopen_bad("r+"); hfd = fd; write_hook = hook_small_write; n = wr(fd, 'C', 2*MI, 1*MI);
+    check("large write with a small one behind it that fails", n == 2*MI, "write=%d", n);
+    check_bytes("   no old data in front of it", fd, 1*MI, 300*KI, 'C'); check_bytes("   the small write", fd, 1*MI+300*KI, 4096, 'S'); check_bytes("   no old data behind it", fd, 1*MI+304*KI, 100*KI, 'C');
+    fail_writes = 0; CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   after reopening, in front", fd, 1*MI, 300*KI, 'C'); check_bytes("   the small write", fd, 1*MI+300*KI, 4096, 'S'); check_bytes("   behind", fd, 1*MI+304*KI, 2*MI-304*KI, 'C'); fclose_lio(fd);
+
+    snprintf(p2, sizeof(p2), "%s.2", t0.path);
+    fill('X', 8*MI); t.path = p2; fill('Y', 8*MI); t = t0;
+    fd = fopen_bad("r+"); wr(fd, 'B', 4096, 0); t.path = p2; fd2 = fopen_lio("r+"); t = t0; fail_writes = 1;
+    e = gop_sync_exec(lio_cp_lio2lio_gop(fd, fd2, 0, NULL, 0, 0, -1, LIO_COPY_INDIRECT, NULL)); check("copy from a file with unwritten data", !OKST(e), "status=%d", e);
+    { FILE *fp = tmpfile(); e = gop_sync_exec(lio_cp_lio2local_gop(fd, fp, 0, NULL, 0, -1, 0, NULL)); check("   to a local file", !OKST(e), "status=%d", e); fclose(fp); }
+    e = gop_sync_exec(lio_cp_lio2lio_gop(fd2, fd, 0, NULL, 0, 0, -1, LIO_COPY_INDIRECT, NULL)); check("copy to a file with unwritten data", !OKST(e), "status=%d", e);
+    { FILE *fp = tmpfile(); char *lb = malloc(2*MI); memset(lb, 'L', 2*MI); if (fwrite(lb, 1, 2*MI, fp) != 2*MI) printf("fwrite failed\n"); rewind(fp);
+      e = gop_sync_exec(lio_cp_local2lio_gop(fp, fd, 0, NULL, 0, -1, 0, 0, NULL)); check("   from a local file", !OKST(e), "status=%d", e); fclose(fp); free(lb); }
+    fail_writes = 0; fclose_lio(fd2); CLOSE_OK("   close", fd); fd = fopen_lio("r"); check_bytes("   the unwritten data made it", fd, 0, 4096, 'B'); check_bytes("   and nothing got copied on it", fd, 4096, 4*MI, 'X'); fclose_lio(fd);
+}
+
+static void fail_meta()
+{
+    lio_fd_t *fd; int e;
+    real_sma = t.lc->os->set_multiple_attrs; t.lc->os->set_multiple_attrs = bad_sma;
+    real_smai = t.lc->os->set_multiple_attrs_immediate; t.lc->os->set_multiple_attrs_immediate = bad_smai;
+    printf("small file kept in the metadata\n");
+
+    fill('A', 1000); fd = fopen_lio("r+"); wr(fd, 'B', 1000, 0);
+    check("data is in the metadata", fd->fh->data_size == 1000, "data_size=" XOT, fd->fh->data_size);
+    fail_attrs = 1; n_inj = 0; e = sync_lio(fd); check("fsync when the metadata can't be updated", !OKST(e) && n_inj, "status=%d updates failed=%d", e, n_inj); fail_attrs = 0;
+    CLOSE_OK("   close that works", fd); fd = fopen_lio("r"); check_bytes("   close saved it", fd, 0, 1000, 'B'); fclose_lio(fd);
+
+    fill('A', 1000); fd = fopen_lio("r+"); wr(fd, 'B', 1000, 0); fail_attrs = 1; sync_lio(fd); fail_attrs = 0; n_inj = 0; e = sync_lio(fd);
+    check("failed fsync, then one that works", OKST(e), "status=%d", e);
+    { lio_fd_t *fd2; char *v = NULL; int vs = -t.lc->max_attr; (void)fd2; lio_getattr(t.lc, t.creds, t.path, NULL, "system.exnode.data", (void **)&v, &vs); ex_off_t first; check("   it's on the server before closing", (vs == 1000) && v && (count_bad(v, 0, 1000, 'B', &first) == 0), "size=%d 1st byte='%c'", vs, v ? v[0] : '?'); }
+    CLOSE_OK("   close", fd);
+
+    fill('A', 1000); fd = fopen_lio("r+"); wr(fd, 'B', 1000, 0); fail_attrs = 1; e = fclose_lio(fd); fail_attrs = 0;
+    check("close when the metadata can't be updated", !OKST(e), "status=%d", e);
+
+    fill('A', 1000); fd = fopen_lio("r+"); wr(fd, 'B', 1000, 0); fail_attrs = 1; sync_lio(fd); e = fclose_lio(fd); fail_attrs = 0;
+    check("failed fsync and then a failed close", !OKST(e), "status=%d", e);
+
+    fill('A', 8*MI); fd = fopen_lio("r+"); wr(fd, 'B', 4*MI, 8*MI); fail_attrs = 1; e = fclose_lio(fd); fail_attrs = 0;
+    check("close of a large file, metadata can't be updated", !OKST(e), "status=%d", e);
+
+    fill('A', 1000); fd = fopen_lio("r+"); wr(fd, 'B', 1000, 0); e = sync_lio(fd); n_inj = 0; fail_attrs = 1; e = OKST(e) ? fclose_lio(fd) : -1; fail_attrs = 0;
+    check("nothing to do at close after a good fsync", OKST(e) && (n_inj == 0), "status=%d updates tried=%d", e, n_inj);
+
+    fill('A', 1000); fd = fopen_lio("r"); rd1(fd, 1000, 0); fail_attrs = 1; e = fclose_lio(fd); fail_attrs = 0; check("close of a file that was just read", OKST(e), "status=%d", e);
+    t.lc->os->set_multiple_attrs = real_sma; t.lc->os->set_multiple_attrs_immediate = real_smai;
+}
+
+//** Nothing injected here: the file is deleted by someone else while it's open
+static void fail_deleted()
+{
+    lio_fd_t *fd; int e, i; char c[1024];
+    for (i=0; i<2; i++) {
+        fill('A', (i == 0) ? 1000 : 8*MI); fd = fopen_lio("r+"); wr(fd, 'B', 1000, 0);
+        snprintf(c, sizeof(c), "ASAN_OPTIONS=detect_leaks=0 %s/lio_rm -c %s @:%s > /dev/null 2>&1", ht_env("HT_LIO_BIN", "."), ht_env("HT_CFG", "@@default"), t.path); if (system(c)) printf("  lio_rm failed\n");
+        e = sync_lio(fd); printf("  %s file deleted by another client: fsync status=%d", (i == 0) ? "small" : "large", e);
+        e = fclose_lio(fd); printf(" close status=%d (10=ok 20=failed)\n", e);
+    }
+}
+#define BREAK() do { n_inj = 0; if (how == 0) fail_attrs = 1; else fail_once = 1; } while (0)
+#define FIX() do { fail_attrs = 0; fail_once = 0; } while (0)
+static void same_A(const char *what, lio_fd_t *fd)   //** The file should be just like it was: 1000 bytes of A in the metadata
+{
+    char m[128]; snprintf(m, sizeof(m), "   %s", what);
+    check(m, (lio_size(fd) == 1000) && (fd->fh->data_size == 1000) && (fd->fh->in_flight == 0) && (fd->fh->adjust_tier_pending == 0), "size=%" PRId64 " data_size=" XOT " in_flight=%d pending=%d", lio_size(fd), fd->fh->data_size, fd->fh->in_flight, fd->fh->adjust_tier_pending);
+    check_bytes("   the data is unchanged", fd, 0, 1000, 'A');
+}
+static void fail_tier()
+{
+    lio_fd_t *fd, *fd2; int e, n, how; lio_path_tuple_t t0 = t; char p2[1024]; FILE *fp; char *lb = malloc(2*MI);
+    snprintf(p2, sizeof(p2), "%s.2", t0.path);
+    real_sma = t.lc->os->set_multiple_attrs; t.lc->os->set_multiple_attrs = bad_sma;
+    real_smai = t.lc->os->set_multiple_attrs_immediate; t.lc->os->set_multiple_attrs_immediate = bad_smai;
+    for (how=0; how<2; how++) {
+        printf("small file that has to move to the segment, %s fails\n", (how == 0) ? "the metadata update" : "the segment write");
+        fill('A', 1000); fd = fopen_bad("r+"); BREAK(); n = wr(fd, 'B', 2*MI, 0); FIX();
+        check("large write", (n < 0) && n_inj, "write=%d injected=%d", n, n_inj); same_A("file is as it was", fd);
+        n = wr(fd, 'B', 2*MI, 0); check("   write once it's working", n == 2*MI, "write=%d", n); CLOSE_OK("   close", fd);
+        fd = fopen_lio("r"); check("   size after reopening", lio_size(fd) == 2*MI, "size=%" PRId64, lio_size(fd)); check_bytes("   data", fd, 0, 2*MI, 'B'); fclose_lio(fd);
+
+        fill('A', 1000); fd = fopen_bad("r+"); BREAK(); n = wr(fd, 'B', 4096, 2*MI); FIX();
+        check("small write past the limit", (n < 0) && n_inj, "write=%d", n); same_A("file is as it was", fd); CLOSE_OK("   close", fd);
+        fd = fopen_lio("r"); same_A("after reopening", fd); fclose_lio(fd);
+
+        fill('A', 1000); fd = fopen_bad("r+"); BREAK(); e = gop_sync_exec(lio_truncate_gop(fd, 8*MI)); FIX();
+        check("growing truncate", !OKST(e) && n_inj, "status=%d", e); same_A("file is as it was", fd);
+        e = gop_sync_exec(lio_truncate_gop(fd, 8*MI)); check("   truncate once it's working", OKST(e) && (lio_size(fd) == 8*MI), "status=%d size=%" PRId64, e, lio_size(fd)); CLOSE_OK("   close", fd);
+        fd = fopen_lio("r"); check_bytes("   data", fd, 0, 1000, 'A'); check_bytes("   and zeros past it", fd, 1000, 1*MI, 0); fclose_lio(fd);
+
+        fill('A', 500*KI); fd = fopen_bad("r+"); BREAK(); n = wr(fd, 'B', 4096, 2*MI); FIX(); check("failed move, shrink it, then one that works", n < 0, "write=%d", n);
+        gop_sync_exec(lio_truncate_gop(fd, 1000)); n = wr(fd, 'B', 4096, 2*MI); check("   write", n == 4096, "write=%d", n);
+        check_bytes("   the start", fd, 0, 1000, 'A'); check_bytes("   nothing left over from the failed move", fd, 1000, 2*MI-1000, 0); check_bytes("   the write", fd, 2*MI, 4096, 'B'); CLOSE_OK("   close", fd);
+        fd = fopen_lio("r"); check_bytes("   the hole after reopening", fd, 1000, 2*MI-1000, 0); fclose_lio(fd);
+
+        t.path = p2; fill('Y', 8*MI); t = t0; fill('A', 1000); fd = fopen_bad("r+"); t.path = p2; fd2 = fopen_lio("r"); t = t0; BREAK();
+        e = gop_sync_exec(lio_cp_lio2lio_gop(fd2, fd, 0, NULL, 0, 0, -1, LIO_COPY_INDIRECT, NULL)); FIX();
+        check("copy a large file to it", !OKST(e) && n_inj, "status=%d", e); same_A("file is as it was", fd); fclose_lio(fd2); CLOSE_OK("   close", fd);
+
+        t.path = p2; fill('Y', 900*KI); t = t0; fill('A', 1000); fd = fopen_bad("r+"); t.path = p2; fd2 = fopen_lio("r"); t = t0; BREAK();
+        e = gop_sync_exec(lio_cp_lio2lio_gop(fd2, fd, 0, NULL, 0, 500*KI, -1, LIO_COPY_INDIRECT, NULL)); FIX();
+        check("copy a small file onto its end", !OKST(e) && n_inj, "status=%d", e); same_A("file is as it was", fd); fclose_lio(fd2); CLOSE_OK("   close", fd);
+
+        memset(lb, 'L', 2*MI); fp = tmpfile(); if (fwrite(lb, 1, 2*MI, fp) != 2*MI) printf("fwrite failed\n"); rewind(fp);
+        fill('A', 1000); fd = fopen_bad("r+"); BREAK(); e = gop_sync_exec(lio_cp_local2lio_gop(fp, fd, 0, NULL, 0, -1, 0, 0, NULL)); FIX();
+        check("copy a large local file to it", !OKST(e) && n_inj, "status=%d", e); same_A("file is as it was", fd); CLOSE_OK("   close", fd); fclose(fp);
+
+        fp = popen("head -c 2097152 /dev/zero | tr '\\0' L", "r");   //** With a pipe the size isn't known up front
+        fill('A', 1000); fd = fopen_bad("r+"); BREAK(); e = gop_sync_exec(lio_cp_local2lio_gop(fp, fd, 0, NULL, 0, -1, 0, 0, NULL)); FIX();
+        check("copy a pipe to it", !OKST(e) && n_inj, "status=%d", e); same_A("file is as it was", fd); CLOSE_OK("   close", fd); pclose(fp);
+    }
+
+    printf("large file that has to move to the metadata\n");
+    memset(lb, 'L', 2*MI); fp = tmpfile(); if (fwrite(lb, 1, 1000, fp) != 1000) printf("fwrite failed\n"); rewind(fp);
+    fill('A', 8*MI); fd = fopen_bad("r+"); n_inj = 0; fail_attrs = 1; e = gop_sync_exec(lio_cp_local2lio_gop(fp, fd, 0, NULL, 0, -1, 1, 0, NULL)); fail_attrs = 0;
+    check("copy a small local file over it", !OKST(e) && n_inj, "status=%d", e); check("   size is unchanged", lio_size(fd) == 8*MI, "size=%" PRId64, lio_size(fd)); check_bytes("   the data is unchanged", fd, 0, 8*MI, 'A');
+    rewind(fp); e = gop_sync_exec(lio_cp_local2lio_gop(fp, fd, 0, NULL, 0, -1, 1, 0, NULL)); check("   copy once it's working", OKST(e), "status=%d", e); CLOSE_OK("   close", fd); fclose(fp);
+    fd = fopen_lio("r"); check("   size after reopening", lio_size(fd) == 1000, "size=%" PRId64, lio_size(fd)); check_bytes("   data", fd, 0, 1000, 'L'); fclose_lio(fd);
+
+    printf("moving to the segment when it has a soft error, which doesn't keep anything from being stored\n");
+    fill('A', 1000); fd = fopen_bad("r+"); soft_err = 1; n = wr(fd, 'B', 2*MI, 0); check("large write", n == 2*MI, "write=%d", n); check_bytes("   read it back", fd, 0, 2*MI, 'B'); soft_err = 0; CLOSE_OK("   close", fd);
+    fd = fopen_lio("r"); check_bytes("   after reopening", fd, 0, 2*MI, 'B'); fclose_lio(fd); rm_file();
+    t.lc->os->set_multiple_attrs = real_sma; t.lc->os->set_multiple_attrs_immediate = real_smai; free(lb);
+}
+//** --- The lio_fs_copy_* routines.  They set the exec bit after the copy and right before closing the destination, so that's where the updates are
+//** told to start failing.  That breaks the close and nothing else.
+#include <lio/fs.h>
+static int break_close = 0, n_hook = 0;
+static lio_os_object_exec_modify_fn_t real_xm;
+static gop_op_generic_t *bad_xm(lio_object_service_fn_t *os, lio_creds_t *c, char *path, int type) { n_hook++; if (break_close) fail_attrs = 1; return(real_xm(os, c, path, type)); }
+static void fail_copy()
+{
+    ex_off_t sizes[2] = { 1000, 8*MI }; int i, brk, e; lio_fs_t *fs; lio_fd_t *fd; lio_path_tuple_t t0 = t; char p2[1024], m[128], local[4200]; FILE *fp; char *b = malloc(8*MI);
+    snprintf(p2, sizeof(p2), "%s.2", t0.path); snprintf(local, sizeof(local), "%s/copy_src.dat", ht_env("HT_WORK", "."));
+    real_sma = t.lc->os->set_multiple_attrs; t.lc->os->set_multiple_attrs = bad_sma;
+    real_smai = t.lc->os->set_multiple_attrs_immediate; t.lc->os->set_multiple_attrs_immediate = bad_smai;
+    real_xm = t.lc->os->exec_modify; t.lc->os->exec_modify = bad_xm;
+    fs = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid());
+    printf("lio_fs_copy_*\n");
+    for (i=0; i<2; i++) for (brk=0; brk<2; brk++) {
+        const char *sz = i ? "8M" : "1000 byte", *how = brk ? "close fails" : "nothing fails";
+        fp = fopen(local, "w"); memset(b, 'L', sizes[i]); if (fwrite(b, 1, sizes[i], fp) != (size_t)sizes[i]) printf("fwrite failed\n"); fclose(fp);
+        rm_file(); break_close = brk; n_inj = n_hook = 0;
+        e = lio_fs_copy_local2lio(fs, NULL, local, t.path, 0, NULL, 0, -1, 1, 0, NULL); fail_attrs = break_close = 0;
+        snprintf(m, sizeof(m), "local2lio %s, %s", sz, how); check(m, brk ? ((e < 0) && n_inj) : (e == 0), "returned %d hook=%d injected=%d", e, n_hook, n_inj);
+        if (!brk) { fd = fopen_lio("r"); check("   size", lio_size(fd) == sizes[i], "size=%" PRId64, lio_size(fd)); check_bytes("   data", fd, 0, sizes[i], 'L'); fclose_lio(fd); }
+
+        t.path = p2; fill('S', sizes[i]); t = t0; rm_file(); break_close = brk; n_inj = n_hook = 0;
+        e = lio_fs_copy_lio2lio(fs, NULL, p2, t.path, 0, NULL, 0, -1, LIO_COPY_INDIRECT, NULL); fail_attrs = break_close = 0;
+        snprintf(m, sizeof(m), "lio2lio %s, %s", sz, how); check(m, brk ? ((e < 0) && n_inj) : (e == 0), "returned %d hook=%d injected=%d", e, n_hook, n_inj);
+        if (!brk) { fd = fopen_lio("r"); check("   size", lio_size(fd) == sizes[i], "size=%" PRId64, lio_size(fd)); check_bytes("   data", fd, 0, sizes[i], 'S'); fclose_lio(fd); }
+    }
+    unlink(local); rm_file(); t.path = p2; rm_file(); t = t0; free(b);
+    lio_fs_destroy(fs);
+    t.lc->os->set_multiple_attrs = real_sma; t.lc->os->set_multiple_attrs_immediate = real_smai; t.lc->os->exec_modify = real_xm;
+}
+//** --- 1 truncate while n threads keep doing I/O.  How long does it take to get its turn?
+static apr_time_t io_max[64]; static long io_cnt[64]; static int io_read = 0;
+static void *steady_io(void *arg)
+{
+    long me = (long)arg; char *b = malloc(256*KI); unsigned s = me + 1; apr_time_t t0; int n;
+    memset(b, 'w', 256*KI);
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
+        ex_off_t off = 1*MI + (rand_r(&s) % 12)*256*KI;
+        t0 = apr_time_now();
+        n = io_read ? (lio_read(sfd, b, 256*KI, off, NULL), 256*KI) : lio_write(sfd, b, 256*KI, off, NULL);
+        t0 = apr_time_now() - t0; if (t0 > io_max[me]) io_max[me] = t0;
+        if (n != 256*KI) __sync_fetch_and_add(&n_iobad, 1);
+        if (io_read && getenv("NOSPIN") && (lio_size(sfd) < 1*MI)) usleep(500);
+        io_cnt[me]++;
+    }
+    free(b); return(NULL);
+}
+static volatile int tr_done = 0; static int tr_err = 0;
+static void *one_trunc(void *arg) { tr_err = gop_sync_exec(lio_truncate_gop(sfd, 100000)); tr_done = 1; return(arg); }
+static void starve(int n, int secs)
+{
+    pthread_t th[64], tt; long i, tot = 0; apr_time_t t0, mx = 0; int got;
+    for (io_read=0; io_read<2; io_read++) {
+        stop = 0; tr_done = 0; n_iobad = 0; tot = 0; mx = 0; memset(io_max, 0, sizeof(io_max)); memset(io_cnt, 0, sizeof(io_cnt));
+        fill('A', 4*MI); sfd = fopen_lio("r+");
+        for (i=0; i<n; i++) pthread_create(&th[i], NULL, steady_io, (void *)i);
+        sleep(2); { apr_time_t m0 = 0; for (i=0; i<n; i++) if (io_max[i] > m0) m0 = io_max[i]; printf("   longest op before the truncate starts %.2fs\n", m0/1000000.0); }
+        t0 = apr_time_now(); pthread_create(&tt, NULL, one_trunc, NULL);
+        while (!tr_done && (apr_time_now() - t0 < secs*1000000LL)) usleep(1000);
+        t0 = apr_time_now() - t0; got = tr_done;
+        sleep(1); __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
+        for (i=0; i<n; i++) { pthread_join(th[i], NULL); tot += io_cnt[i]; if (io_max[i] > mx) mx = io_max[i]; }
+        pthread_join(tt, NULL);
+        printf("%2d threads %s: truncate %s %.2fs (status=%d)   ops=%ld failed=%ld longest=%.2fs\n", n, io_read ? "reading" : "writing", got ? "took" : "NOT DONE after", t0/1000000.0, tr_err, tot, n_iobad, mx/1000000.0);
+        fclose_lio(sfd);
+    }
+}
+//** --- Copies, writes, reads, and truncates all at once on the same file.  Everyone should be able to finish.
+static char cs_local[4200];
+static long cs_n[4];
+static void *cs_thread(void *arg)
+{
+    long me = (long)arg; int kind = me % 4; unsigned s = me + 1; char *b = malloc(256*KI); FILE *fp; memset(b, 'w', 256*KI);
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
+        if (kind == 0) lio_write(sfd, b, 256*KI, 1*MI + (rand_r(&s) % 12)*256*KI, NULL);
+        else if (kind == 1) lio_read(sfd, b, 256*KI, (rand_r(&s) % 12)*256*KI, NULL);
+        else if (kind == 2) gop_sync_exec(lio_truncate_gop(sfd, 100000));
+        else { fp = fopen(cs_local, "r"); gop_sync_exec(lio_cp_local2lio_gop(fp, sfd, 0, NULL, 0, -1, 0, 0, NULL)); fclose(fp); }
+        __sync_fetch_and_add(&cs_n[kind], 1);
+    }
+    free(b); return(NULL);
+}
+static void copy_stress(int secs)
+{
+    pthread_t th[16]; long i; int s, nstuck = 16; char *b = malloc(2*MI); FILE *fp; snprintf(cs_local, sizeof(cs_local), "%s/copystress.dat", ht_env("HT_WORK", ".")); fp = fopen(cs_local, "w");
+    memset(b, 'L', 2*MI); if (fwrite(b, 1, 2*MI, fp) != 2*MI) printf("fwrite failed\n"); fclose(fp);
+    fill('A', 4*MI); sfd = fopen_lio("r+");
+    for (i=0; i<16; i++) pthread_create(&th[i], NULL, cs_thread, (void *)i);
+    sleep(secs); __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
+    for (s=0; (s<40) && nstuck; s++) { sleep(1); nstuck = 0; for (i=0; i<16; i++) { if (th[i] && pthread_tryjoin_np(th[i], NULL) == 0) th[i] = 0; if (th[i]) nstuck++; } }
+    printf("copy stress: writes=%ld reads=%ld truncates=%ld copies=%ld threads stuck=%d in_flight=%d pending=%d\n", cs_n[0], cs_n[1], cs_n[2], cs_n[3], nstuck, sfd->fh->in_flight, sfd->fh->adjust_tier_pending); fflush(stdout);
+    unlink(cs_local); if (nstuck) _exit(3);
+    fclose_lio(sfd); free(b);
+}
+//** --- Reads racing a truncate.  The file's all A's, so anything a read says it returned has to be an A (or a 0 past the end).
+//** The buffer is filled with Z's first so a Z is something the read claimed to return but never touched.
+static long tz_n, tz_z, tz_other, tz_short, tz_err; static volatile int tz_gate = 0;
+static void *tz_read(void *arg)
+{
+    unsigned s = (long)arg; char *b = malloc(256*KI); ex_off_t off; int n, i, bz, bo;
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
+        memset(b, 'Z', 256*KI); off = (rand_r(&s) % 16)*256*KI;
+        n = lio_read(sfd, b, 256*KI, off, NULL);
+        for (i=0, bz=0, bo=0; i<n; i++) { if (b[i] == 'Z') bz++; else if ((b[i] != 'A') && b[i]) bo++; }
+        __sync_fetch_and_add(&tz_n, 1); if (bz) __sync_fetch_and_add(&tz_z, 1); if (bo) __sync_fetch_and_add(&tz_other, 1);
+        if (n < 0) __sync_fetch_and_add(&tz_err, 1); else if (n < 256*KI) __sync_fetch_and_add(&tz_short, 1);
+    }
+    free(b); return(NULL);
+}
+static void trunc_garbage(int nt)
+{
+    pthread_t th[64]; long i; int r, e = 0; apr_time_t t0, tt = 0;
+    for (r=0; r<60; r++) {
+        fill('A', 4*MI); sfd = fopen_lio("r+"); stop = 0;
+        for (i=0; i<nt; i++) pthread_create(&th[i], NULL, tz_read, (void *)(i + r*100));
+        usleep(100000); t0 = apr_time_now(); if (!OKST(gop_sync_exec(lio_truncate_gop(sfd, 100000)))) e++; tt += apr_time_now() - t0;
+        usleep(20000); __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
+        for (i=0; i<nt; i++) pthread_join(th[i], NULL);
+        fclose_lio(sfd);
+    }
+    printf("%d reads racing 60 truncates (%d threads, truncate avg %.0f ms, failed %d): returned untouched buffer=%ld wrong data=%ld errors=%ld\n", (int)tz_n, nt, tt/60000.0, e, tz_z, tz_other, tz_err);
+}
+//** --- Appends racing a truncate.  Readers keep the truncate waiting a bit.  An append that lands at the old end puts the file right back to its old size.
+static lio_fd_t *afd; static long at_n;
+static void *at_append(void *arg) { char b[4096]; memset(b, 'a', sizeof(b)); (void)arg; while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) { if (lio_write(afd, b, 4096, 0, NULL) == 4096) __sync_fetch_and_add(&at_n, 1); usleep(200); } return(NULL); }
+static void append_trunc(int nt)
+{
+    pthread_t a[4], r[16]; long i, j, undone = 0; ex_off_t sz; int e = 0;
+    for (j=0; j<40; j++) {
+        fill('A', 8*MI); sfd = fopen_lio("r+"); afd = fopen_lio("a+"); stop = 0;
+        for (i=0; i<nt; i++) pthread_create(&r[i], NULL, tz_read, (void *)(i + j*100));
+        for (i=0; i<4; i++) pthread_create(&a[i], NULL, at_append, NULL);
+        usleep(50000); if (!OKST(gop_sync_exec(lio_truncate_gop(sfd, 100000)))) e++;
+        usleep(20000); __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
+        for (i=0; i<nt; i++) pthread_join(r[i], NULL);
+        for (i=0; i<4; i++) pthread_join(a[i], NULL);
+        sz = lio_size(sfd); if (sz > 4*MI) undone++;
+        fclose_lio(afd); fclose_lio(sfd);
+    }
+    printf("%ld appends racing 40 truncates (%d readers, failed %d): truncates undone by an append=%ld\n", at_n, nt, e, undone);
+}
+//** --- Appends and truncates that fail have to give up their turn or everything behind them hangs
+#include <signal.h>
+static void hung(int sig) { (void)sig; printf("HUNG\nRESULT: FAIL (hung)\n"); fflush(stdout); _exit(3); }
+static void *ap_one(void *arg) { long n = wr((lio_fd_t *)arg, 'q', 2*MI, 0); return((void *)n); }
+static void append_fail()
+{
+    lio_fd_t *fd, *rw; int e, n, how; ex_off_t sz; pthread_t th[8]; long i; void *v; int good;
+    signal(SIGALRM, hung); alarm(120);
+    real_sma = t.lc->os->set_multiple_attrs; t.lc->os->set_multiple_attrs = bad_sma;
+    real_smai = t.lc->os->set_multiple_attrs_immediate; t.lc->os->set_multiple_attrs_immediate = bad_smai;
+    fill('A', 8*MI); fd = fopen_bad("a"); fail_writes = 1; n_inj = 0; n = wr(fd, 'B', 2*MI, 0); fail_writes = 0;
+    check("append in the segment that fails", (n < 0) && n_inj, "write=%d", n);
+    sz = lio_size(fd); n = wr(fd, 'C', 2*MI, 0); check("   the next one", (n == 2*MI) && (lio_size(fd) == sz+2*MI), "write=%d size=" XOT, n, lio_size(fd));
+    e = gop_sync_exec(lio_truncate_gop(fd, 8*MI)); check("   truncate", OKST(e) && (lio_size(fd) == 8*MI), "status=%d", e);
+    n = wr(fd, 'D', 4096, 0); check("   another", (n == 4096) && (lio_size(fd) == 8*MI+4096), "write=%d", n); CLOSE_OK("   close", fd);
+    fd = fopen_lio("r"); check_bytes("   start of the file", fd, 0, 8*MI, 'A'); check_bytes("   the append", fd, 8*MI, 4096, 'D'); fclose_lio(fd); rm_file();
+
+    fill('A', 8*MI); fd = fopen_bad("a"); fail_writes = 1; for (i=0; i<8; i++) pthread_create(&th[i], NULL, ap_one, fd);
+    for (i=0, good=0; i<8; i++) { pthread_join(th[i], &v); if ((long)v < 0) good++; } fail_writes = 0; check("8 at once that all fail", good == 8, "failed=%d", good);
+    for (i=0; i<8; i++) pthread_create(&th[i], NULL, ap_one, fd); for (i=0, good=0; i<8; i++) { pthread_join(th[i], &v); if ((long)v == 2*MI) good++; } check("   then 8 that don't", good == 8, "worked=%d", good); fclose_lio(fd); rm_file();
+
+    for (how=0; how<2; how++) {
+        fill('A', 1000); fd = fopen_bad("a"); BREAK(); n = wr(fd, 'B', 2*MI, 0); FIX(); check("append that has to move the file to the segment and can't", (n < 0) && n_inj && (lio_size(fd) == 1000), "write=%d size=" XOT, n, lio_size(fd));
+        n = wr(fd, 'C', 2*MI, 0); check("   the next one", (n == 2*MI) && (lio_size(fd) == 2*MI+1000), "write=%d", n); CLOSE_OK("   close", fd);
+        fd = fopen_lio("r"); check_bytes("   start of the file", fd, 0, 1000, 'A'); check_bytes("   the append", fd, 1000, 2*MI, 'C'); fclose_lio(fd); rm_file();
+
+        fill('A', 1000); fd = fopen_bad("a"); rw = fopen_lio("r+"); BREAK(); e = gop_sync_exec(lio_truncate_gop(rw, 8*MI)); FIX(); check("growing truncate that fails", !OKST(e) && n_inj, "status=%d", e);
+        n = wr(fd, 'C', 4096, 0); check("   append after it", (n == 4096) && (lio_size(fd) == 5096), "write=%d size=" XOT, n, lio_size(fd));
+        e = gop_sync_exec(lio_truncate_gop(rw, 8*MI)); check("   truncate that works", OKST(e) && (lio_size(fd) == 8*MI), "status=%d", e); n = wr(fd, 'D', 4096, 0); check("   append after it", (n == 4096) && (lio_size(fd) == 8*MI+4096), "write=%d", n); fclose_lio(rw); fclose_lio(fd); rm_file();
+    }
+    fill('A', 8*MI); fd = fopen_bad("a");
+    if (fd->fh->stream) {
+        n = wr(fd, 'B', 4096, 0); fail_writes = 1; e = gop_sync_exec(lio_truncate_gop(fd, 4*MI)); check("truncate that can't flush the stream", (n == 4096) && !OKST(e), "write=%d status=%d", n, e);
+        fail_writes = 0; n = wr(fd, 'C', 4096, 0); check("   append after it goes after what's in the stream", (n == 4096) && (lio_size(fd) == 8*MI+8192), "write=%d size=" XOT, n, lio_size(fd));
+        e = gop_sync_exec(lio_truncate_gop(fd, 4*MI)); n = wr(fd, 'D', 4096, 0); check("   truncate that works and then an append", OKST(e) && (n == 4096) && (lio_size(fd) == 4*MI+4096), "status=%d write=%d size=" XOT, e, n, lio_size(fd));
+    }
+    fclose_lio(fd); rm_file(); alarm(0);
+    printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail);
+}
+//** --- Reads past the end of data kept in the metadata.  lio_read_ex doesn't check the size, so this is just what a read that lost the race does
+static void past_end()
+{
+    lio_fd_t *fd; char *b = malloc(64*KI), *v; tbx_tbuf_t tb; ex_tbx_iovec_t iov[2]; struct iovec vec[3]; ex_off_t f; int e, w;
+    fill('A', 10000);
+    for (w=0; w<2; w++) {
+        fd = fopen_lio("r+"); if (w) lio_wq_enable(fd, 64);
+        check(w ? "data is in the metadata (WQ)" : "data is in the metadata", fd->fh->data_size == 10000, "data_size=" XOT, fd->fh->data_size);
+#define RD(o, l) memset(b, 'Z', 64*KI); tbx_tbuf_single(&tb, l, b); ex_iovec_single(&iov[0], o, l); e = gop_sync_exec(lio_read_ex_gop(fd, 1, iov, &tb, 0, NULL))
+        RD(0, 10000); check("   all of it", OKST(e) && !count_bad(b, 0, 10000, 'A', &f) && !count_bad(b, 10000, 64*KI, 'Z', &f), "status=%d", e);
+        RD(5000, 5000); check("   up to the end", OKST(e) && !count_bad(b, 0, 5000, 'A', &f) && !count_bad(b, 5000, 64*KI, 'Z', &f), "status=%d", e);
+        RD(8000, 8192); check("   over the end", OKST(e) && !count_bad(b, 0, 2000, 'A', &f) && !count_bad(b, 2000, 8192, 0, &f) && !count_bad(b, 8192, 64*KI, 'Z', &f), "status=%d", e);
+        RD(10000, 4096); check("   at the end", OKST(e) && !count_bad(b, 0, 4096, 0, &f) && !count_bad(b, 4096, 64*KI, 'Z', &f), "status=%d", e);
+        RD(1*MI, 4096); check("   way past the end", OKST(e) && !count_bad(b, 0, 4096, 0, &f) && !count_bad(b, 4096, 64*KI, 'Z', &f), "status=%d", e);
+        memset(b, 'Z', 64*KI); tbx_tbuf_single(&tb, 4096, b); ex_iovec_single(&iov[0], 9000, 8192); e = w ? OP_STATE_SUCCESS : gop_sync_exec(lio_read_ex_gop(fd, 1, iov, &tb, 0, NULL));   //** Range is bigger than the buffer like a readahead
+        check("   buffer smaller than the range", OKST(e) && (w || (!count_bad(b, 0, 1000, 'A', &f) && !count_bad(b, 1000, 4096, 0, &f))) && !count_bad(b, 4096, 64*KI, 'Z', &f), "status=%d", e);
+        memset(b, 'Z', 64*KI); tbx_tbuf_single(&tb, 8192, b); ex_iovec_single(&iov[0], 9000, 4096); ex_iovec_single(&iov[1], 0, 4096); e = gop_sync_exec(lio_read_ex_gop(fd, 2, iov, &tb, 0, NULL));
+        check("   2 ranges, over the end then the start", OKST(e) && !count_bad(b, 0, 1000, 'A', &f) && !count_bad(b, 1000, 4096, 0, &f) && !count_bad(b, 4096, 8192, 'A', &f) && !count_bad(b, 8192, 64*KI, 'Z', &f), "status=%d", e);
+        v = malloc(6000); memset(v, 'Z', 6000); vec[0].iov_base = v; vec[0].iov_len = 1500; vec[1].iov_base = v+1500; vec[1].iov_len = 2500; vec[2].iov_base = v+4000; vec[2].iov_len = 2000;
+        e = lio_readv(fd, vec, 3, 6000, 8000, NULL); check("   readv over the end", (e == 2000) && !count_bad(v, 0, 2000, 'A', &f) && !count_bad(v, 2000, 6000, 'Z', &f), "returned %d", e); free(v);
+        fclose_lio(fd);
+    }
+    fd = fopen_lio("w+"); RD(0, 4096); check("empty file", OKST(e) && !count_bad(b, 0, 4096, 0, &f), "status=%d data_size=" XOT, e, fd->fh->data_size); fclose_lio(fd); free(b);
+    printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail);
+}
+static void fail_test() { fail_stream(); fail_meta(); fail_tier(); printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail); }
+
+int main(int argc, char **argv)
+{
+    char *mode; int n;
+    lio_init(&argc, &argv);
+    if (argc < 3) { fprintf(stderr, "usage: race_test LIO_COMMON_OPTIONS path mode [n]\n"); return(1); }
+    t = lio_path_resolve(lio_gc->auto_translate, argv[1]);
+    mode = argv[2];
+    n = (argc > 3) ? atoi(argv[3]) : 0;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    srandom(getpid());
+    if (!strcmp(mode, "flush")) { flush_test(n ? n : 50, 0); flush_test(n ? n : 50, 1); wait_us = 100000; flush_test(n ? n : 50, 1); }
+    else if (!strcmp(mode, "stream")) { stream_seq(); stream_conc(n ? n : 10); }
+    else if (!strcmp(mode, "paths")) stream_paths();
+    else if (!strcmp(mode, "stress")) stream_stress(n ? n : 20);
+    else if (!strcmp(mode, "flushempty")) flush_empty(n ? n : 20);
+    else if (!strcmp(mode, "truncread")) trunc_read(n ? n : 15);
+    else if (!strcmp(mode, "wqmode")) wq_mode();
+    else if (!strcmp(mode, "wqclose")) wq_close(20, n);
+    else if (!strcmp(mode, "wqboff")) wq_boff();
+    else if (!strcmp(mode, "append")) { append_test(1); append_test(n ? n : 4); }
+    else if (!strcmp(mode, "trunc")) trunc_test(20, n ? n : 8);
+    else if (!strcmp(mode, "fail")) fail_test();
+    else if (!strcmp(mode, "tierfail")) { fail_tier(); printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail); }
+    else if (!strcmp(mode, "copyfail")) { fail_copy(); printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail); }
+    else if (!strcmp(mode, "starve")) starve(n ? n : 8, 45);
+    else if (!strcmp(mode, "copystress")) copy_stress(n ? n : 20);
+    else if (!strcmp(mode, "truncz")) trunc_garbage(n ? n : 4);
+    else if (!strcmp(mode, "apptrunc")) append_trunc(n ? n : 4);
+    else if (!strcmp(mode, "pastend")) past_end();
+    else if (!strcmp(mode, "appfail")) append_fail();
+    else if (!strcmp(mode, "deleted")) fail_deleted();
+    else printf("bad mode\n");
+    lio_path_release(&t);
+    lio_shutdown();
+    return(0);
+}

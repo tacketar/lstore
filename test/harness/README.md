@@ -1,0 +1,357 @@
+# LStore test harness
+
+These are the tests used while fixing bugs in LIO, the FUSE mounts, the LD_PRELOAD stdio wrapper and the server's
+object service. There are C programs that use the LIO API, Python programs that do plain POSIX calls on a FUSE mount,
+and scripts that set up, run and clean up after them. There are also two long regression runs.
+
+Unlike the unit tests in `test/`, almost all of these need a working LStore system: a LIO config, a server and two
+directories to work in. The exceptions are `osl` and `lkw` (through `osl.sh`), which run the server's object service
+code inside the test process against a local directory.
+
+Every test prints `RESULT: PASS (0 wrong of N)` or `RESULT: FAIL (...)` at the end, with a `WRONG` line for each
+failed check. The scripts print one summary line per run, plus the first few `WRONG` lines. They also show any
+AddressSanitizer error, since LStore is normally built with `ENABLE_ASAN` for testing.
+
+## Quick start
+
+```
+cd test/harness
+./build.sh                  # Builds the C programs into build/harness/bin
+./server.sh start           # Only if you're testing server changes and the port is free.  See "The server"
+HT_SERVER_LOG=$PWD/../../build/harness/out/lio_server.out ./run_links.sh    # About 1 hour 50 minutes
+./run_io.sh                 # About 1 hour 5 minutes
+./clean.sh                  # Only needed if something crashed or was interrupted
+./server.sh stop
+```
+
+Single tests are quicker, for example:
+
+```
+./hl_test.sh normal rename                 # One hl_test mode in the normal area
+./fuse_posix.sh fdops low encrypted        # One POSIX test on a low-level FUSE mount
+./osl.sh osl sharet 15 16                  # Object service lock timeouts, in-process, no server needed
+```
+
+## Settings
+
+Everything that depends on where you run comes from `env.sh`, which every script sources. Override any setting in the
+environment, or put the settings in `test/harness/local.sh`, which `env.sh` reads first and git ignores.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `HT_BUILD` | `<tree>/build` | The CMake build being tested. The tests use its libraries, `lio_*` tools and `lio_fuse` |
+| `HT_LIO_BIN` | `$HT_BUILD/src/lio` | Where the `lio_*` tools, `lio_fuse` and `liblio` are |
+| `HT_WORK` | `$HT_BUILD/harness` | Test programs, outputs, logs, mounts and saved libraries. Never in the source tree |
+| `HT_CFG` | `@@dev2` | The LIO config every test uses (`-c`) |
+| `HT_NORMAL` | `/alan/normal` | LStore directory the tests work in |
+| `HT_ENCRYPTED` | `/alan/encrypted` | A second LStore directory, set up with encryption, for the tests that run in both |
+| `HT_TAG` | `$USER` | Added to the name of everything the tests make, so people don't collide |
+| `HT_WRAP_PREFIX` | `/lio/lfs` | Where the LD_PRELOAD wrapper shows LStore |
+| `HT_FUSERMOUNT` | the setuid `fusermount3` | Needed to unmount. An unprivileged one earlier in `PATH` won't work |
+| `HT_SERVER_CMD` | `$HT_BUILD/lio_server_wrapper.sh -n` | How `server.sh` starts a server. It's run from `$HT_BUILD` |
+| `HT_SERVER_PORT` | `7711` | The port that server listens on |
+| `HT_SERVER_LOG` | empty | The server's output. If set, the regression runs count its sanitizer errors at the end |
+
+Other variables some scripts take are listed in each script's header: `LINES_MAX` (how many `WRONG` lines to show),
+`TMO` (time limit), `LIB` (see "Comparing libraries"), `FUSE_HINTS` and `FUSE_OPTS` (for `fuse.sh`), `WRAP_HINT`
+(for `wrap.sh`).
+
+The C and Python programs read `HT_LIO_BIN`, `HT_CFG`, `HT_WORK` and `HT_MNT` from the environment when they need
+to run another client or write a local file. The scripts set these, so run the programs through the scripts, or source
+`env.sh` first.
+
+## Layout
+
+```
+test/harness/
+  env.sh, build.sh       Settings and the build
+  *.sh                   Runners and helpers (each one's header says how to use it)
+  c/                     The test programs.  build.sh builds every .c file here
+  posix/                 POSIX tests in Python, run on a FUSE mount
+  osl/                   Config for the in-process object service (osl.sh)
+
+$HT_WORK/
+  bin/                   The built test programs
+  out/                   Every output and log.  Each run of a script overwrites its own files
+  mnt/<name>, inst/      FUSE mounts made by fuse.sh and their instance directories
+  libs/<name>            Libraries saved by savelib.sh and altlib.sh
+  osl/                   The in-process object service's files
+```
+
+Everything a test makes in LStore is named `<name>_<tag>` or `<name>_<tag>.<something>`, with a name from `HT_NAMES` in
+`env.sh`, in `HT_NORMAL` or `HT_ENCRYPTED`. Tests that make directories remove them when they're done.
+
+## Building
+
+`build.sh` builds every program in `c/`, or only the ones named (`./build.sh hl_test race_test`). It compiles against
+the headers in the tree and links against the libraries in `HT_BUILD`. It adds `-fsanitize=address` if `liblio` was
+built with it. `EXTRA=flags` adds compiler flags. Build LStore first. Rebuild the test programs after changing them;
+you don't need to after rebuilding LStore, since they use the build's shared libraries.
+
+`posix_test`, `wrap_test` and `rdt` are built without `-D_FILE_OFFSET_BITS=64`, the way they were when their
+results were first recorded. With it they call `lseek64()`, `preadv64()` and `pwritev64()`, which the wrapper doesn't
+have yet, so those calls skip the wrapper and the tests fail. To test those calls, rebuild them with
+`EXTRA=-D_FILE_OFFSET_BITS=64`.
+
+Some programs include LIO's internal headers (`lio.h`, `os/file.h`, `cache.h`) to look at internal state, so they
+may need updating when those structures change.
+
+## The server
+
+Most tests talk to whatever server `HT_CFG` points at. To test a server change end to end you need your own server
+running the build: `server.sh start` runs `HT_SERVER_CMD`, and `server.sh stop` stops it.
+
+- `server.sh start` refuses to start if anything already has `HT_SERVER_PORT`. If someone else's server is using it,
+  test client-only changes against that server, and don't stop it.
+- `server.sh stop` only ever stops a `lio_server` you own. It uses SIGQUIT so the server shuts down cleanly, then
+  shows any sanitizer errors in the output of the server `server.sh start` started.
+- Set `HT_SERVER_LOG` to the output file `server.sh start` names, so the regression runs report the server's
+  sanitizer errors.
+
+## FUSE and the wrapper
+
+`fuse.sh start low|high [name]` mounts LStore with `HT_LIO_BIN/lio_fuse` on `$HT_WORK/mnt/<name>`. It waits until
+`HT_NORMAL` can be listed through the mount. `fuse.sh stop [name]` unmounts it and shows any sanitizer errors
+`lio_fuse` printed. `FUSE_HINTS` adds LIO options, for example
+`--ini-hint-add lfs/enable_internal_lock_mode=2`. `FUSE_OPTS` adds mount options. The scripts that need a mount
+make their own, with their own name, so they don't get in each other's way. If `lio_fuse` printed a sanitizer error,
+`fuse.sh stop` saves its output as `$HT_OUT/fuse_<name>.asan.<time>.out`, since the next mount with that name
+overwrites `fuse_<name>.out`.
+
+`wrap.sh program args` runs a program with `liblio_stdio_wrapper.so` preloaded, so `HT_WRAP_PREFIX` is LStore.
+`WRAP_HINT` adds options for the wrapper.
+
+## The regression runs
+
+Both take sections as arguments (`./run_links.sh hl locks`) and run all of them by default. Each section prints a
+`===` heading and then one line per test. Look for `FAIL`, `WRONG`, a non-zero `rc=`, `Sanitizer` and `left behind`.
+
+**`run_links.sh`**: links, symlinks, renames, open files and locks, about 1 hour 50 minutes.
+
+| Section | What runs |
+|---|---|
+| `fuse` | `plink` (symlinks) on both FUSE APIs in both areas, `rnl` (every kind of object renamed over every other kind, compared with a local disk) on both APIs, then `fuse_tests.sh` |
+| `cache` | `hl_test` `rx` and `rl` with the attribute cache (`os_timecache`) |
+| `wrapper` | `sdw.sh` in both areas, with an extra wrapper mount entry (`--fs <prefix>/<top>:/<top>`) |
+| `symdirs` | `hl_test`'s symlinked directory modes: plain, with the attribute cache, with lock mode 2 |
+| `hl` | 20 `hl_test` modes in both areas, 11 with the attribute cache, 10 with lock mode 2 |
+| `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh` |
+| `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level |
+| `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server |
+
+**`run_io.sh`**: reads, writes, truncates, appends, copies, the cache and the wrapper, about 1 hour 5 minutes, half of
+it `lio_rw_test`.
+
+| Section | What runs |
+|---|---|
+| `symlinks` | `sym_test` in both areas with five setups (default, stream buffer, `cache-direct`, attribute cache, write merging), `sym_test lock` with lock modes 1 and 2, `psym.sh` |
+| `race` | `race_test`: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends, the stream buffer on and off, flushes |
+| `append` | `append_test`: appends, `readv`, `writev`, appends racing truncates, reopening |
+| `open` | `open_test` in five setups, `cpself.sh` in both areas |
+| `wrapper` | `posix_test` and `wrap_test` through the wrapper |
+| `fuse` | `posix_test` on both FUSE APIs |
+| `cache` | `size_test`, `trunc_test`, `sysstats_test`, `clone_test`, `fscopy_test`, `fsrange_test`, `conc_test`, `leak_test`, `stats_test`, every `range_test` case, `copy_test.sh` |
+| `counters` | `hit_test`, `ppage_test`, `user_test` |
+| `rw` | `lio_rw_test` with the write queue and with aio, if `HT_RW_PARAMS` (default `$HT_BUILD/rw_params.cfg`) exists |
+
+## Known failures
+
+As of commit `fd0d6f96` (2026-12-09), on the dev2 test setup. The numbers are from the bug list these were found with.
+
+| Where | What | Why |
+|---|---|---|
+| `run_links.sh cache`: `hl_test rx` with the attribute cache | Crashes (SEGV in libapr from `_ostc_lio_cache_tree_walk`) | Bug 6: the attribute cache treats a symlink as a directory (`src/lio/os/timecache.c:763`) |
+| `run_links.sh open`: `fdops` on high-level FUSE | About 465 wrong, starting with `Permission denied` from xattr calls on a deleted open file. Then `lio_fuse` crashes (SEGV in `apr_hash_get` from `lfs_pending_delete_mapping_get`), and `fdops_<tag>` is left for `clean.sh` | Bugs 25 and 21 (`lio_fuse_core.c:446`, called from `lfs_stat` at `:590` with a NULL path). Low-level FUSE passes |
+| `run_links.sh locks`: `lkwx` `stress` | Usually 1 wrong: a lock is still held at the end | Bug 26: the client gives up on an open after the same `max_wait` the server waits, so a lock granted at the deadline is never closed (`remote_client.c`, `osrc_open_object`) |
+| `run_io.sh fuse`: `posix_test append` on both APIs | 2 wrong: `opened with O_APPEND then turned off` | FUSE ignores turning `O_APPEND` off with `fcntl`. An older problem; the wrapper passes the same test |
+| `run_io.sh append`: `appends 2` with `cache-direct` | `rc=124`, timed out, in both areas | Only slow: about 20 appends a second, since each one rereads and rewrites data on the depots. It passes with a longer limit |
+| `server.sh stop` after the regression runs | heap-use-after-free in `osfile_close_object` (`os/file.c:7061`), from `ongoing_close_wait`, after `os_remote_server_destroy` has freed the object service | Bug 13: the server can crash on shutdown while it's still closing clients' files. A server with no clients stops cleanly |
+| `run_io.sh cache`: `trunc_test` | Old data reads back after a shrink and regrow | The deferred LUN regrow issue |
+| `run_io.sh cache`: `copy_test.sh` `big_small_into_new` | The copy fails and the file ends up empty | Not tracked down. The case opens the destination with `w+`, so after the case before it, it truncates a 6 MB file in the segment tier rather than making a new one. Copying 100 KB in then fails at close with `Unable to move the data to the metadata` (`lio_core.c:1163`), after `Read beyond EOF ... ssize=0`. When the destination doesn't exist yet it passes. It passed on 2026-12-03 and fails with client libraries back to 2026-12-07 |
+| `lkwx.sh caseflock` (not in the regression runs) | 4 or 5 wrong, all in case 8: `readers behind the one that's closed` | By design over the network: the server's close waits for requests still in progress on the same handle (`os/remote_server.c:1428`), so the closed file's lock request runs to its timeout and the readers behind it time out. In-process (`osl.sh lkw caseflock`) it passes |
+| `fuse_posix.sh other` (not in the regression runs) | 2 wrong: `link, unlink` gives `ENOENT` | Bug 23: the server's inode lookup fails for a hard-linked file once its first name is removed |
+| `sdw.sh` without an extra wrapper mount entry (not in the regression runs) | The rename cases fail (`rename/unlink`, then `WRITES LOST`) | Bug 8: the wrapper's `rename()` doesn't strip the prefix (`lio_stdio_wrapper.c:669`). `run_links.sh` adds the entry |
+
+## Comparing libraries
+
+To see whether a change fixed something, or broke it, run the same test against two `liblio`s:
+
+- `savelib.sh name` copies the current build's `liblio` to `$HT_WORK/libs/name`. Save one before making a change.
+- `altlib.sh name file ...` builds a `liblio` with some source files recompiled, without touching the main build. It
+  uses CMake's recorded flags and link command, and the objects already in `HT_BUILD`. `file` is relative to `src/lio`,
+  like `os/file.c`, or `file=path` to compile it from somewhere else. This is useful when something else is using the
+  main build.
+- `LIB=name` (or a directory) in front of any script runs everything in it with that library, for example
+  `LIB=before ./osl.sh osl sharet 15 16`. The `lio_*` tools and `lio_fuse` use it too.
+
+The test programs and tools find their libraries through a run path, so `LD_LIBRARY_PATH` overrides them. Only
+`liblio` is swapped; the other libraries still come from the build.
+
+## Cleaning up
+
+Tests remove what they make, but a crash or an interrupted run leaves things behind. `clean.sh` unmounts the harness's
+FUSE mounts and removes everything named `<name>_<tag>` in the two test areas (names from `HT_NAMES` only). It refuses
+to run while harness programs are running.
+
+Files deleted while open go to `/.lfs` until they're closed. When a process crashes they stay there. `clean.sh`
+counts them. `clean.sh --lfs` removes the ones `hl_test` and `sym_test` left. Their names have the program's name
+and pid but not the user, so only use it when nobody else is running those programs. The ones `lio_fuse` leaves
+can't be told apart from anyone else's, so they're only counted.
+
+## The tests
+
+Each script's header has its usage. These are the programs.
+
+### Links, symlinks and renames through the LIO API
+
+**`hl_test`** (`hl_test.sh normal|encrypted MODE [LIO options]`) has many modes, each a separate test:
+
+| Mode | What it tests |
+|---|---|
+| `rm` | Every way to remove a link, with the file linked in different ways |
+| `free` | The data is freed with the last name and not before |
+| `open`, `open2` | Hard linked while it's open, then removed |
+| `stat` | Linked or unlinked by another process right after we looked at it |
+| `names` | Both names open; one is closed and its name changed, then the file's changed through the other |
+| `alias` | The same file through a symlinked directory |
+| `fifo` | Special files |
+| `rename` | Renames with the files open |
+| `ro` | Renaming a file over one that's open |
+| `rf` | Failed renames of open files |
+| `rd` | Files inside a directory that's renamed |
+| `dd` | Files open inside a directory that's renamed: twice, back again, over an empty directory, unlinked before or after, and so on |
+| `cr` | Renaming or removing a file while it's being closed |
+| `busy` | Renaming and removing a directory while 16 threads keep opening and closing files in it |
+| `hc` | Two files being closed while their directory is renamed |
+| `hot` | 16 threads opening and reading a file while it's renamed |
+| `sl` | Files reached through a symlink to a directory that's renamed |
+| `dstress` | Threads using files while the directories they're in get renamed |
+| `rstress`, `rone` | Threads each replacing the same file with their own, with it open, removing it at times |
+| `ostress` | Threads replacing, removing and failing to rename their own open files |
+| `nstress` | Lots of threads using a file with lots of names |
+| `sd`, `sd0`, `sd1` | Files opened through symlinked directories (all, even, odd cases) |
+| `so` | Opening, writing and closing through a link while the directory it points to is renamed back and forth |
+| `sv` | Switching what a link points to while other threads use it. An open should never fail |
+| `sx0`, `sx1` | One process switches what a link points to while another opens it |
+| `rl` | Links moved, replaced and removed while the file they lead to is open |
+| `rx` | Every kind of object renamed over every other kind |
+| `tm` | How long things take (no pass or fail) |
+
+The attribute cache can't see what another process does until it times out, so with it on: `HL_CACHE=1` skips the
+`open`/`open2` case where another process removes the first name, and `SDNOLL=1` skips the `sd` cases that go through
+`LL` (a link to a link) and a few others like them. `HL_ALL=1` prints every `WRONG` line instead of the first 30.
+
+**`sym_test`** (`sym_test.sh normal|encrypted MODE N`): opening a file by its name and through symlinks, including
+broken links. Modes are `share` (the same file open by its name and through links at once), `broken` (links that go
+nowhere), `stress` (N seconds of threads doing the same), `fs` (the same through the `lio_fs` calls) and `lock`
+(`fs` with internal locks; pass the lock mode options). `rp` only prints what the path lookups return.
+
+**`sdw_test`** (`sdw.sh`, or directly on a FUSE mount): plain POSIX calls on a file opened by its name and through
+symlinked directories, after its directory is renamed (directly or through a link), the file is renamed, its parent
+is renamed, or it's unlinked through a link. Written data has to survive, at 5000 bytes and 3 MB, with `open` and
+`fopen`.
+
+**`cpself.sh`**: `lio_cp` of a file onto itself by name, through a hard link and through a symlink. The file has to
+survive. The `ERROR with copy` in brackets is `lio_cp` refusing, which is right.
+
+### POSIX tests on FUSE (`posix/`)
+
+Run with `fuse_posix.sh TEST low|high normal|encrypted [args]`. Each runs in its own directory on its own mount.
+
+| Test | What it tests |
+|---|---|
+| `fdops` | Every operation on an open file (read, write, `fstat`, `ftruncate`, `fchmod`, times, xattrs) after the file is renamed, removed, replaced, or its directory renamed or removed. Takes an optional delay in seconds |
+| `fdrace` | Open files used while other threads rename, remove and replace them. Takes the number of seconds |
+| `other` | Open files renamed, replaced, linked and unlinked by another client (the `lio_*` tools) |
+| `pdir` | Renaming a directory with open files in it |
+| `phl` | A file with two hard-linked names, both open at once |
+| `prn` | Renaming over an open file, and failed renames of open files |
+| `swap` | An open file is renamed and something else takes its old name |
+| `wcr` | Write, close and rename straight away. Nothing can be lost. Takes a count |
+| `plink` | Symlinks: making, reading, following, sizes, `cp -a` and `tar` of a tree of them |
+| `rnl` | Every kind of object renamed over every other kind, on a local disk and then on LStore, and the results compared |
+| `szl` | Whether symlink sizes are right (`szl.py make|list|stat DIR`, run by hand) |
+
+`fuse_tests.sh` runs `prn`, `pdir`, `phl` and `wcr`, plus `sdw_test` through symlinked directories, on both APIs.
+`own.sh` shows the owner and permissions of what you make on FUSE and whether you can use it. It doesn't pass or fail;
+it's for comparing mount options.
+
+### Object service locks and renames
+
+These test the server's object service (`src/lio/os/file.c`).
+
+**`osl`** (`osl.sh osl MODE SECS THREADS [rename delay in us]`) runs the object service in-process. Threads open, lock
+and use files while another thread renames their directory, checking every value they read back and that no locks are
+left at the end. `AZ=fake` uses the fake authorization instead of path ACLs.
+
+| Mode | What it does |
+|---|---|
+| `imm` | Plain opens, each thread its own file |
+| `own` | Locked opens, each thread its own file |
+| `share` | Locked, and waiting for each other |
+| `sharet` | Everyone wants the same file and gives up right away (timeouts behind other waiters) |
+| `flock` | User locks (`flock`) instead of open locks |
+| `viareal`, `vialink` | Renamed through a symlinked parent; opened by the real name, or through the link |
+| `mixed` | A mix of the two, unlocked |
+| `link` | The symlink itself is renamed |
+| `dirs` | A higher directory is renamed |
+| `two` | Two directory renames at once |
+| `files` | Files and directories renamed |
+| `list`, `listfl` | Listings and the path-based calls at the same time (`listfl` with user locks) |
+| `sib` | Other files open with similar names |
+
+**`oslx`** (`oslx.sh normal|encrypted MODE SECS THREADS`) is the same against a real server.
+
+**`lkw`** (`osl.sh lkw MODE SECS THREADS`) checks lock waits and timeouts exactly, in-process. `case` runs 7
+scenarios and checks who gets the lock, and when, to within a fraction of a second: timeouts at the head, the middle
+and the end of the line, readers behind a writer that gives up, and so on. Then it aborts an open that's waiting.
+`caseflock` runs the 7 with user locks, then closes a file while its lock request waits. `stress` runs threads taking read and write locks with short
+timeouts and checks they never overlap, nobody gives up early and nothing is left locked. `stressmove` adds renames.
+`stressflock` and `stressmoveflock` use user locks.
+
+**`lkwx`** (`lkwx.sh normal|encrypted MODE SECS THREADS`) is the same against a real server. `PROBE=1` shows who holds
+a lock that's still held at the end.
+
+### Reads, writes, truncates and the cache
+
+| Program | What it tests |
+|---|---|
+| `race_test` | Races in `lio_base_rw.c` and the stream buffer. Modes: `paths`, `stress`, `stream`, `truncread`, `flush`, `flushempty`, `wqclose`, `wqmode`, `wqboff`, `trunc`, `truncz`, `starve`, `copystress`, `copyfail`, `pastend`, `fail`, `tierfail`, `deleted`, `append`, `appfail`, `apptrunc`. Hung runs exit with code 3, and `trunc` saves a backtrace in `$HT_WORK/trunc_bt.txt` |
+| `append_test` | Appends from many threads, `readv`, `writev`, appends racing truncates, reopening. Modes: `appends`, `readv`, `writev`, `vec`, `truncs`, `reopen` |
+| `open_test` | Opening with truncate while the file's open (`otrunc`, `race`), what failed I/O returns (`ioerr`), and a truncate on open that can't be done (`failtrunc`) |
+| `posix_test` | Plain POSIX: `O_TRUNC` on an open file, `O_APPEND` through `fcntl`, failed writes. Modes `trunc`, `append`, `readonly`. For FUSE or the wrapper |
+| `wrap_test` | Through the wrapper (`wrap_test FILE SIZE`): writes a file, appends with `writev` and `O_APPEND`, and reads it back with `readv` and `preadv` |
+| `psym_test` | Plain POSIX symlink checks (`psym.sh` runs it on a local disk and through the wrapper) |
+| `rdt` | The types `readdir`, `readdir64` and `readdir_r` return (`rdt DIR make|check|clean`), for FUSE or the wrapper |
+| `size_test` | Growing a file with appends of a byte and of many pages, checking the size and data each time and after reopening |
+| `trunc_test` | Shrinking a file to the middle of a page and growing it again. The grown part has to read back as zeros |
+| `clone_test` | Copying a file whose newest data is still dirty in this process's cache |
+| `copy_test` | Copying a range of one LStore file into another (`lio_cp_lio2lio_gop`) with `copy_file_range` semantics. `copy_test.sh` runs every case |
+| `range_test` | Copying a range into a new file |
+| `fscopy_test` | `lio_fs_copy_lio2lio`: into a new file, and into a bigger file at an offset |
+| `fsrange_test` | `lio_fs_copy_file_range`, which FUSE uses, and `lio_fs_copy_local2lio` |
+| `conc_test` | Threads writing files that together are bigger than the cache, so they wait on each other for space |
+| `leak_test` | Files bigger than the cache, so dirty pages are evicted. Each is read back and checked |
+| `stats_test` | The cache-wide totals never go down while files are written and closed |
+| `sysstats_test` | The cache's "system" counters count each page flushed and loaded once |
+| `hit_test` | The cache hit and miss counters |
+| `ppage_test` | The partial page counters (run with `--ini-hint-replace cache-amp-cluster/ppages=16`) |
+| `user_test` | The user read and write counters |
+| `eof_probe` | Writes a small block well past the end of a new file and reports what the cache was asked to write. A probe, not a test |
+| `amp_pattern` | How the amp cache handles different read patterns (`create`, `seq`, `rand`, `multi`, `interleave`). It measures; it doesn't pass or fail |
+| `ampcfg` | Prints the live amp cache settings for the config |
+
+On dev2, files under 1 MiB are kept in the metadata, not in the cache, so tests of the cache use files bigger than
+that or the segment calls.
+
+## Adding a test
+
+- Put a C program in `c/` (`build.sh` picks it up), or a Python one in `posix/`.
+- End with `RESULT: PASS (0 wrong of N)` or `RESULT: FAIL (n wrong of N)`, and print `  WRONG  ...` for each failed
+  check, so the scripts and the regression runs can summarize it.
+- Take LStore paths as arguments. Name everything `<name>_<tag>...` and add the name to `HT_NAMES` in `env.sh` so
+  `clean.sh` can remove it. Remove what you make.
+- Don't write in fixed local paths. Use `$HT_WORK`, and get the other settings from the environment (`HT_LIO_BIN`,
+  `HT_CFG`, `HT_MNT`).
+- Give it a runner script if it needs setting up, starting from one like `hl_test.sh`. Add it to a regression run
+  once it passes, or to the known failures if it doesn't yet.
