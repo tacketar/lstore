@@ -129,13 +129,23 @@ int osaz_fake_attr_create_remove(lio_os_authz_t *osa, lio_creds_t *c, lio_os_aut
 
 int osaz_fake_get_acl(lio_os_authz_t *osa, lio_creds_t *c, char **attr, int *attr_size, const char *path, int lio_ftype, char *val, size_t size, uid_t *uid, gid_t *gid, mode_t *mode, int get_nfs4, char **use_instead)
 {
-    if (lio_ftype & OS_OBJECT_SYMLINK_FLAG) {
-        *mode = S_IFLNK | 0770;
-    } else if (lio_ftype & OS_OBJECT_DIR_FLAG) {
-        *mode = S_IFDIR | 0770;
+    mode_t filebits;
+
+    //** Everything is owned by the account that launched the program, for example lio_fuse
+    if (uid) *uid = getuid();
+    if (gid) *gid = getgid();
+
+    if (mode == NULL) return(-ENODATA);  //** They just want the ACL
+
+    //** The file type is already set so keep it and just change the permissions.
+    //** We can't use lio_ftype for this because it's not always set to a symlink if it is one.
+    filebits = *mode & S_IFMT;
+
+    //** Make it so that everyone has RW access
+    if (S_ISLNK(filebits) || S_ISDIR(filebits) || (lio_ftype & OS_OBJECT_EXEC_FLAG)) {
+        *mode = filebits | 0777;
     } else {
-        *mode = S_IFREG | 0660;  //** Make it so that everything has RW access
-        if (lio_ftype & OS_OBJECT_EXEC_FLAG) *mode |= S_IXUSR | S_IXGRP;
+        *mode = filebits | 0666;
     }
 
     return(-ENODATA);
