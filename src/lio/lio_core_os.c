@@ -951,7 +951,7 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
     lio_mk_mv_rm_t rm;
     char *dtmp = NULL;
     gop_op_status_t status, s2;
-    int stype, dtype, n;
+    int stype, dtype, sdir, ddir, n;
     unsigned int ui;
 
     COS_DEBUG_NOTIFY("LIO_MOVE_OBJECT_FN: src=%s dest=%s START\n", op->src_path, op->dest_path);
@@ -964,8 +964,11 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
 
     log_printf(15, "src=%s dest=%s stype=%d dtype=%d\n", op->src_path, op->dest_path, stype, dtype);
     if (dtype != 0) {  //** The destination exists to lets make sure its compatible with a move
-        if (dtype & OS_OBJECT_DIR_FLAG) { //** It's a directory
-            if ((stype & OS_OBJECT_DIR_FLAG) == 0) {  //** Source is a file so mv will fail
+        //** A symlink to a directory also has the directory flag set but we're moving the symlink and not the directory
+        sdir = ((stype & OS_OBJECT_DIR_FLAG) && ((stype & OS_OBJECT_SYMLINK_FLAG) == 0));
+        ddir = ((dtype & OS_OBJECT_DIR_FLAG) && ((dtype & OS_OBJECT_SYMLINK_FLAG) == 0));
+        if (ddir) { //** It's a directory
+            if (!sdir) {  //** Source is a file so mv will fail
                status.op_status = OP_STATE_FAILURE; status.error_code = EISDIR;
                return(status);
             } else { // ** Make sure the dest directory is empty
@@ -974,6 +977,9 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
                    return(status);
                 }
             }
+        } else if ((sdir) && (dtype & OS_OBJECT_SYMLINK_FLAG)) {  //** Can't replace a symlink with a directory
+            status.op_status = OP_STATE_FAILURE; status.error_code = ENOTDIR;
+            return(status);
         }
 
         //** Now move it out of the way in case we fail

@@ -280,6 +280,22 @@ int ll_inode2path_dentry(lio_fuse_t *lfs, lio_os_authz_local_t *ug, fuse_ino_t p
 }
 
 //********************************************************
+// ll_fs_stat - Does a stat for returning to the kernel
+//********************************************************
+
+int ll_fs_stat(lio_fuse_t *lfs, lio_os_authz_local_t *ug, const char *path, struct stat *sbuf, int *ftype)
+{
+    char *flink;
+    int err;
+
+    flink = NULL;
+    err = lio_fs_stat_full(lfs->fs, ug, path, sbuf, ftype, &flink, 1, lfs->no_cache_stat_if_file);
+    if (err == 0) lfs_symlink_size_update(lfs, sbuf, flink);
+
+    return(err);
+}
+
+//********************************************************
 // ll_object_reply_entry - Adds the object to inode LUT and does he reply
 //********************************************************
 
@@ -297,7 +313,7 @@ retry:
 
     //** Do the FS stat call
     ftype = 0;
-    err = lio_fs_stat_full(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, &(fe.attr), &ftype, NULL, 1, lfs->no_cache_stat_if_file);
+    err = ll_fs_stat(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, &(fe.attr), &ftype);
     if (err != 0) {  //** We may have a stale entry so try again but go direct to the LServer
         if ((retry == 0) || (ll_inode2path_from_os(lfs, parent, fname, &ftype) != 0)) {
             _lfs_hint_release(lfs, &ug);
@@ -308,7 +324,7 @@ retry:
         //** Add the dentry
         len = strlen(fname);
         snprintf(fname+len, OS_PATH_MAX-len, "/%s", name);
-        err = lio_fs_stat_full(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, &(fe.attr), &ftype, NULL, 1, lfs->no_cache_stat_if_file);
+        err = ll_fs_stat(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, &(fe.attr), &ftype);
     }
     _lfs_hint_release(lfs, &ug);
     if (err != 0) {
@@ -407,7 +423,7 @@ direct_lookup:
     }
 
     //** Do the FS stat call
-    err = lio_fs_stat_full(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, &(fe.attr), &ftype, NULL, 1, lfs->no_cache_stat_if_file);
+    err = ll_fs_stat(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, &(fe.attr), &ftype);
     _lfs_hint_release(lfs, &ug);
     if (err != 0) {
         if (force_os == 0) { force_os = 1; goto direct_lookup; };
@@ -467,7 +483,7 @@ retry:
         }
 
         //** Do the FS stat call
-        err = lio_fs_stat_full(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, &sbuf, &ftype, NULL, 1, lfs->no_cache_stat_if_file);
+        err = ll_fs_stat(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, &sbuf, &ftype);
         _lfs_hint_release(lfs, &ug);
         if (err != 0) {
             if (force_os == 0) { force_os = 1; goto retry; }
@@ -528,7 +544,7 @@ retry:
         if (err) goto oops;
 	}
 
-    err = lio_fs_stat_full(lfs->fs, &ug, fname, &sbuf, &ftype, NULL, 1, lfs->no_cache_stat_if_file);
+    err = ll_fs_stat(lfs, &ug, fname, &sbuf, &ftype);
     if (err != 0) goto oops;
 
     _lfs_hint_release(lfs, &ug);
@@ -952,6 +968,7 @@ void ll_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, stru
     ll_dir_iter_t *dit = (ll_dir_iter_t *)fi->fh;
     lio_fuse_t *lfs = _get_lfs_context();
     ll_dir_entry_t *de;
+    char *flink;
     int n, i, err, ftype;
     struct stat stbuf;
     int bleft, bused, be, bmax;
@@ -996,7 +1013,8 @@ void ll_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, stru
         //** If we made it here then grab the next file and look it up.
         tbx_type_malloc(de, ll_dir_entry_t, 1);
         ftype = 0;
-        err = lio_fs_readdir(dit->fsit, &(de->dentry), &(de->fe.attr), NULL, &ftype);
+        flink = NULL;
+        err = lio_fs_readdir(dit->fsit, &(de->dentry), &(de->fe.attr), &flink, &ftype);
         if (err != 0) {   //** Nothing left to process
             tbx_free(de);
             if (err == 1) {
@@ -1007,6 +1025,7 @@ void ll_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, stru
                 return;
             }
         }
+        lfs_symlink_size_update(lfs, &(de->fe.attr), flink);
 
         //** Uhoh this object is missing an inode so try again in case it was an LServer create/remove op
         if (de->fe.attr.st_ino == OS_INODE_MISSING) {
@@ -1021,7 +1040,7 @@ void ll_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, stru
             fname[sizeof(fname)-1] = '\0';
 
             //** Do the stat
-            err = lio_fs_stat_full(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, &(de->fe.attr), &ftype, NULL, 1, lfs->no_cache_stat_if_file);
+            err = ll_fs_stat(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, &(de->fe.attr), &ftype);
             log_printf(0, "ERROR:C MISSING_INODE! inode=" XIDT " de=%s dirname=%s fs_stat_err=%d\n", de->fe.attr.st_ino, de->dentry, dit->dirname, err);
             notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "ERROR:C MISSING_INODE! inode=" XIDT " de=%s dirname=%s fs_stat_err=%d\n", de->fe.attr.st_ino, de->dentry, dit->dirname, err);
 
