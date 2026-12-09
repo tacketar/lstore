@@ -5215,13 +5215,17 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
 
     did_lock = 0;
     rename_errno = 0;
-    if ((osaz_object_remove(osf->osaz, creds, NULL,  _osf_realpath(os, src_path, srpath, 1)) == 0) ||
+
+    //** If it's a symlink then we're moving the symlink itself.  If we used what it points to then any
+    //** open files there would be changed to use the symlink's new name.
+    snprintf(sfname, OS_PATH_MAX, "%s%s", osf->file_path, src_path);
+    ftype = lio_os_local_filetype(sfname);
+    if ((osaz_object_remove(osf->osaz, creds, NULL,  _osf_realpath(os, src_path, srpath, ((ftype & OS_OBJECT_SYMLINK_FLAG) ? 0 : 1))) == 0) ||
             (osaz_object_create(osf->osaz, creds, NULL, _osf_realpath(os, dest_path, drpath, 0)) == 0)) {
         status = gop_failure_status;
         status.error_code = EACCES;
         return(gop_failure_status);
     }
-    ftype = 0;  //** Init it to make the compiler happy on the warn
 
     //** Lock the individual objects based on their slot positions to avoid a deadlock
     ilock = NULL;
@@ -5231,7 +5235,6 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
         REBALANCE_4LOCK(os, osf, srpath, drpath, src_path, dest_path, did_lock);
     }
 
-    snprintf(sfname, OS_PATH_MAX, "%s%s", osf->file_path, src_path);
     snprintf(dfname, OS_PATH_MAX, "%s%s", osf->file_path, dest_path);
 
     // ** check if the dest already exists. If so we need to preserve it in case of an error
