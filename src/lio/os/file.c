@@ -1512,6 +1512,27 @@ void fobj_lock_destroy(fobject_lock_t *fol)
 }
 
 //***********************************************************************
+// fobj_wake_next - Wakes up the next person in line if the object is available for them
+//    NOTE: The fobj_lock should be held
+//***********************************************************************
+
+void fobj_wake_next(fobj_lock_t *fol)
+{
+    fobj_lock_task_t *handle;
+
+    tbx_stack_move_to_top(fol->pending_stack);
+    handle = (fobj_lock_task_t *)tbx_stack_get_current_data(fol->pending_stack);
+    if (handle == NULL) return;  //** No one's waiting
+
+    if (((handle->rw_mode & OS_MODE_READ_BLOCKING) && (fol->write_count == 0)) ||
+            ((handle->rw_mode & OS_MODE_WRITE_BLOCKING) && (fol->write_count == 0) && (fol->read_count == 0))) {
+        log_printf(15, "WAKEUP ALARM read_count=%d write_count=%d handle->mode=%d handle->fd->id=%s handle->fd->uuid=" LU "\n", fol->read_count, fol->write_count, handle->rw_mode, handle->fd->id, handle->fd->uuid);
+        handle->abort = 0;
+        apr_thread_cond_broadcast(handle->cond);   //** They will wake up when fobj_lock is released in the calling routine
+    }
+}
+
+//***********************************************************************
 // fobj_wait - Waits for my turn to access the object
 //    NOTE: On entry I should be holding osf->fobj_lock
 //          The lock is cycled in the routine
@@ -1521,11 +1542,10 @@ int fobj_wait(fobject_lock_t *flock, fobj_lock_t *fol, osfile_fd_t *fd, int rw_m
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)fd->os->priv;
     tbx_pch_t task_pch;
-    fobj_lock_task_t *handle;
+    fobj_lock_task_t *handle, *h;
     int aborted, dummy;
     apr_time_t timeout = apr_time_make(max_wait, 0);
     apr_time_t dt, start_time;
-    tbx_stack_ele_t *ele;
 
     //** Get my slot
     task_pch = tbx_pch_reserve(flock->task_pc);
@@ -1538,7 +1558,6 @@ int fobj_wait(fobject_lock_t *flock, fobj_lock_t *fol, osfile_fd_t *fd, int rw_m
 
     tbx_stack_move_to_bottom(fol->pending_stack);
     tbx_stack_insert_below(fol->pending_stack, handle);
-    ele = tbx_stack_get_current_ptr(fol->pending_stack);
 
     //** Sleep until it's my turn.  Remember fobj_lock is already set upon entry
     start_time = apr_time_now();
@@ -1550,17 +1569,18 @@ int fobj_wait(fobject_lock_t *flock, fobj_lock_t *fol, osfile_fd_t *fd, int rw_m
     dummy = apr_time_sec(dt);
     log_printf(15, "CHECKING id=%s fname=%s mymode=%d read_count=%d write_count=%d handle=%p abort=%d uuid=" LU " dt=%d\n", fd->id, fd->opath, rw_mode, fol->read_count, fol->write_count, handle, aborted, fd->uuid, dummy);
 
+    //** Find myself and get out of line.  I'm on top if it's my turn but I could be anywhere if I timed out.
+    //** If I'm not there then I was aborted and they've already removed me.
+    aborted = 1;
     tbx_stack_move_to_top(fol->pending_stack);
-    if (tbx_stack_get_current_ptr(fol->pending_stack) != ele) { //** I should be on top of the stack
-        log_printf(0, "ERROR stack out of sync or aborted! fname=%s pending_size=%d me=%p top=%p\n", fd->opath, tbx_stack_count(fol->pending_stack), ele, tbx_stack_get_current_ptr(fol->pending_stack));
-        tbx_notify_printf(osf->olog, 1, fd->id, "fobj_wait: ERROR stack out of sync or aborted! fname=%s pending_size=%d me=%p top=%p\n", fd->opath, tbx_stack_count(fol->pending_stack), ele, tbx_stack_get_current_ptr(fol->pending_stack));
-        aborted = 1;
-    } else {
-        aborted = handle->abort;  //** See if we are aborted
-
-        //** Remove myself
-        tbx_stack_move_to_ptr(fol->pending_stack, ele);
-        tbx_stack_delete_current(fol->pending_stack, 0, 0);
+    while ((h = (fobj_lock_task_t *)tbx_stack_get_current_data(fol->pending_stack)) != NULL) {
+        if (h == handle) {
+            aborted = handle->abort;
+            tbx_stack_delete_current(fol->pending_stack, 0, 0);
+            if (aborted) fobj_wake_next(fol);  //** I timed out and could have been holding up the person behind me
+            break;
+        }
+        tbx_stack_move_down(fol->pending_stack);
     }
 
     dummy = apr_time_sec(dt);
@@ -1669,7 +1689,6 @@ int full_object_lock(int fol_slot, fobject_lock_t *flock, osfile_fd_t *fd, int r
 void full_object_unlock(int fol_slot, fobject_lock_t *flock, osfile_fd_t *fd, int rw_mode, int do_lock_rp)
 {
     fobj_lock_t *fol;
-    fobj_lock_task_t *handle;
     int err, slot;
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)fd->os->priv;
 
@@ -1700,16 +1719,8 @@ void full_object_unlock(int fol_slot, fobject_lock_t *flock, osfile_fd_t *fd, in
     if ((tbx_stack_count(fol->pending_stack) == 0) && (fol->read_count == 0) && (fol->write_count == 0)) {  //** No one else is waiting so remove the entry
         tbx_list_remove(flock->fobj_table, fd->realpath, NULL);
         tbx_pch_release(flock->fobj_pc, &(fol->pch));
-    } else if (tbx_stack_count(fol->pending_stack) > 0) { //** Wake up the next person
-        tbx_stack_move_to_top(fol->pending_stack);
-        handle = (fobj_lock_task_t *)tbx_stack_get_current_data(fol->pending_stack);
-
-        if (((handle->rw_mode & OS_MODE_READ_BLOCKING) && (fol->write_count == 0)) ||
-                ((handle->rw_mode & OS_MODE_WRITE_BLOCKING) && (fol->write_count == 0) && (fol->read_count == 0))) {
-            log_printf(15, "WAKEUP ALARM fname=%s mymode=%d read_count=%d write_count=%d handle->mode=%d handle->fd->id=%s handle->fd->uuid=" LU "\n", fd->opath, rw_mode, fol->read_count, fol->write_count, handle->rw_mode, handle->fd->id, handle->fd->uuid);
-            handle->abort = 0;
-            apr_thread_cond_broadcast(handle->cond);   //** They will wake up when fobj_lock is released in the calling routine
-        }
+    } else {  //** Wake up the next person
+        fobj_wake_next(fol);
     }
 
     if (do_lock_rp) { apr_thread_mutex_unlock(osf->internal_lock[slot]); }  //** If needed unlock the RP
@@ -6951,6 +6962,7 @@ gop_op_status_t osfile_abort_open_object_fn(void *arg, int id)
             status = gop_success_status;
             handle->abort = 1;
             apr_thread_cond_signal(handle->cond);   //** They will wake up when fobj_lock is released
+            fobj_wake_next(fol);                    //** And they could have been holding up the person behind them
             break;
         }
         tbx_stack_move_down(fol->pending_stack);
@@ -7192,6 +7204,7 @@ gop_op_status_t osfile_abort_lock_user_object_fn(void *arg, int id)
             status = gop_success_status;
             handle->abort = 1;
             apr_thread_cond_signal(handle->cond);   //** They will wake up when fobj_lock is released
+            fobj_wake_next(fol);                    //** And they could have been holding up the person behind them
             break;
         }
         tbx_stack_move_down(fol->pending_stack);
