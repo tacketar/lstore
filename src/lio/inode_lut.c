@@ -643,7 +643,7 @@ void os_inode_lut_del(os_inode_lut_t *ilut, int do_lock, ex_id_t inode)
 // _dentry_redo - Does a lut record swap when the builtin dentry is changed
 //******************************************************************************
 
-void _dentry_redo(os_inode_lut_t *ilut, os_inode_lut_rec_t *rold, ex_id_t parent, const char *name)
+void _dentry_redo(os_inode_lut_t *ilut, os_inode_lut_rec_t *rold)
 {
     os_inode_lut_rec_t *r;
     os_inode_dentry_t *de, *de2, *deprev;
@@ -652,8 +652,8 @@ void _dentry_redo(os_inode_lut_t *ilut, os_inode_lut_rec_t *rold, ex_id_t parent
     de = rold->hardlink_list;
     if (de == NULL) return;
 
-    //** Make the new record
-    r = _inode_lut_rec_new(rold->r.inode, parent, rold->r.ftype, de->len, de->dentry);
+    //** Make the new record.  Hard links can be in different directories so we have to use its parent
+    r = _inode_lut_rec_new(rold->r.inode, de->parent_inode, rold->r.ftype, de->len, de->dentry);
     r->hardlink_list = rold->hardlink_list;
     r->epoch = rold->epoch;  //** Copy over the epoch
 
@@ -744,7 +744,7 @@ void os_inode_lut_dentry_del(os_inode_lut_t *ilut, int do_lock, ex_id_t parent, 
     }
 
     //** If we made it here we have to redo the whole record:(
-    _dentry_redo(ilut, r, parent, name);
+    _dentry_redo(ilut, r);
 
     if (do_lock) apr_thread_mutex_unlock(ilut->lock);
 
