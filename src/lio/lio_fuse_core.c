@@ -557,6 +557,25 @@ int lfs_pending_delete_remove_object(lio_fuse_t *lfs, const char *original, char
 }
 
 //*************************************************************************
+// lfs_symlink_size_update - If it's a symlink then adjust the size to match
+//     what's returned by readlink.
+//
+//     NOTE: flink can be NULL and is freed
+//*************************************************************************
+
+void lfs_symlink_size_update(lio_fuse_t *lfs, struct stat *sbuf, char *flink)
+{
+    if (flink == NULL) return;
+
+    if (flink[0] == '/') {  //** The mount point is added
+        sbuf->st_size += lfs->mount_point_len;
+    } else if (strncmp(flink, OS_SL_OOB_MAGIC, OS_SL_OOB_MAGIC_LEN) == 0) {  //** And the magic prefix is removed
+        sbuf->st_size -= OS_SL_OOB_MAGIC_LEN;
+    }
+    tbx_free(flink);
+}
+
+//*************************************************************************
 // lfs_stat - Does a stat on the file/dir
 //*************************************************************************
 
@@ -574,16 +593,7 @@ int lfs_stat(const char *fname, struct stat *sbuf, struct fuse_file_info *fi)
     err = lio_fs_stat(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, sbuf, &flink, 1, lfs->no_cache_stat_if_file);
     _lfs_hint_release(lfs, &ug);
 
-    if (err == 0) {
-        if (flink) {
-            if (flink[0] == '/') {
-                sbuf->st_size += lfs->mount_point_len;
-            } else if (strncmp(flink, OS_SL_OOB_MAGIC, OS_SL_OOB_MAGIC_LEN) == 0) {
-                sbuf->st_size -= OS_SL_OOB_MAGIC_LEN;
-            }
-            tbx_free(flink);
-        }
-    }
+    if (err == 0) lfs_symlink_size_update(lfs, sbuf, flink);
 
     SHADOW_CODE(
         SHADOW_MANGLE_FNAME(sfname, fname, is_shadow);
@@ -674,6 +684,7 @@ LFS_READDIR()
 {
     lfs_dir_iter_t *dit = (lfs_dir_iter_t *)fi->fh;
     lfs_dir_entry_t *de;
+    char *flink;
     int n, i, err;
     struct stat stbuf;
     apr_time_t now;
@@ -718,11 +729,13 @@ LFS_READDIR()
     for (;;) {
         //** If we made it here then grab the next file and look it up.
         tbx_type_malloc(de, lfs_dir_entry_t, 1);
-        err = lio_fs_readdir(dit->fsit, &(de->dentry), &(de->stat), NULL, NULL);
+        flink = NULL;
+        err = lio_fs_readdir(dit->fsit, &(de->dentry), &(de->stat), &flink, NULL);
         if (err != 0) {   //** Nothing left to process
             tbx_free(de);
             return((err == 1) ? 0 : -EIO);
         }
+        lfs_symlink_size_update(dit->lfs, &(de->stat), flink);
 
         tbx_stack_move_to_bottom(dit->stack);
         tbx_stack_insert_below(dit->stack, de);
