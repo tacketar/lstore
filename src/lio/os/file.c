@@ -1183,7 +1183,7 @@ int rename_object(lio_object_service_fn_t *os, const char *sobj, const char *dob
 //      include_basename = 1 means to realpath the provided path
 //      include_basename = 0 means drop the basename and realpath the parent
 //                           and add the basename back.
-//      if NO path can be resolved NULL is returned
+//      if NO path can be resolved NULL is returned and rpath is an empty string
 //*************************************************************
 
 char *_osf_realpath(lio_object_service_fn_t *os, const char *path, char *rpath, int include_basename)
@@ -1209,7 +1209,10 @@ retry:
     rp = realpath(fname, real_path);
     if (!rp) {  //** This could be a bad symlink. If so retry but drop the basename
         if (file) tbx_free(file);
-        if (include_basename == -1) return(NULL);
+        if (include_basename == -1) {
+            rpath[0] = '\0';
+            return(NULL);
+        }
         include_basename = -1;
         goto retry;
     }
@@ -1825,11 +1828,13 @@ void osf_multi_attr_lock(lio_object_service_fn_t *os, lio_creds_t *creds, osfile
 
     //** Always get the primary object_name and RP since the calling program expects the RP to be locked as well
 try_again:
+    osf_internal_fd_lock(os, fd);  //** We have to lock this now since we use the object_name and attr_dir below.
+
+    //** The slots can't change since we have them locked
     n = 0;
     slot_obj = tbx_atomic_get(fd->ilock_obj);
     lock_slot[n] = slot_obj;
     lock_table[n] = osf->internal_lock[slot_obj];
-    apr_thread_mutex_lock(lock_table[n]);  //** We have to lock this now since we use the object_name below
     n++;
 
     slot_rp = tbx_atomic_get(fd->ilock_rp);
@@ -1870,7 +1875,8 @@ try_again:
             }
             ptr[j] = '\0';
 
-            lock_table[n] = osf_retrieve_lock(os, _osf_realpath(os, linkname + osf->file_path_len, rpath, 1), &lock_slot[n]);
+            if (_osf_realpath(os, linkname + osf->file_path_len, rpath, 1) == NULL) continue;   //** The target just got moved or removed
+            lock_table[n] = osf_retrieve_lock(os, rpath, &lock_slot[n]);
             log_printf(15, "checking n=%d key=%s lname=%s lrp=%s lock_slot=%d j=%d\n", n, key[i], linkname, rpath, lock_slot[n], j);
 
             //** Make sure I don't already have it in the list
@@ -1888,7 +1894,7 @@ try_again:
 
     *n_locks = n;  //** Return the lock count
 
-    apr_thread_mutex_unlock(osf->internal_lock[slot_obj]);  //** We need to unlock the object_name while we do the sorting/locking
+    osf_internal_fd_unlock(os, fd);  //** We need to unlock the FD while we do the sorting/locking
 
     //** This is done naively cause normally there will be just a few locks
     max_index = osf->internal_lock_size;
@@ -1954,23 +1960,17 @@ try_again:
 }
 
 //***********************************************************************
+// mycompare - Compares the prefix and the next file from a sorted list
+//     Returns 0 if it matches, 1 if it doesn't but there could be more matches after
+//     it, and 2 if there are no more.  For example, "dir-1" comes between "dir" and "dir/file".
+//***********************************************************************
 
 int mycompare(int n_prefix, const char *prefix, const char *fname)
 {
-    int cmp;
+    if (!fname) return(2);  //** No file
+    if (strncmp(prefix, fname, n_prefix) != 0) return(2);
 
-    if (!fname) return(1);  //** No file
-
-    cmp = strncmp(prefix, fname, n_prefix);
-    if (cmp == 0) {
-        if ((fname[n_prefix] == 0) || (fname[n_prefix] == '/')) {
-            cmp = 0;
-        } else {
-            cmp = 1;
-        }
-     }
-
-     return(cmp);
+    return(((fname[n_prefix] == 0) || (fname[n_prefix] == '/')) ? 0 : 1);
 }
 
 //***********************************************************************
@@ -1983,7 +1983,7 @@ int mycompare(int n_prefix, const char *prefix, const char *fname)
 int _get_matching_open_fd_locks(lio_object_service_fn_t *os, const char *prefix, int *lock_index, int max_locks)
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
-    int n, n_prefix;
+    int n, n_prefix, cmp;
     osfile_fd_t *fd;
     tbx_list_iter_t it;
     char *fname;
@@ -1992,18 +1992,22 @@ int _get_matching_open_fd_locks(lio_object_service_fn_t *os, const char *prefix,
     n = 0;
     it = tbx_list_iter_search(osf->open_fd_obj, (char *)prefix, 0);
     tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
-    while (mycompare(n_prefix, prefix, fname) == 0) {
-        if (n < max_locks) osf_retrieve_lock(os, fname, &(lock_index[n]));
-        n++;
+    while ((cmp = mycompare(n_prefix, prefix, fname)) != 2) {
+        if (cmp == 0) {
+            if (n < max_locks) osf_retrieve_lock(os, fname, &(lock_index[n]));
+            n++;
+        }
         tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
     }
 
     //** Do the same for the Realpaths
     it = tbx_list_iter_search(osf->open_fd_rp, (char *)prefix, 0);
     tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
-    while (mycompare(n_prefix, prefix, fname) == 0) {
-        if (n < max_locks) osf_retrieve_lock(os, fname, &(lock_index[n]));
-        n++;
+    while ((cmp = mycompare(n_prefix, prefix, fname)) != 2) {
+        if (cmp == 0) {
+            if (n < max_locks) osf_retrieve_lock(os, fname, &(lock_index[n]));
+            n++;
+        }
         tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
     }
 
@@ -2081,6 +2085,10 @@ int osf_match_open_fd_lock_try(lio_object_service_fn_t *os, const char *rp_src, 
     n = _get_matching_open_fd_locks_and_alloc(os, obj_src, n, max_locks, lock_index, start_max_locks, do_lock);
     n = _get_matching_open_fd_locks_and_alloc(os, obj_dest, n, max_locks, lock_index, start_max_locks, do_lock);
 
+    //** The realpaths are different if there's a symlink in the path and those FDs are changed as well
+    if (strcmp(rp_src, obj_src) != 0) n = _get_matching_open_fd_locks_and_alloc(os, rp_src, n, max_locks, lock_index, start_max_locks, do_lock);
+    if (strcmp(rp_dest, obj_dest) != 0) n = _get_matching_open_fd_locks_and_alloc(os, rp_dest, n, max_locks, lock_index, start_max_locks, do_lock);
+
     ilock = *lock_index;  //** Need to reget the ptr since it could have changed
 
     //** Compact them
@@ -2137,7 +2145,7 @@ int _compare_fobj_locks(int n1, int *ilock1, int n2, int *ilock2)
         while ((i1<n1) && (ilock2[i2] > ilock1[i1])) {
             i1++;
         }
-        if (ilock2[i2] != ilock1[i1]) return(1);  //** Got a miss
+        if ((i1 >= n1) || (ilock2[i2] != ilock1[i1])) return(1);  //** Got a miss
         i1++;  //** Got a match so skip to the next index for
     }
 
@@ -2199,7 +2207,6 @@ again:
 void _osf_update_fobj_path(lio_object_service_fn_t *os, fobject_lock_t *flock, const char *rp_old, const char *rp_new)
 {
     int n_old, cmp;
-//    int n_old, n_new, cmp;
     fobj_lock_t *fol;
     tbx_list_iter_t it;
     char *fname;
@@ -2207,19 +2214,19 @@ void _osf_update_fobj_path(lio_object_service_fn_t *os, fobject_lock_t *flock, c
 
     n_old = strlen(rp_old);
     do {
+        //** We always restart the iterator since we change the list
         it = tbx_list_iter_search(flock->fobj_table, (char *)rp_old, 0);
-        tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fol);
-        cmp = mycompare(n_old, rp_old, fname);
+        do {
+            tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fol);
+            cmp = mycompare(n_old, rp_old, fname);
+        } while (cmp == 1);
+
         if (cmp == 0) {  //** Got a match
             snprintf(fnew, OS_PATH_MAX, "%s%s", rp_new, fname + n_old);  //** Make the new path
 
             //** Remove/add the new entry list entry
-            tbx_list_iter_remove(&it);
+            tbx_list_remove(flock->fobj_table, fname, fol);
             tbx_list_insert(flock->fobj_table, fnew, fol);
-
-            //** Need to restart the iter since we did an update
-            it = tbx_list_iter_search(flock->fobj_table, (char *)rp_old, 0);
-            tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fol);
         }
     } while (cmp == 0);
 
@@ -2243,22 +2250,28 @@ void _osf_update_open_fd_path_obj(lio_object_service_fn_t *os, const char *prefi
 
     n_old = strlen(prefix_old);
     do {
-        //** We always restart the iterator since we kick out when finished
+        //** We always restart the iterator since we change the list
         it = tbx_list_iter_search(osf->open_fd_obj, (char *)prefix_old, 0);
-        tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
-        cmp = mycompare(n_old, prefix_old, fname);
+        do {
+            tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
+            cmp = mycompare(n_old, prefix_old, fname);
+        } while (cmp == 1);
+
         if (cmp == 0) {  //** Got a match
             snprintf(fnew, OS_PATH_MAX, "%s%s", prefix_new, fname + n_old);  //** Make the new path
+
+            //** Remove/add the new entry list entry
+            tbx_list_remove(osf->open_fd_obj, fname, fd);
+            tbx_list_insert(osf->open_fd_obj, fnew, fd);
+
             if (fd->opath != fd->object_name) tbx_free(fd->object_name);   //** Only free it if it's not the original path that's immutable
             fd->object_name = tbx_stk_strdup(fnew);
-            osf_retrieve_lock(fd->os, fd->object_name, &ilock);  //** And also the ilock_obj index
-            tbx_atomic_set(fd->ilock_obj, ilock);
             if (fd->attr_dir) tbx_free(fd->attr_dir);
             fd->attr_dir = object_attr_dir(os, osf->file_path, fd->object_name, fd->ftype);
 
-            //** Remove/add the new entry list entry
-            tbx_list_iter_remove(&it);
-            tbx_list_insert(osf->open_fd_obj, fnew, fd);
+            //** Change the lock slot last. We don't have the new slot locked so others can use the FD as soon as it's changed
+            osf_retrieve_lock(fd->os, fd->object_name, &ilock);
+            tbx_atomic_set(fd->ilock_obj, ilock);
         }
     } while (cmp == 0);
 
@@ -2277,25 +2290,26 @@ void _osf_update_open_fd_path_rp(lio_object_service_fn_t *os, const char *prefix
     osfile_fd_t *fd;
     tbx_list_iter_t it;
     char *fname;
-    char fnew[OS_PATH_MAX];
 
     n_old = strlen(prefix_old);
     do {
+        //** We always restart the iterator since we change the list
         it = tbx_list_iter_search(osf->open_fd_rp, (char *)prefix_old, 0);
-        tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
-        cmp = mycompare(n_old, prefix_old, fname);
+        do {
+            tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
+            cmp = mycompare(n_old, prefix_old, fname);
+        } while (cmp == 1);
+
         if (cmp == 0) {  //** Got a match
             snprintf(fd->realpath, OS_PATH_MAX, "%s%s", prefix_new, fname + n_old);  //** Make the new path
-            osf_retrieve_lock(fd->os, fd->realpath, &ilock);  //** And also the ilock_obj index
-            tbx_atomic_set(fd->ilock_rp, ilock);
 
             //** Remove/add the new entry list entry
-            tbx_list_iter_remove(&it);
-            tbx_list_insert(osf->open_fd_rp, fnew, fd);
+            tbx_list_remove(osf->open_fd_rp, fname, fd);
+            tbx_list_insert(osf->open_fd_rp, fd->realpath, fd);
 
-            //** Need to restart the iter since we did an update
-            it = tbx_list_iter_search(osf->open_fd_rp, (char *)prefix_old, 0);
-            tbx_list_next(&it, (tbx_list_key_t **)&fname, (tbx_list_data_t **)&fd);
+            //** Change the lock slot last. We don't have the new slot locked so others can use the FD as soon as it's changed
+            osf_retrieve_lock(fd->os, fd->realpath, &ilock);
+            tbx_atomic_set(fd->ilock_rp, ilock);
         }
     } while (cmp == 0);
 
@@ -3011,7 +3025,7 @@ try_again:
 
     //** IF we made it here we have to try again
     apr_thread_mutex_unlock(osf->internal_lock[s1]);
-    apr_thread_mutex_unlock(osf->internal_lock[s2]);
+    if (s1 != s2) apr_thread_mutex_unlock(osf->internal_lock[s2]);
     goto try_again;
 
     return;
@@ -3288,7 +3302,7 @@ int osf_next_object(osf_object_iter_t *it, char **myfname, int *prefix_len, int 
 
                 i = os_local_filetype_stat(fullname, &link_stat, &object_stat);
                 if ((i & OS_OBJECT_SYMLINK_FLAG) || (strchr(itl->entry, '/'))) {
-                     _osf_realpath(it->os, fname, rp, 1);
+                     if (_osf_realpath(it->os, fname, rp, 1) == NULL) continue;  //** The directory just got moved or removed
                 } else {
                     snprintf(rp, sizeof(rp), "%s/%s", itl->realpath, itl->entry);
                 }
@@ -5220,8 +5234,12 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
     //** open files there would be changed to use the symlink's new name.
     snprintf(sfname, OS_PATH_MAX, "%s%s", osf->file_path, src_path);
     ftype = lio_os_local_filetype(sfname);
-    if ((osaz_object_remove(osf->osaz, creds, NULL,  _osf_realpath(os, src_path, srpath, ((ftype & OS_OBJECT_SYMLINK_FLAG) ? 0 : 1))) == 0) ||
-            (osaz_object_create(osf->osaz, creds, NULL, _osf_realpath(os, dest_path, drpath, 0)) == 0)) {
+    if ((_osf_realpath(os, src_path, srpath, ((ftype & OS_OBJECT_SYMLINK_FLAG) ? 0 : 1)) == NULL) || (_osf_realpath(os, dest_path, drpath, 0) == NULL)) {
+        _op_set_status(status, OP_STATE_FAILURE, ENOENT);
+        return(status);
+    }
+
+    if ((osaz_object_remove(osf->osaz, creds, NULL, srpath) == 0) || (osaz_object_create(osf->osaz, creds, NULL, drpath) == 0)) {
         status = gop_failure_status;
         status.error_code = EACCES;
         return(gop_failure_status);
@@ -5912,10 +5930,13 @@ gop_op_status_t osf_get_multiple_attr_immediate_fn(void *arg, int id)
 
     //** Open the object
     memset(&op_open, 0, sizeof(op_open));
+    if (_osf_realpath(op->os, op->path, rpath, 0) == NULL) {
+        _op_set_status(status, OP_STATE_FAILURE, ENOENT);
+        return(status);
+    }
     op_open.os = op->os;
     op_open.creds = op->creds;
     op_open.path = tbx_stk_strdup(op->path);
-    _osf_realpath(op->os, op->path, rpath, 0);
     op_open.realpath = rpath;
     op_open.id = tbx_stk_strdup(an_cred_get_descriptive_id(op->creds, NULL));
     op_open.fd = &fd;
@@ -6205,10 +6226,13 @@ gop_op_status_t osf_set_multiple_attr_immediate_fn(void *arg, int id)
 
     //** Open the object
     memset(&op_open, 0, sizeof(op_open));
+    if (_osf_realpath(op->os, op->path, rpath, 0) == NULL) {
+        _op_set_status(status, OP_STATE_FAILURE, ENOENT);
+        return(status);
+    }
     op_open.os = op->os;
     op_open.creds = op->creds;
     op_open.path = tbx_stk_strdup(op->path);
-    _osf_realpath(op->os, op->path, rpath, 0);
     op_open.realpath = rpath;
     op_open.id = tbx_stk_strdup(an_cred_get_descriptive_id(op->creds, NULL));
     op_open.fd = &fd;
@@ -6370,7 +6394,9 @@ os_attr_iter_t *osfile_create_attr_iter(lio_object_service_fn_t *os, lio_creds_t
     assert_result(tbx_apr_pool_create(&(it->mpool), NULL), APR_SUCCESS);
     it->va_index = apr_hash_first(it->mpool, osf->vattr_hash);
 
+    osf_internal_fd_lock(os, fd);  //** The attr_dir changes if the object is renamed
     it->d = opendir(fd->attr_dir);
+    osf_internal_fd_unlock(os, fd);
     it->regex = attr;
     it->fd = fd;
     it->creds = creds;
@@ -6805,6 +6831,12 @@ gop_op_status_t osfile_open_object_fn(void *arg, int id)
     }
 
     rp = (op->realpath) ? op->realpath : _osf_realpath(op->os, op->path, rpath, 1);
+    if (rp == NULL) {  //** It just got moved or removed
+        _op_set_status(status, OP_STATE_FAILURE, ENOENT);
+        tbx_free(op->path);
+        op->path = NULL;  //** Make sure it's not accidentally freed twice
+        return(status);
+    }
     if (osaz_object_access(osf->osaz, op->creds, op->ug, rp, op->mode) == 0)  {
         _op_set_status(status, OP_STATE_FAILURE, EACCES);
         tbx_free(op->path);
@@ -6827,18 +6859,35 @@ gop_op_status_t osfile_open_object_fn(void *arg, int id)
     strncpy(fd->realpath, rp, OS_PATH_MAX-1); fd->realpath[OS_PATH_MAX-1] = '\0';
     fd->attr_dir = object_attr_dir(op->os, osf->file_path, fd->object_name, ftype);
 
-    //** No need to lock the realpath since we aren't being monitored yet
-    err = full_object_lock(FOL_OS, osf->os_lock, fd, fd->mode, op->max_wait, 0);  //** Do a full lock if needed
+    //** Add us to the open file list. This has to be done before getting the lock so if we have to
+    //** wait for it and the object is renamed while we're waiting then our paths are also updated.
+    apr_thread_mutex_lock(osf->open_fd_lock);
+    tbx_list_insert(osf->open_fd_obj, fd->object_name, fd);
+    tbx_list_insert(osf->open_fd_rp, fd->realpath, fd);
+    apr_thread_mutex_unlock(osf->open_fd_lock);
 
-    log_printf(15, "full_object_lock=%d fname=%s uuid=" LU " max_wait=%d fd=%p fd->fol=%p\n", err, fd->opath, fd->uuid, op->max_wait, fd, fd->fol);
-    if (err != 0) {  //** Either a timeout or abort occured
+    err = 0;
+    if (lio_os_local_filetype(fname) <= 0) {  //** It was renamed before we made it on the list
+        err = ENOENT;
+    } else if (full_object_lock(FOL_OS, osf->os_lock, fd, fd->mode, op->max_wait, 1) != 0) {  //** Do a full lock if needed
+        err = ETIMEDOUT;   //** Either a timeout or abort occured
         notify_printf(osf->olog, 1, op->creds, "ERROR: osfile_open_object_fn -- failed getting lock! fname=%s mode=%d max_wait=%d\n", op->path, op->mode, op->max_wait);
+    }
+
+    log_printf(15, "err=%d fname=%s uuid=" LU " max_wait=%d fd=%p fd->fol=%p\n", err, fd->opath, fd->uuid, op->max_wait, fd, fd->fol);
+    if (err != 0) {
+        apr_thread_mutex_lock(osf->open_fd_lock);
+        tbx_list_remove(osf->open_fd_obj, fd->object_name, fd);
+        tbx_list_remove(osf->open_fd_rp, fd->realpath, fd);
+        apr_thread_mutex_unlock(osf->open_fd_lock);
+
         *(op->fd) = NULL;
+        if (fd->object_name != fd->opath) tbx_free(fd->object_name);  //** These are different if it was renamed while waiting
         tbx_free(fd->attr_dir);
         tbx_free(fd);
         tbx_free(op->path);
         op->path = NULL;  //** Make sure it's not accidentally freed twice
-        _op_set_status(status, OP_STATE_FAILURE, ETIMEDOUT);
+        _op_set_status(status, OP_STATE_FAILURE, err);
         return(status);
     } else {
         *(op->fd) = (os_fd_t *)fd;
@@ -6847,12 +6896,6 @@ gop_op_status_t osfile_open_object_fn(void *arg, int id)
         status = gop_success_status;
         if ((fd->mode & (OS_MODE_READ_BLOCKING|OS_MODE_WRITE_BLOCKING)) != 0)  tbx_notify_printf(osf->olog, 1, fd->id, "OBJECT_OPEN: fname=%s mode=%d\n",fd->opath, fd->mode);
     }
-
-    //** Also add us to the open file list
-    apr_thread_mutex_lock(osf->open_fd_lock);
-    tbx_list_insert(osf->open_fd_obj, fd->object_name, fd);
-    tbx_list_insert(osf->open_fd_rp, fd->realpath, fd);
-    apr_thread_mutex_unlock(osf->open_fd_lock);
 
     return(status);
 }
