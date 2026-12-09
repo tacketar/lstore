@@ -977,7 +977,7 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
                    return(status);
                 }
             }
-        } else if ((sdir) && (dtype & OS_OBJECT_SYMLINK_FLAG)) {  //** Can't replace a symlink with a directory
+        } else if (sdir) {  //** Can't replace a file or symlink with a directory
             status.op_status = OP_STATE_FAILURE; status.error_code = ENOTDIR;
             return(status);
         }

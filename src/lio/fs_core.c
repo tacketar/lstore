@@ -2656,7 +2656,7 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
     tbx_stack_t *files;
     const char *path[4];
     char *moving[4], *rold, *rnew;
-    int err, relocated;
+    int err, relocated, ftype;
 
     log_printf(2, "oldname=%s newname=%s\n", oldname, newname);
 
@@ -2691,7 +2691,14 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
     //** It's moved out of the way and gets removed when it's closed
     err = relocated = 0;
     if (dest) {
-        err = (lio_fs_exists(fs, rold) != 0) ? _fs_pending_delete_relocate_object(fs, rnew) : -ENOENT;
+        ftype = lio_fs_exists(fs, rold);
+        if (ftype == 0) {
+            err = -ENOENT;
+        } else if ((ftype & OS_OBJECT_DIR_FLAG) && ((ftype & OS_OBJECT_SYMLINK_FLAG) == 0)) {  //** Can't replace a file with a directory
+            err = -ENOTDIR;
+        } else {
+            err = _fs_pending_delete_relocate_object(fs, rnew);
+        }
         fs_lock(fs);
         relocated = strcmp(dest->fname, rnew);
         fs_unlock(fs);
