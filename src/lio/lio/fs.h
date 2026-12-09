@@ -48,6 +48,7 @@ LIO_API int lio_fs_same_namespace(lio_fs_t *fs1, lio_fs_t *fs2);
 LIO_API int lio_fs_stat(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, struct stat *stat, char **symlink, int stat_symlink, int no_cache_stat_if_file);
 LIO_API int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, struct stat *stat, int *ftype, char **symlink, int stat_symlink, int no_cache_stat_if_file);
 LIO_API int lio_fs_fstat(lio_fs_t *fs, lio_fd_t *fd, struct stat *sbuf);
+LIO_API int lio_fs_stat_open_inode(lio_fs_t *fs, lio_os_authz_local_t *ug, ex_id_t ino, struct stat *sbuf, int no_cache_stat_if_file);
 LIO_API lio_fs_dir_iter_t *lio_fs_opendir(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int stat_symlink);
 LIO_API int lio_fs_realpath(lio_fs_t *fs, const char *path, char *realpath);
 LIO_API void lio_fs_real_paths_set(lio_fs_t *fs, int state);

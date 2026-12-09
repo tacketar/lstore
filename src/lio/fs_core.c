@@ -857,16 +857,6 @@ int lio_fs_stat(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, struc
 }
 
 //*************************************************************************
-// lio_fs_fstat - Does a stat on the open file.
-//*************************************************************************
-
-int lio_fs_fstat(lio_fs_t *fs, lio_fd_t *fd, struct stat *sbuf)
-{
-    int ftype;
-    return(lio_fs_stat_full(fs, NULL, fd->path, sbuf, &ftype, NULL, 1, 0));
-}
-
-//*************************************************************************
 // lio_fs_fadvise - Same as posix_fadvise()
 //   Currently this does nothing.
 //*************************************************************************
@@ -2254,6 +2244,102 @@ int lio_fs_close(lio_fs_t *fs, lio_fd_t *fd)
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FCLOSE].finished);
     FS_MON_OBJ_DESTROY();
     return(0);
+}
+
+//*****************************************************************
+// _fs_open_file_is_moving - Returns 1 if the open file is being moved and 0 otherwise
+//
+//     NOTE: The fs lock should be held
+//*****************************************************************
+
+int _fs_open_file_is_moving(lio_fs_t *fs, fs_open_file_t *fop)
+{
+    return((fop->move_count > 0) || (_fs_path_is_moving(fs, fop->fname)));
+}
+
+//*****************************************************************
+// _fs_open_file_by_inode - Returns the open file using the inode or NULL if it's not open
+//
+//     NOTE: The fs lock should be held
+//*****************************************************************
+
+fs_open_file_t *_fs_open_file_by_inode(lio_fs_t *fs, ex_id_t ino)
+{
+    lio_file_handle_t *fh;
+    fs_open_file_t *fop = NULL;
+
+    lio_lock(fs->lc);
+    fh = _lio_get_file_handle(fs->lc, ino);
+    if (fh) {
+        fop = apr_hash_get(fs->open_files, fh->fname, APR_HASH_KEY_STRING);
+        if ((fop) && (fop->sid != fh->sid)) fop = NULL;  //** The name is being used by something else
+    }
+    lio_unlock(fs->lc);
+
+    return(fop);
+}
+
+//*****************************************************************
+// fs_open_file_stat - Does a stat on the open file.  The file could've been renamed or
+//     removed after it was opened so it uses the file's current name and keeps it from
+//     being moved until it's done.
+//
+//     NOTE: The fs lock should be held and the file isn't being moved.  The lock is released on return
+//*****************************************************************
+
+int fs_open_file_stat(lio_fs_t *fs, lio_os_authz_local_t *ug, fs_open_file_t *fop, ex_id_t ino, struct stat *sbuf, int no_cache_stat_if_file)
+{
+    char *busy;
+    int err, ftype;
+
+    busy = _fs_path_add(fs->busy, fop->fname);
+    fs_unlock(fs);
+
+    err = lio_fs_stat_full(fs, ug, busy, sbuf, &ftype, NULL, 1, no_cache_stat_if_file);
+
+    fs_lock(fs);
+    _fs_path_remove(fs->busy, busy);
+    fs_unlock(fs);
+
+    //** Make sure it's the same file.  Another client could have replaced it
+    if ((err == 0) && ((ex_id_t)sbuf->st_ino != ino)) err = -ENOENT;
+
+    return(err);
+}
+
+//*****************************************************************
+// lio_fs_fstat - Does a stat on the open file.
+//*****************************************************************
+
+int lio_fs_fstat(lio_fs_t *fs, lio_fd_t *fd, struct stat *sbuf)
+{
+    fs_open_file_t *fop = fd->fs_fop;
+    int ftype;
+
+    if (fop == NULL) return(lio_fs_stat_full(fs, NULL, fd->path, sbuf, &ftype, NULL, 1, 0));
+
+    fs_lock(fs);
+    while (_fs_open_file_is_moving(fs, fop)) _fs_wait(fs);
+    return(fs_open_file_stat(fs, NULL, fop, fd->fh->ino, sbuf, 0));
+}
+
+//*****************************************************************
+// lio_fs_stat_open_inode - Does a stat on the inode if it's an open file.
+//     Returns -ENOENT if it's not open
+//*****************************************************************
+
+int lio_fs_stat_open_inode(lio_fs_t *fs, lio_os_authz_local_t *ug, ex_id_t ino, struct stat *sbuf, int no_cache_stat_if_file)
+{
+    fs_open_file_t *fop;
+
+    fs_lock(fs);
+    while ((fop = _fs_open_file_by_inode(fs, ino)) != NULL) {  //** It could be closed while we're waiting
+        if (_fs_open_file_is_moving(fs, fop) == 0) return(fs_open_file_stat(fs, ug, fop, ino, sbuf, no_cache_stat_if_file));
+        _fs_wait(fs);
+    }
+    fs_unlock(fs);
+
+    return(-ENOENT);
 }
 
 //***********************************************************************

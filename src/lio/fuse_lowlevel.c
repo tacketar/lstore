@@ -472,9 +472,16 @@ void ll_stat(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
     lio_os_authz_local_t ug;
     int force_os = 0;
 
+    //** If it's open then use the file's current name
     if (fd) {
         err = lio_fs_fstat(lfs->fs, fd, &sbuf);
-    } else { //** Got to do an inode lookup
+        if (err != 0) force_os = 1;   //** Another client could have moved it so get the path from the LServer
+    } else {
+        err = lio_fs_stat_open_inode(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), ino, &sbuf, lfs->no_cache_stat_if_file);
+        _lfs_hint_release(lfs, &ug);
+    }
+
+    if (err != 0) { //** Got to do an inode lookup
         //** See if we have a valid inode
 retry:
         if ((ll_inode2path(lfs, ino, path, &ftype, &force_os) != 0) && (force_os == 1)) {
@@ -485,6 +492,7 @@ retry:
         //** Do the FS stat call
         err = ll_fs_stat(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, &sbuf, &ftype);
         _lfs_hint_release(lfs, &ug);
+        if ((err == 0) && (sbuf.st_ino != ino) && (ino != FUSE_ROOT_ID)) err = -ENOENT;  //** The path is being used by something else now
         if (err != 0) {
             if (force_os == 0) { force_os = 1; goto retry; }
             fuse_reply_err(req, -err);
@@ -540,11 +548,11 @@ retry:
 	}
 
 	if (to_set & FUSE_SET_ATTR_SIZE) {
-        err = lio_fs_truncate(lfs->fs, &ug, fname, attr->st_size);
+        err = (fd) ? lio_fs_ftruncate(lfs->fs, fd, attr->st_size) : lio_fs_truncate(lfs->fs, &ug, fname, attr->st_size);
         if (err) goto oops;
 	}
 
-    err = ll_fs_stat(lfs, &ug, fname, &sbuf, &ftype);
+    err = (fd) ? lio_fs_fstat(lfs->fs, fd, &sbuf) : ll_fs_stat(lfs, &ug, fname, &sbuf, &ftype);
     if (err != 0) goto oops;
 
     _lfs_hint_release(lfs, &ug);
