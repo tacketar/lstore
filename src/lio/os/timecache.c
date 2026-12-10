@@ -734,8 +734,8 @@ int _ostc_lio_cache_tree_walk(lio_object_service_fn_t *os, char *fname, tbx_stac
         if (next == NULL) {  //** Check if at the end
             if (fname[i] == 0) { //** Yup at the end
                 if (add_terminal_info != NULL)  { //** Want to add the terminal
-                    if (curr) { //** Make sure we have something to add it to
-                        if ((add_terminal_info->ftype & OS_OBJECT_FILE_FLAG) && ((add_terminal_info->ftype & OS_OBJECT_SYMLINK) == 0) && (add_terminal_info->link_count > 1)) {
+                    if ((curr) && (curr->objects)) { //** Make sure we have something to add it to.  Only a directory can hold it
+                        if ((add_terminal_info->ftype & OS_OBJECT_FILE_FLAG) && ((add_terminal_info->ftype & OS_OBJECT_SYMLINK_FLAG) == 0) && (add_terminal_info->link_count > 1)) {
                             hard = apr_hash_get(ostc->hardlink_objects, &(add_terminal_info->inode), sizeof(ex_id_t));
                             if (!hard) {
                                 hard = new_ostcdb_object(NULL, add_terminal_info, apr_time_now() + ostc->entry_timeout, ostc->mpool);
@@ -788,7 +788,9 @@ int _ostc_lio_cache_tree_walk(lio_object_service_fn_t *os, char *fname, tbx_stac
                 merge_prefix_with_link(merged_prefix, fname, prefix_len, next->link);
                 tbx_stack_init(&rtree);
                 tbx_stack_dup(tree, &rtree);
-                if (_ostc_lio_cache_tree_walk(os, next->link, &rtree, NULL, add_terminal_info, max_recurse-1) != 0) {
+                //** The link isn't the terminal so the terminal's info doesn't apply to what it points to.  If that isn't
+                //** cached the walk fails, rather than making it with the wrong type and inode.
+                if (_ostc_lio_cache_tree_walk(os, next->link, &rtree, NULL, NULL, max_recurse-1) != 0) {
                     tbx_stack_empty(&rtree, 0);
                     err = -1;
                     goto finished;
