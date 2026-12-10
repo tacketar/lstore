@@ -1158,6 +1158,19 @@ void lio_destroy_nl(lio_config_t *lio)
         return;
     }
 
+    //** If we're a server stop taking requests and shut down the ongoing server before any of the services.  Shutting
+    //** it down closes whatever the clients still have open, and those closes go to the services (os, authn) that
+    //** registered them.  The services that have their own address do the same thing for their own portal.
+    gop_mq_portal_t *portal = lio_lookup_service(lio->ess, ESS_RUNNING, ESS_SERVER_PORTAL);
+    if (portal) {
+        gop_mq_portal_remove(lio->mqc, portal);
+        gop_mq_ongoing_t *ons = lio_lookup_service(lio->ess, ESS_RUNNING, ESS_ONGOING_SERVER);
+        if (ons) gop_mq_ongoing_destroy(ons);
+        gop_mq_portal_destroy(portal);
+        remove_service(lio->ess, ESS_RUNNING, ESS_ONGOING_SERVER);
+        remove_service(lio->ess, ESS_RUNNING, ESS_SERVER_PORTAL);
+    }
+
     //** Destroy the recovery log if it  exists
     seg = lio_lookup_service(lio->ess, ESS_RUNNING, "recovery_segment");
     remove_service(lio->ess, ESS_RUNNING, "recovery_segment");
@@ -1211,15 +1224,7 @@ void lio_destroy_nl(lio_config_t *lio)
     tbx_free(lio->os_section);
 
 
-    if (_lc_object_destroy(lio->mq_section) <= 0) {  //** Destroy the MQ context
-        //** Also shutdown the server portal and ongoing server if loaded
-        gop_mq_portal_t *portal = lio_lookup_service(lio->ess, ESS_RUNNING, ESS_SERVER_PORTAL);
-        if (portal) {
-            gop_mq_portal_remove(lio->mqc, portal);
-            gop_mq_ongoing_t *ons = lio_lookup_service(lio->ess, ESS_RUNNING, ESS_ONGOING_SERVER);
-            if (ons) gop_mq_ongoing_destroy(ons);
-            gop_mq_portal_destroy(portal);
-        }
+    if (_lc_object_destroy(lio->mq_section) <= 0) {  //** Destroy the MQ context.  The server portal and ongoing server are already gone
         gop_mq_destroy_context(lio->mqc);
     }
     tbx_free(lio->mq_section);
