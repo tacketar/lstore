@@ -73,8 +73,9 @@ int main(int argc, char **argv)
 
     rg_mode = lio_parse_path_options(&argc, argv, lio_gc->auto_translate, &tuple, &rp_single, &ro_single);
 
+    //** lio_init() and the path options can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
@@ -87,7 +88,8 @@ int main(int argc, char **argv)
             i++;
         }
 
-    } while ((start_option - i < 0) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_option = i;
 
     piter = tbx_stdinarray_iter_create(argc-start_option, (const char **)&(argv[start_option]));
