@@ -163,27 +163,6 @@ static void stream_conc(int n)
 }
 
 //** --- 3. WQ
-static void wq_mode()
-{
-    lio_fd_t *r, *w; char b[4096]; int n;
-    fill('A', 4*MI);
-    memset(b, 'B', sizeof(b));
-    w = fopen_lio("r+"); lio_wq_enable(w, 64);
-    n = lio_write(w, b, 4096, 0, NULL);
-    printf("WQ writer alone:                               write returned %d\n", n);
-    fclose_lio(w);
-    r = fopen_lio("r");  lio_wq_enable(r, 64);
-    w = fopen_lio("r+"); lio_wq_enable(w, 64);
-    n = lio_write(w, b, 4096, 0, NULL);
-    printf("WQ reader opened first, then a writer:         write returned %d%s\n", n, (n != 4096) ? "  <-- valid write refused" : "");
-    fclose_lio(w); fclose_lio(r);
-    w = fopen_lio("r+"); lio_wq_enable(w, 64);
-    r = fopen_lio("r");  lio_wq_enable(r, 64);
-    n = lio_write(r, b, 4096, 0, NULL);
-    printf("WQ writer opened first, write on READ-ONLY fd: write returned %d%s\n", n, (n == 4096) ? "  <-- should have been refused" : "");
-    fclose_lio(r); fclose_lio(w);
-}
-
 static void wq_close(int n, int delay)
 {
     lio_fd_t *fd; char b[4096]; int i;
@@ -903,6 +882,51 @@ static void past_end()
     fd = fopen_lio("w+"); RD(0, 4096); check("empty file", OKST(e) && !count_bad(b, 0, 4096, 0, &f), "status=%d data_size=" XOT, e, fd->fh->data_size); fclose_lio(fd); free(b);
     printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail);
 }
+//** --- The write queue is shared by every handle on the file.  Each handle's own open mode decides if it can write
+static void wq_mode()
+{
+    ex_off_t sz[2] = { 5000, 4*MI }; lio_fd_t *r, *w; char b[1000], m[100]; int n, i;
+    memset(b, 'B', sizeof(b));
+    for (i=0; i<2; i++) {
+        fill('A', sz[i]); printf(" %" PRId64 " byte file\n", sz[i]);
+        w = fopen_lio("r+"); lio_wq_enable(w, 64);
+        n = lio_write(w, b, 1000, 0, NULL); check("   writer alone: write", n == 1000, "returned %d", n);
+        fclose_lio(w);
+        r = fopen_lio("r");  lio_wq_enable(r, 64);
+        w = fopen_lio("r+"); lio_wq_enable(w, 64);
+        n = lio_write(w, b, 1000, 1000, NULL); check("   read only handle opened first, then a writer: write", n == 1000, "returned %d", n);
+        fclose_lio(w); fclose_lio(r);
+        w = fopen_lio("r+"); lio_wq_enable(w, 64);
+        r = fopen_lio("r");  lio_wq_enable(r, 64);
+        n = lio_write(r, b, 1000, 2000, NULL); check("   writer opened first: write on the read only handle fails", n != 1000, "returned %d", n);
+        fclose_lio(r); fclose_lio(w);
+        r = fopen_lio("r"); snprintf(m, sizeof(m), "   size afterwards"); check(m, lio_size(r) == sz[i], "size=%" PRId64, lio_size(r));
+        check_bytes("   the 2 writes are there", r, 0, 2000, 'B'); check_bytes("   and nothing else changed", r, 2000, 1000, 'A'); fclose_lio(r);
+    }
+    printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail);
+}
+
+//** --- lio_seek from the end, then writing there.  Small files are kept in the metadata so their segment is empty
+static void seek_end()
+{
+    ex_off_t sz[2] = { 5000, 3*MI }, p; lio_fd_t *fd; char b[100]; int n, i;
+    memset(b, 'B', sizeof(b));
+    for (i=0; i<2; i++) {
+        fill('A', sz[i]); printf(" %" PRId64 " byte file\n", sz[i]);
+        fd = fopen_lio("r+");
+        p = lio_seek(fd, 0, SEEK_END); check("   seek(0, SEEK_END) is the size", p == sz[i], "got %" PRId64 " want %" PRId64, p, sz[i]);
+        n = lio_write(fd, b, 100, -1, NULL); check("   write there", n == 100, "returned %d", n);
+        p = lio_seek(fd, 0, SEEK_CUR); check("   position after the write", p == sz[i]+100, "got %" PRId64 " want %" PRId64, p, sz[i]+100);
+        p = lio_seek(fd, -50, SEEK_END); check("   seek(-50, SEEK_END) counts what was just written", p == sz[i]+50, "got %" PRId64 " want %" PRId64, p, sz[i]+50);
+        n = lio_write(fd, b, 10, -1, NULL); check("   write there", n == 10, "returned %d", n);
+        p = lio_seek(fd, 20, SEEK_END); check("   seek(20, SEEK_END) goes past the end", p == sz[i]+120, "got %" PRId64 " want %" PRId64, p, sz[i]+120);
+        fclose_lio(fd);
+        fd = fopen_lio("r"); check("   size afterwards", lio_size(fd) == sz[i]+100, "size=%" PRId64 " want %" PRId64, lio_size(fd), sz[i]+100);
+        check_bytes("   the start wasn't touched", fd, 0, sz[i], 'A'); check_bytes("   the writes are at the end", fd, sz[i], 100, 'B'); fclose_lio(fd);
+    }
+    printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail);
+}
+
 static void fail_test() { fail_stream(); fail_meta(); fail_tier(); printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail); }
 
 int main(int argc, char **argv)
@@ -922,6 +946,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "flushempty")) flush_empty(n ? n : 20);
     else if (!strcmp(mode, "truncread")) trunc_read(n ? n : 15);
     else if (!strcmp(mode, "wqmode")) wq_mode();
+    else if (!strcmp(mode, "seekend")) seek_end();
     else if (!strcmp(mode, "wqclose")) wq_close(20, n);
     else if (!strcmp(mode, "wqboff")) wq_boff();
     else if (!strcmp(mode, "append")) { append_test(1); append_test(n ? n : 4); }
