@@ -112,6 +112,9 @@ running the build: `server.sh start` runs `HT_SERVER_CMD`, and `server.sh stop` 
   shows any sanitizer errors in the output of the server `server.sh start` started.
 - Set `HT_SERVER_LOG` to the output file `server.sh start` names, so the regression runs report the server's
   sanitizer errors.
+- `srvstop.sh normal|encrypted` checks that the server shuts down cleanly while a client still has files open and a
+  lock waiting (`holdopen` holds them). It stops and starts your server, so it isn't in the regression runs. It refuses
+  to run if someone else's server has the port, and if yours was running it's started again at the end.
 
 ## FUSE and the wrapper
 
@@ -139,10 +142,10 @@ Both take sections as arguments (`./run_links.sh hl locks`) and run all of them 
 | `cache` | `hl_test` `rx` and `rl` with the attribute cache (`os_timecache`) |
 | `wrapper` | `sdw.sh` in both areas, with an extra wrapper mount entry (`--fs <prefix>/<top>:/<top>`) |
 | `symdirs` | `hl_test`'s symlinked directory modes: plain, with the attribute cache, with lock mode 2 |
-| `hl` | 20 `hl_test` modes in both areas, 11 with the attribute cache, 10 with lock mode 2 |
+| `hl` | 21 `hl_test` modes in both areas, 11 with the attribute cache, 10 with lock mode 2 |
 | `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh`, `osrm.sh` |
 | `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level |
-| `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server |
+| `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server, `oscopy.sh` in-process and in both areas |
 
 **`run_io.sh`**: reads, writes, truncates, appends, copies, the cache and the wrapper, about 1 hour 5 minutes, half of
 it `lio_rw_test`.
@@ -150,11 +153,11 @@ it `lio_rw_test`.
 | Section | What runs |
 |---|---|
 | `symlinks` | `sym_test` in both areas with five setups (default, stream buffer, `cache-direct`, attribute cache, write merging), `sym_test lock` with lock modes 1 and 2, `psym.sh` |
-| `race` | `race_test`: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends, the stream buffer on and off, flushes |
+| `race` | `race_test`: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends, the stream buffer on and off, flushes, the write queue with read only handles (`wqmode`), seeking from the end (`seekend`) |
 | `append` | `append_test`: appends, `readv`, `writev`, appends racing truncates, reopening |
-| `open` | `open_test` in five setups, `cpself.sh` in both areas |
-| `wrapper` | `posix_test` and `wrap_test` through the wrapper |
-| `fuse` | `posix_test` on both FUSE APIs |
+| `open` | `open_test` in five setups, `cpself.sh` in both areas, `lio_rm` with no paths (it should exit with 2) |
+| `wrapper` | `posix_test` (`trunc`, `append`, `readonly`, `seekend`) and `wrap_test` through the wrapper |
+| `fuse` | `posix_test` (the same 4 modes) on both FUSE APIs |
 | `cache` | `size_test`, `trunc_test`, `sysstats_test`, `clone_test`, `fscopy_test`, `fsrange_test`, `conc_test`, `leak_test`, `stats_test`, every `range_test` case, `copy_test.sh` |
 | `counters` | `hit_test`, `ppage_test`, `user_test` |
 | `rw` | `lio_rw_test` with the write queue and with aio, if `HT_RW_PARAMS` (default `$HT_BUILD/rw_params.cfg`) exists |
@@ -169,7 +172,6 @@ As of commit `fd0d6f96` (2026-12-09), on the dev2 test setup. The numbers are fr
 | `run_links.sh locks`: `lkwx` `stress` | Usually 1 wrong: a lock is still held at the end | Bug 26: the client gives up on an open after the same `max_wait` the server waits, so a lock granted at the deadline is never closed (`remote_client.c`, `osrc_open_object`) |
 | `run_io.sh fuse`: `posix_test append` on both APIs | 2 wrong: `opened with O_APPEND then turned off` | FUSE ignores turning `O_APPEND` off with `fcntl`. An older problem; the wrapper passes the same test |
 | `run_io.sh append`: `appends 2` with `cache-direct` | `rc=124`, timed out, in both areas | Only slow: about 20 appends a second, since each one rereads and rewrites data on the depots. It passes with a longer limit |
-| `server.sh stop` after the regression runs | heap-use-after-free in `osfile_close_object` (`os/file.c:7061`), from `ongoing_close_wait`, after `os_remote_server_destroy` has freed the object service | Bug 13: the server can crash on shutdown while it's still closing clients' files. A server with no clients stops cleanly |
 | `run_io.sh cache`: `trunc_test` | Old data reads back after a shrink and regrow | The deferred LUN regrow issue |
 | `lkwx.sh caseflock` (not in the regression runs) | 4 or 5 wrong, all in case 8: `readers behind the one that's closed` | By design over the network: the server's close waits for requests still in progress on the same handle (`os/remote_server.c:1428`), so the closed file's lock request runs to its timeout and the readers behind it time out. In-process (`osl.sh lkw caseflock`) it passes |
 | `fuse_posix.sh other` (not in the regression runs) | 2 wrong: `link, unlink` gives `ENOENT` | Bug 23: the server's inode lookup fails for a hard-linked file once its first name is removed |
@@ -239,6 +241,7 @@ Each script's header has its usage. These are the programs.
 | `so` | Opening, writing and closing through a link while the directory it points to is renamed back and forth |
 | `sv` | Switching what a link points to while other threads use it. An open should never fail |
 | `sx` | One process switches what a link points to while another opens it. `hl_test.sh` runs the two halves, `sx1` (the switcher) and `sx0` (the opener), at the same time; either alone tests nothing. About 7% of the opens fail while the link is being replaced. That's counted, not treated as wrong, and isn't explained yet |
+| `sxl` | `sx` with an opener that uses the LIO API (`sx2`) instead of the FS layer. The API follows the link itself, so this is the one that can end up opening the link instead of what it points to, which shares the segment with the real file's handle and crashes. Both openers check for that. About 5% of the opens fail, as in `sx` |
 | `rl` | Links moved, replaced and removed while the file they lead to is open |
 | `rx` | Every kind of object renamed over every other kind |
 | `tm` | How long things take (no pass or fail) |
@@ -313,6 +316,11 @@ removes are tried with `osl/pacl_rw.cfg`, where `/w` is writable and `/r` is rea
 removed has to be decided by where the link is, not by what it points to: a link in `/w` to a file in `/r` can be
 removed, and a link in `/r` to a file in `/w` can't. Neither remove may touch what the link points to.
 
+**`oscopy`** (`oscopy.sh local|normal|encrypted`) copies an attribute between two open files
+(`os_copy_multiple_attrs`) for every ordered pair of 10 files, a file and itself, and a file opened through a symlink.
+The copy has to lock both files. `local` runs the object service in-process like `osrm`; `normal` and `encrypted` go
+through the server. A copy that doesn't come back in 60 seconds prints `HUNG` and exits with 3.
+
 **`lkw`** (`osl.sh lkw MODE SECS THREADS`) checks lock waits and timeouts exactly, in-process. `case` runs 7
 scenarios and checks who gets the lock, and when, to within a fraction of a second: timeouts at the head, the middle
 and the end of the line, readers behind a writer that gives up, and so on. Then it aborts an open that's waiting.
@@ -327,10 +335,10 @@ a lock that's still held at the end.
 
 | Program | What it tests |
 |---|---|
-| `race_test` | Races in `lio_base_rw.c` and the stream buffer. Modes: `paths`, `stress`, `stream`, `truncread`, `flush`, `flushempty`, `wqclose`, `wqmode`, `wqboff`, `trunc`, `truncz`, `starve`, `copystress`, `copyfail`, `pastend`, `fail`, `tierfail`, `deleted`, `append`, `appfail`, `apptrunc`. Hung runs exit with code 3, and `trunc` saves a backtrace in `$HT_WORK/trunc_bt.txt` |
+| `race_test` | Races in `lio_base_rw.c` and the stream buffer. Modes: `paths`, `stress`, `stream`, `truncread`, `flush`, `flushempty`, `wqclose`, `wqmode`, `wqboff`, `seekend`, `trunc`, `truncz`, `starve`, `copystress`, `copyfail`, `pastend`, `fail`, `tierfail`, `deleted`, `append`, `appfail`, `apptrunc`. Hung runs exit with code 3, and `trunc` saves a backtrace in `$HT_WORK/trunc_bt.txt` |
 | `append_test` | Appends from many threads, `readv`, `writev`, appends racing truncates, reopening. Modes: `appends`, `readv`, `writev`, `vec`, `truncs`, `reopen` |
 | `open_test` | Opening with truncate while the file's open (`otrunc`, `race`), what failed I/O returns (`ioerr`), and a truncate on open that can't be done (`failtrunc`) |
-| `posix_test` | Plain POSIX: `O_TRUNC` on an open file, `O_APPEND` through `fcntl`, failed writes. Modes `trunc`, `append`, `readonly`. For FUSE or the wrapper |
+| `posix_test` | Plain POSIX: `O_TRUNC` on an open file, `O_APPEND` through `fcntl`, failed writes, `lseek` from the end and writing there. Modes `trunc`, `append`, `readonly`, `seekend`. For FUSE or the wrapper |
 | `wrap_test` | Through the wrapper (`wrap_test FILE SIZE`): writes a file, appends with `writev` and `O_APPEND`, and reads it back with `readv` and `preadv` |
 | `psym_test` | Plain POSIX symlink checks (`psym.sh` runs it on a local disk and through the wrapper) |
 | `rdt` | The types `readdir`, `readdir64` and `readdir_r` return (`rdt DIR make|check|clean`), for FUSE or the wrapper |

@@ -8,7 +8,7 @@
 #**   hl        every other hl_test mode in both areas, then with the attribute cache, then with lock mode 2
 #**   symlinks  sym_test share and fs in both areas, psym.sh, cpself.sh, osrm.sh
 #**   open      open files after they're renamed or removed (fdops on both APIs, fdrace on low-level)
-#**   locks     lock waits and timeouts against the server (lkwx)
+#**   locks     lock waits and timeouts against the server (lkwx), and copying attributes between open files (oscopy.sh)
 #** Set HT_SERVER_LOG to the server's output to have it checked for sanitizer errors at the end.  See README.md for the
 #** failures that are known.
 . "$(dirname "$0")/env.sh"
@@ -42,7 +42,7 @@ symdirs() {
 }
 hl() {
     echo "=== hard links, renames and removes"
-    for d in normal encrypted; do for m in busy hot rd dd cr hc dstress rf ro rename ostress rone nstress names alias open2 open stat rm free; do "$H/hl_test.sh" $d $m | cut -c1-150; done; done
+    for d in normal encrypted; do for m in busy hot rd dd cr hc dstress rf ro rename ostress rone nstress names alias open2 open stat rm free sxl; do "$H/hl_test.sh" $d $m | cut -c1-150; done; done
     echo "=== attribute cache"
     for d in normal encrypted; do for m in busy hot rd dd cr hc dstress rf ro names open2; do HL_CACHE=1 "$H/hl_test.sh" $d $m $TC | cut -c1-150; done; done
     echo "=== lock mode 2"
@@ -63,6 +63,7 @@ open() {
 locks() {
     echo "=== lock timeouts"
     for m in case stress stressflock; do "$H/lkwx.sh" normal $m 20 16; done
+    echo "=== copying attributes between open files"; "$H/oscopy.sh" local; "$H/oscopy.sh" normal; "$H/oscopy.sh" encrypted
 }
 
 sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(fuse cache wrapper symdirs hl symlinks open locks)

@@ -4,9 +4,9 @@
 #** usage: run_io.sh [section ...]      Default: all of them, in this order
 #**   symlinks  sym_test in both areas with five setups, sym_test lock with lock modes 1 and 2, psym.sh
 #**   race      race_test: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends,
-#**             the stream buffer on and off, flushes
+#**             the stream buffer on and off, flushes, the write queue with read only handles, seeking from the end
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
-#**   open      open_test: opening with truncate while it's open, failed I/O; cpself.sh in both areas
+#**   open      open_test: opening with truncate while it's open, failed I/O; cpself.sh in both areas; lio_rm with no paths
 #**   wrapper   posix_test and wrap_test through the LD_PRELOAD wrapper
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
@@ -51,6 +51,8 @@ race() {
     echo "=== stream buffer on, encrypted"; r $ON $E paths; r $ON $E stress 15
     echo "=== stream buffer off"; r $F paths; r $F stress 10
     echo "=== flush"; r $F flush 60; r $F flushempty 20
+    echo "=== the write queue and handles opened read only"; r $F wqmode; r $E wqmode; r $ON $F wqmode
+    echo "=== seeking from the end"; r $F seekend; r $E seekend; r $ON $F seekend
     ht_lio lio_rm $F $F.2 $E $E.2 > /dev/null 2>&1
 }
 append() {
@@ -70,10 +72,11 @@ open() {
     done; done
     ht_lio lio_rm $OT $OE > /dev/null 2>&1
     echo "=== lio_cp onto itself"; "$H/cpself.sh" normal; "$H/cpself.sh" encrypted
+    echo "=== lio_rm with no paths"; ht_lio lio_rm > "$HT_OUT/rm_none.out" 2>&1; echo "rc=$? (want 2) $(head -c 60 "$HT_OUT/rm_none.out" | tr '\n' ' ') $(ht_asan "$HT_OUT/rm_none.out")"
 }
 wrapper() {
     echo "=== wrapper"
-    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly; do
+    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend; do
         WRAP_HINT="$x" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|'; echo
     done; done; done
     for z in 5000 3000000; do "$H/wrap.sh" "$HT_BIN/wrap_test" "$HT_WRAP_PREFIX$HT_NORMAL/wrap_test_$HT_TAG.dat" $z 2>&1 | tail -1; done
@@ -83,7 +86,7 @@ fuse() {
     echo "=== FUSE"
     for api in low high; do
         "$H/fuse.sh" start $api io > /dev/null || { echo "$api: mount failed"; continue; }
-        for m in trunc append readonly; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
+        for m in trunc append readonly seekend; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
         rm -f "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat"; "$H/fuse.sh" stop io | grep -v unmounted
     done
 }

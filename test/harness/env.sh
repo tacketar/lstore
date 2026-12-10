@@ -45,7 +45,7 @@ ht_lio() { local t=$1; shift; "$HT_LIO_BIN/$t" -c "$HT_CFG" -log "$HT_OUT/lio_to
 #** this list.  clean.sh removes only these.  Add to it when you add a test.
 HT_NAMES="hl_test sym_test sdw oslx lkw cpself psym copy_bsrc copy_ssrc copy_dst fusetests own race_test append_test open_test
  posix_test wrap_test hit_test ppage_test user_test fdops fdrace other pdir phl plink prn rnl swap szl wcr size_test trunc_test
- sysstats_test clone_test fscopy_test fsrange_test conc_test leak_test stats_test range_test eof_probe amp_pattern"
+ sysstats_test clone_test fscopy_test fsrange_test conc_test leak_test stats_test range_test eof_probe amp_pattern oscopy srvstop"
 
 #** Where fuse.sh mounts LStore for a mount name
 ht_mnt() { echo "$HT_WORK/mnt/${1:-main}"; }

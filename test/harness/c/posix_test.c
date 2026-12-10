@@ -1,4 +1,4 @@
-//** Plain POSIX checks for O_TRUNC on an open file, O_APPEND via fcntl, and failed writes.  Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper
+//** Plain POSIX checks for O_TRUNC on an open file, O_APPEND via fcntl, failed writes, and lseek from the end.  Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -41,12 +41,27 @@ static void append_fcntl(long sz)
     fill(sz); fd = open(f, O_RDWR|O_APPEND); fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_APPEND); lseek(fd, 0, SEEK_SET); if (write(fd, b, 100) != 100) perror("write"); check("   opened with O_APPEND then turned off", fsize(fd) == sz, fsize(fd), sz); close(fd);
     unlink(f); fd = open("/dev/null", O_RDWR); check("   fcntl on a file that isn't ours", fcntl(fd, F_SETFL, O_APPEND) == 0, 0, 0); close(fd);
 }
+static void seek_end(long sz)
+{
+    char b[100], c[2] = { 0, 0 }; int fd; long p, bad;
+    memset(b, 'B', 100); printf(" lseek from the end, %ld byte file\n", sz);
+    fill(sz); fd = open(f, O_RDWR);
+    p = lseek(fd, 0, SEEK_END); check("   lseek(0, SEEK_END) is the size", p == sz, p, sz);
+    if (write(fd, b, 100) != 100) perror("write");
+    p = lseek(fd, 0, SEEK_CUR); check("   position after writing there", p == sz+100, p, sz+100);
+    p = lseek(fd, -50, SEEK_END); check("   lseek(-50, SEEK_END) counts what was just written", p == sz+50, p, sz+50);
+    if (write(fd, b, 10) != 10) perror("write");
+    p = lseek(fd, 20, SEEK_END); check("   lseek(20, SEEK_END) goes past the end", p == sz+120, p, sz+120);
+    if (pread(fd, c, 1, 0) != 1) c[0] = 0; check("   first byte is still 'A'", c[0] == 'A', c[0], 'A');
+    close(fd); p = contents('A', &bad); check("   size", p == sz+100, p, sz+100); check("   bytes that aren't 'A'", bad == 100, bad, 100);
+}
 int main(int argc, char **argv)
 {
     char b[100] = { 0 }; int fd; long r; struct iovec v[2] = { { b, 50 }, { b+50, 50 } };
     f = argv[1]; setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[2], "trunc")) { long sz[] = { 5000, 3000000 }; for (int i=0; i<2; i++) { trunc_open(sz[i], O_RDONLY, "r"); trunc_open(sz[i], O_RDWR, "rw"); } }
     if (!strcmp(argv[2], "append")) { append_fcntl(5000); append_fcntl(3000000); }
+    if (!strcmp(argv[2], "seekend")) { seek_end(5000); seek_end(3000000); }
     if (!strcmp(argv[2], "readonly")) {
         fill(5000); fd = open(f, O_RDONLY);
         #define ERR(what, call) errno = 0; r = (call); check(what " to a read only file fails", (r == -1) && (errno != 0), r, -1);
