@@ -1386,13 +1386,14 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     lio_file_handle_t *fh;
     lio_fd_t *fd;
     char *exnode, *data;
-    ex_id_t ino;
+    ex_id_t ino, ino_lookup;
     ex_off_t data_size, fsize, bsize, n;
     lio_exnode_exchange_t *exp;
     gop_op_status_t status;
-    char rpath[OS_PATH_MAX];
-    int dtype, err, exec_flag, is_special, rw_mode, do_lock, ilock_mode;
+    char rpath[OS_PATH_MAX], rpath2[OS_PATH_MAX];
+    int dtype, err, exec_flag, is_special, rw_mode, do_lock, ilock_mode, tries;
     int ocl_slot = -1;
+    const int max_tries = 10;  //** For when what we're opening keeps getting replaced while we look it up
 
     status = gop_success_status;
 
@@ -1403,9 +1404,22 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
 
     //** If it's a symlink switch to what it points to.  The symlink has its own inode so if we used that we'd end up with
     //** 2 file handles using the same segment if the file is also opened by name.
+    //** If another process is replacing the link right now, it can be missing for a moment.  Then the realpath comes back
+    //** as the link's own name, and what's there by the time we look can be the new link.  So if we end up at a link, or
+    //** at something missing while the link now leads somewhere else, we start over.  A broken link keeps leading to
+    //** the same missing name so that's used as before.
     if (dtype & OS_OBJECT_SYMLINK_FLAG) {
-        if (lio_realpath(lc, op->creds, op->path, rpath) != 0) { //** Kick out since we can't map the file
-            log_printf(1, "ERROR: Unable to get the realpath! fname=%s\n", op->path);
+        for (tries=0; ; tries++) {
+            if (lio_realpath(lc, op->creds, op->path, rpath) != 0) goto no_realpath;
+            _open_exists_inode(lc, op->creds, rpath, &dtype, &ino);
+            if ((dtype != 0) && ((dtype & OS_OBJECT_SYMLINK_FLAG) == 0)) break;   //** Got to what it points to
+            if (tries >= max_tries) break;
+            if (lio_realpath(lc, op->creds, op->path, rpath2) != 0) goto no_realpath;
+            if (((dtype & OS_OBJECT_SYMLINK_FLAG) == 0) && (strcmp(rpath, rpath2) == 0)) break;  //** A broken link
+        }
+
+        if (dtype & OS_OBJECT_SYMLINK_FLAG) {  //** It kept changing so give up rather than open the link itself
+            log_printf(1, "ERROR: The link kept changing! fname=%s rpath=%s\n", op->path, rpath);
             notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
             tbx_free(op->path);
             *op->fd = NULL;
@@ -1414,7 +1428,6 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
         }
         tbx_free(op->path);
         op->path = tbx_stk_strdup(rpath);
-        _open_exists_inode(lc, op->creds, op->path, &dtype, &ino);
     }
 
     exec_flag = (LIO_EXEC_MODE & op->mode) ? OS_OBJECT_EXEC_FLAG : 0;  //** Peel off the exec flag for use on new files only
@@ -1512,12 +1525,32 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
         }
     }
 
-    //** Lock the Open/Close lock to sync
-    ocl_slot = ino % lc->open_close_lock_size;
-    apr_thread_mutex_lock(lc->open_close_lock[ocl_slot]);
+    //** Lock the Open/Close lock to sync.  The lock comes from the inode but loading the attributes gets the inode again.
+    //** If the file was replaced since we looked it up they're different and we have the wrong lock, so switch and reload.
+    //** If we didn't get an inode when we looked it up, there's nothing to compare.  A file without one gets a made up
+    //** inode each time it's loaded so it would never match.
     exnode = NULL;
-    if (lio_load_file_handle_attrs(lc, op->creds, fd->path, op->id, fd->ofd, &ino, &exnode, &data, &data_size) != 0) {
+    data = NULL;
+    for (tries=0; ; tries++) {
+        ino_lookup = ino;
+        ocl_slot = ino % lc->open_close_lock_size;
+        apr_thread_mutex_lock(lc->open_close_lock[ocl_slot]);
+        err = lio_load_file_handle_attrs(lc, op->creds, fd->path, op->id, fd->ofd, &ino, &exnode, &data, &data_size);
+        if ((err != 0) || (ino_lookup == 0) || ((int)(ino % lc->open_close_lock_size) == ocl_slot)) break;
         apr_thread_mutex_unlock(lc->open_close_lock[ocl_slot]);
+        if (data) tbx_free(data);
+        if (exnode) tbx_free(exnode);
+        exnode = NULL;
+        data = NULL;
+        if (tries >= max_tries) {
+            log_printf(1, "ERROR: The file kept changing! fname=%s\n", op->path);
+            err = 1;
+            ocl_slot = -1;
+            break;
+        }
+    }
+    if (err != 0) {
+        if (ocl_slot != -1) apr_thread_mutex_unlock(lc->open_close_lock[ocl_slot]);
         log_printf(1, "ERROR loading attributes! fname=%s\n", op->path);
         notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
         if (fd->ofd) gop_sync_exec(os_close_object(lc->os, fd->ofd));
@@ -1722,6 +1755,14 @@ cleanup:  //** We only make it here on a failure
     tbx_free(fd);
     *op->fd = NULL;
 
+    return(status);
+
+no_realpath:  //** Kick out since we can't map the file
+    log_printf(1, "ERROR: Unable to get the realpath! fname=%s\n", op->path);
+    notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
+    tbx_free(op->path);
+    *op->fd = NULL;
+    _op_set_status(status, OP_STATE_FAILURE, -EIO);
     return(status);
 }
 
@@ -2276,7 +2317,8 @@ gop_op_generic_t *lio_write_ex_gop_wq(lio_rw_op_t *op)
     ex_off_t total;
 
     //** Handle some edge cases using the old method.  Appends can't be sorted and merged since they don't have an offset yet.
-    if ((op->n_iov > 1) || (op->append)) return(lio_write_ex_gop_aio(op));
+    //** A handle that can't write also goes the old way so it gets its error.  The queue's own handle can always write.
+    if ((op->n_iov > 1) || (op->append) || ((op->fd->mode & LIO_WRITE_MODE) == 0)) return(lio_write_ex_gop_aio(op));
 
     tbx_tbuf_var_init(&tv);
     total = tbx_tbuf_size(op->buffer);
@@ -3446,8 +3488,8 @@ ex_off_t lio_seek(lio_fd_t *fd, ex_off_t offset, int whence)
         moveto = offset + fd->curr_offset;
         segment_unlock(fd->fh->seg);
         break;
-    case (SEEK_END) :
-        moveto = segment_size(fd->fh->seg) - offset;
+    case (SEEK_END) :  //** Small files are kept in the metadata so the segment can be empty.  lio_size() handles that
+        moveto = lio_size(fd) + offset;
         break;
     default :
         return(-EINVAL);
