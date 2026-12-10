@@ -1030,7 +1030,8 @@ int _lio_adjust_data_snap(lio_fd_t *fd, ex_off_t new_size, ex_off_t *used)
         _metadata_grow(fh, new_size);
     }
     tbx_tbuf_single(&tbuf, new_size, fh->data);
-    err = (new_size > 0) ? gop_sync_exec(segment_read(fh->seg, fh->lc->da, NULL, 1, &iov, &tbuf, 0, fh->lc->timeout)) : OP_STATE_SUCCESS;
+    //** The segment can be empty, like a big file opened with O_TRUNC.  A 0 byte read is an error so skip it.  The buffer's already zeroed
+    err = (iov.len > 0) ? gop_sync_exec(segment_read(fh->seg, fh->lc->da, NULL, 1, &iov, &tbuf, 0, fh->lc->timeout)) : OP_STATE_SUCCESS;
     if (err != OP_STATE_SUCCESS) return(OP_STATE_FAILURE);
 
     //** Now store the data as metadata
