@@ -779,6 +779,9 @@ wq_context_t *wq_context_create(lio_fd_t *fd, int max_tasks)
     tbx_type_malloc(ctx->fd, lio_fd_t, 1);
     *ctx->fd = *fd;
     ctx->fd->id = 1;  //** This flags that the work is being done by a WQ vs normail I/O for reporting
+    //** Every handle on the file shares the CTX, so it can't keep the open mode of the one that made it.  Otherwise a
+    //** read only handle opened first makes everyone's writes fail.  Each handle's own mode is checked when it queues a write.
+    ctx->fd->mode |= LIO_WRITE_MODE;
     ctx->fd->path = tbx_stk_strdup(fd->path);
 
     ctx->max_tasks = (max_tasks <= 0) ? IN_FLIGHT_MAX : max_tasks;
