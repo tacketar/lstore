@@ -6,7 +6,7 @@
 #**   wrapper   symlinked directories through the LD_PRELOAD wrapper, with an extra --fs mount entry
 #**   symdirs   hl_test's symlinked directory modes, plain, with the attribute cache, and with lock mode 2
 #**   hl        every other hl_test mode in both areas, then with the attribute cache, then with lock mode 2
-#**   symlinks  sym_test share and fs in both areas, psym.sh, cpself.sh
+#**   symlinks  sym_test share and fs in both areas, psym.sh, cpself.sh, osrm.sh
 #**   open      open files after they're renamed or removed (fdops on both APIs, fdrace on low-level)
 #**   locks     lock waits and timeouts against the server (lkwx)
 #** Set HT_SERVER_LOG to the server's output to have it checked for sanitizer errors at the end.  See README.md for the
@@ -53,6 +53,7 @@ symlinks() {
     for d in normal encrypted; do for m in "share 0" "fs 0"; do echo "$d $m: $("$H/sym_test.sh" $d $m 2>&1 | grep -aE 'WRONG|RESULT|SUMM' | head -3 | tr '\n' '|')"; done; done
     echo "=== psym"; "$H/psym.sh" 2>&1 | cut -c1-160
     echo "=== cpself"; "$H/cpself.sh" 2>&1 | cut -c1-120
+    echo "=== removing symlinks under path ACLs (in-process)"; "$H/osrm.sh"
 }
 open() {
     echo "=== open files after renames and removes"

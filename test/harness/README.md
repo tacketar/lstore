@@ -140,7 +140,7 @@ Both take sections as arguments (`./run_links.sh hl locks`) and run all of them 
 | `wrapper` | `sdw.sh` in both areas, with an extra wrapper mount entry (`--fs <prefix>/<top>:/<top>`) |
 | `symdirs` | `hl_test`'s symlinked directory modes: plain, with the attribute cache, with lock mode 2 |
 | `hl` | 20 `hl_test` modes in both areas, 11 with the attribute cache, 10 with lock mode 2 |
-| `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh` |
+| `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh`, `osrm.sh` |
 | `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level |
 | `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server |
 
@@ -165,14 +165,12 @@ As of commit `fd0d6f96` (2026-12-09), on the dev2 test setup. The numbers are fr
 
 | Where | What | Why |
 |---|---|---|
-| `run_links.sh cache`: `hl_test rx` with the attribute cache | Crashes (SEGV in libapr from `_ostc_lio_cache_tree_walk`) | Bug 6: the attribute cache treats a symlink as a directory (`src/lio/os/timecache.c:763`) |
 | `run_links.sh open`: `fdops` on high-level FUSE | About 465 wrong, starting with `Permission denied` from xattr calls on a deleted open file. Then `lio_fuse` crashes (SEGV in `apr_hash_get` from `lfs_pending_delete_mapping_get`), and `fdops_<tag>` is left for `clean.sh` | Bugs 25 and 21 (`lio_fuse_core.c:446`, called from `lfs_stat` at `:590` with a NULL path). Low-level FUSE passes |
 | `run_links.sh locks`: `lkwx` `stress` | Usually 1 wrong: a lock is still held at the end | Bug 26: the client gives up on an open after the same `max_wait` the server waits, so a lock granted at the deadline is never closed (`remote_client.c`, `osrc_open_object`) |
 | `run_io.sh fuse`: `posix_test append` on both APIs | 2 wrong: `opened with O_APPEND then turned off` | FUSE ignores turning `O_APPEND` off with `fcntl`. An older problem; the wrapper passes the same test |
 | `run_io.sh append`: `appends 2` with `cache-direct` | `rc=124`, timed out, in both areas | Only slow: about 20 appends a second, since each one rereads and rewrites data on the depots. It passes with a longer limit |
 | `server.sh stop` after the regression runs | heap-use-after-free in `osfile_close_object` (`os/file.c:7061`), from `ongoing_close_wait`, after `os_remote_server_destroy` has freed the object service | Bug 13: the server can crash on shutdown while it's still closing clients' files. A server with no clients stops cleanly |
 | `run_io.sh cache`: `trunc_test` | Old data reads back after a shrink and regrow | The deferred LUN regrow issue |
-| `run_io.sh cache`: `copy_test.sh` `big_small_into_new` | The copy fails and the file ends up empty | Not tracked down. The case opens the destination with `w+`, so after the case before it, it truncates a 6 MB file in the segment tier rather than making a new one. Copying 100 KB in then fails at close with `Unable to move the data to the metadata` (`lio_core.c:1163`), after `Read beyond EOF ... ssize=0`. When the destination doesn't exist yet it passes. It passed on 2026-12-03 and fails with client libraries back to 2026-12-07 |
 | `lkwx.sh caseflock` (not in the regression runs) | 4 or 5 wrong, all in case 8: `readers behind the one that's closed` | By design over the network: the server's close waits for requests still in progress on the same handle (`os/remote_server.c:1428`), so the closed file's lock request runs to its timeout and the readers behind it time out. In-process (`osl.sh lkw caseflock`) it passes |
 | `fuse_posix.sh other` (not in the regression runs) | 2 wrong: `link, unlink` gives `ENOENT` | Bug 23: the server's inode lookup fails for a hard-linked file once its first name is removed |
 | `sdw.sh` without an extra wrapper mount entry (not in the regression runs) | The rename cases fail (`rename/unlink`, then `WRITES LOST`) | Bug 8: the wrapper's `rename()` doesn't strip the prefix (`lio_stdio_wrapper.c:669`). `run_links.sh` adds the entry |
@@ -190,7 +188,10 @@ To see whether a change fixed something, or broke it, run the same test against 
   `LIB=before ./osl.sh osl sharet 15 16`. The `lio_*` tools and `lio_fuse` use it too.
 
 The test programs and tools find their libraries through a run path, so `LD_LIBRARY_PATH` overrides them. Only
-`liblio` is swapped; the other libraries still come from the build.
+`liblio` is swapped; the other libraries still come from the build. `server.sh` can't pass `LIB` through `lio_server_wrapper.sh`: the
+wrapper starts the server with `newgrp`, which is setuid, so `LD_LIBRARY_PATH` is dropped. `server.sh` refuses `LIB` in
+that case. To run a server with a saved library, set `HT_SERVER_CMD` to run `lio_server` directly, with the
+wrapper's arguments.
 
 ## Cleaning up
 
@@ -237,7 +238,7 @@ Each script's header has its usage. These are the programs.
 | `sd`, `sd0`, `sd1` | Files opened through symlinked directories (all, even, odd cases) |
 | `so` | Opening, writing and closing through a link while the directory it points to is renamed back and forth |
 | `sv` | Switching what a link points to while other threads use it. An open should never fail |
-| `sx0`, `sx1` | One process switches what a link points to while another opens it |
+| `sx` | One process switches what a link points to while another opens it. `hl_test.sh` runs the two halves, `sx1` (the switcher) and `sx0` (the opener), at the same time; either alone tests nothing. About 7% of the opens fail while the link is being replaced. That's counted, not treated as wrong, and isn't explained yet |
 | `rl` | Links moved, replaced and removed while the file they lead to is open |
 | `rx` | Every kind of object renamed over every other kind |
 | `tm` | How long things take (no pass or fail) |
@@ -306,6 +307,11 @@ left at the end. `AZ=fake` uses the fake authorization instead of path ACLs.
 | `sib` | Other files open with similar names |
 
 **`oslx`** (`oslx.sh normal|encrypted MODE SECS THREADS`) is the same against a real server.
+
+**`osrm`** (`osrm.sh`) removes symlinks under path ACLs, in-process. The objects are made with `osl/pacl.cfg`, then the
+removes are tried with `osl/pacl_rw.cfg`, where `/w` is writable and `/r` is read only. Whether a symlink can be
+removed has to be decided by where the link is, not by what it points to: a link in `/w` to a file in `/r` can be
+removed, and a link in `/r` to a file in `/w` can't. Neither remove may touch what the link points to.
 
 **`lkw`** (`osl.sh lkw MODE SECS THREADS`) checks lock waits and timeouts exactly, in-process. `case` runs 7
 scenarios and checks who gets the lock, and when, to within a fraction of a second: timeouts at the head, the middle

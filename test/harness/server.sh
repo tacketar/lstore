@@ -5,6 +5,7 @@
 #**                                   sanitizer errors in the output of the one server.sh started
 #**        server.sh status
 #** It won't start if something already has $HT_SERVER_PORT, and it only ever stops a server owned by you.
+#** LIB=name runs the server with a saved liblio, but only if HT_SERVER_CMD runs lio_server itself (see above).
 . "$(dirname "$0")/env.sh"
 
 port_busy() { ss -ltn | grep -q ":$HT_SERVER_PORT "; }
@@ -12,6 +13,11 @@ mine() { pgrep -u "$(id -u)" -x lio_server; }
 
 case "$1" in
 start)
+    #** lio_server_wrapper.sh runs the server under newgrp, which is setuid, so LD_LIBRARY_PATH never gets to it
+    if [ -n "$LIB" ] && [[ "$HT_SERVER_CMD" == *lio_server_wrapper.sh* ]]; then
+        echo "LIB=$LIB wouldn't reach the server: lio_server_wrapper.sh starts it with newgrp, which drops LD_LIBRARY_PATH."
+        echo "Set HT_SERVER_CMD to run lio_server itself, e.g. \"./src/lio/lio_server -c /etc/lio/dev-server.cfg -d 1 -log server.log -f\""; exit 1
+    fi
     port_busy && { echo "Port $HT_SERVER_PORT is in use: $(ss -ltnp 2>/dev/null | grep ":$HT_SERVER_PORT " | head -1)"; exit 1; }
     o=$HT_OUT/${2:-lio_server}.out
     (cd "$HT_BUILD" && nohup $HT_SERVER_CMD > "$o" 2>&1 &)
