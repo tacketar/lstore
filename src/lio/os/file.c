@@ -1940,18 +1940,19 @@ void osf_internal_2fd_lock(lio_object_service_fn_t *os, lio_creds_t *creds, osfi
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     int i;
-    int lock_slot[4];
+    int lock_slot[4], fd_slot[4];
 
     //** Always get the primary
 try_again:
-    lock_slot[0] = tbx_atomic_get(fd1->ilock_obj);
-    lock_slot[1] = tbx_atomic_get(fd1->ilock_rp);
-    lock_slot[2] = tbx_atomic_get(fd2->ilock_obj);
-    lock_slot[3] = tbx_atomic_get(fd2->ilock_rp);
+    fd_slot[0] = tbx_atomic_get(fd1->ilock_obj);
+    fd_slot[1] = tbx_atomic_get(fd1->ilock_rp);
+    fd_slot[2] = tbx_atomic_get(fd2->ilock_obj);
+    fd_slot[3] = tbx_atomic_get(fd2->ilock_rp);
 
-    log_printf(15, "lock_slot[0]=%d fname1=%s\n", lock_slot[0], fd1->opath);
+    log_printf(15, "lock_slot[0]=%d fname1=%s\n", fd_slot[0], fd1->opath);
 
-    //** Sort and compact them
+    //** Sort and compact them.  This is done on a copy since it reorders them and we need the originals for the check below
+    for (i=0; i<4; i++) lock_slot[i] = fd_slot[i];
     *n_locks = osf_compact_ilocks(4, lock_slot);
 
     //** Now acquire them in order from smallest->largest
@@ -1961,8 +1962,8 @@ try_again:
     }
 
     //** Make sure the fd slot didn't change
-    if ((tbx_atomic_get(fd1->ilock_obj) != lock_slot[0]) || (tbx_atomic_get(fd1->ilock_rp) != lock_slot[1]) ||
-        (tbx_atomic_get(fd2->ilock_obj) != lock_slot[2]) || (tbx_atomic_get(fd2->ilock_rp) != lock_slot[3])) { //** If so unlock everything and try again
+    if ((tbx_atomic_get(fd1->ilock_obj) != fd_slot[0]) || (tbx_atomic_get(fd1->ilock_rp) != fd_slot[1]) ||
+        (tbx_atomic_get(fd2->ilock_obj) != fd_slot[2]) || (tbx_atomic_get(fd2->ilock_rp) != fd_slot[3])) { //** If so unlock everything and try again
         osf_multi_unlock(lock_table, *n_locks);
         goto try_again;
     }
