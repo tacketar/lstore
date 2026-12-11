@@ -107,6 +107,10 @@ int main(int argc, char **argv)
 
     //** Load the template
     template_exchange = lio_exnode_exchange_load_file(template_name);
+    if (template_exchange == NULL) {
+        fprintf(stderr, "Unable to load the template exnode %s!\n", template_name);
+        return 1;
+    }
     tex = lio_exnode_create();
     lio_exnode_deserialize(tex, template_exchange, lio_gc->ess);
 

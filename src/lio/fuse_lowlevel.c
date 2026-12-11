@@ -1342,6 +1342,11 @@ void ll_rename(fuse_req_t req, fuse_ino_t parent, const char *name, fuse_ino_t n
     ex_id_t inode;
     int force_os = 0;
 
+    if (flags & ~RENAME_NOREPLACE) {  //** See lfs_rename_flags_check()
+        fuse_reply_err(req, EINVAL);
+        return;
+    }
+
     //** See if we have a valid object
 retry:
     if ((ll_inode2path_dentry(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), parent, name, oldpath, &inode, &ftype, &force_os) != 0) && (force_os == 1)) {
@@ -1353,6 +1358,13 @@ retry:
     //** See if we have a valid parent
     if (ll_new_object_prep(lfs, newparent, newname, newpath, &force_os) != 0) {
         fuse_reply_err(req, ENOENT);
+        return;
+    }
+
+    err = lfs_rename_flags_check(lfs, newpath, flags);
+    if (err) {
+        _lfs_hint_release(lfs, &ug);
+        fuse_reply_err(req, -err);
         return;
     }
 
@@ -1565,6 +1577,10 @@ void ll_write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size, off_
     lio_fd_t *fd = (lio_fd_t *)fi->fh;
     int err;
 
+    //** fcntl(F_SETFL) can turn O_APPEND on or off after the open.  FUSE doesn't pass that along but each write() has
+    //** the file's current flags.  Writes of cached or mmap'd pages don't, so they leave it alone.
+    if ((fi->writepage == 0) && (((fi->flags & O_APPEND) != 0) != ((fd->mode & LIO_APPEND_MODE) != 0))) lio_append_enable(fd, fi->flags & O_APPEND);
+
     err = lio_fs_pwrite(lfs->fs, fd, buf, size, off);
 
     if (err < 0) {
@@ -1717,7 +1733,7 @@ void lfs_ll_init(void *userdata, struct fuse_conn_info *conn)
 
     //** Get the stat/attr and entry timeouts
     glfs->ll_stat_timeout = tbx_inip_get_double(glfs->lc->ifd, glfs->lfs_section, "ll_stat_timeout", 5);
-    glfs->ll_entry_timeout = tbx_inip_get_double(glfs->lc->ifd, glfs->lfs_section, "ll_stat_timeout", 1000);
+    glfs->ll_entry_timeout = tbx_inip_get_double(glfs->lc->ifd, glfs->lfs_section, "ll_entry_timeout", 1000);
     glfs->ll_stat_retry_wait = APR_USEC_PER_SEC * tbx_inip_get_double(glfs->lc->ifd, glfs->lfs_section, "ll_stat_retry_wait", 1);
 
     //** And what we do with mangled inodes

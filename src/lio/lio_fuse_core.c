@@ -24,7 +24,9 @@
 #include <apr_hash.h>
 #include <apr_network_io.h>
 #include <tbx/apr_pool_wrapper.h>
+#include <apr_thread_cond.h>
 #include <apr_thread_mutex.h>
+#include <apr_thread_proc.h>
 #include <apr_time.h>
 #include <assert.h>
 #include <errno.h>
@@ -47,6 +49,7 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <tbx/append_printf.h>
+#include <tbx/apr_wrapper.h>
 #include <tbx/assert_result.h>
 #include <tbx/iniparse.h>
 #include <tbx/log.h>
@@ -75,12 +78,19 @@
 #include <attr/xattr.h>
 #endif
 
+//** A hard linked regular file
+#define LFS_HL_FILE(ftype) (((ftype) & (OS_OBJECT_FILE_FLAG|OS_OBJECT_HARDLINK_FLAG|OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_DIR_FLAG)) == (OS_OBJECT_FILE_FLAG|OS_OBJECT_HARDLINK_FLAG))
+
 #ifdef HAS_FUSE3
-    #define FILLER(fn, buf, dentry, stat, off)  fn(buf, dentry, stat, off, FUSE_FILL_DIR_PLUS)
+    #define FILLER(fn, buf, dentry, stat, off, plus)  fn(buf, dentry, stat, off, plus)
+    //** Hard linked files are listed without their attributes so the kernel asks for them using lfs_stat(), which
+    //** tracks them.  See lfs_hl_note()
+    #define LFS_DIR_PLUS(ftype) (LFS_HL_FILE(ftype) ? 0 : FUSE_FILL_DIR_PLUS)
     #define LFS_INIT() void *lfs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     #define LFS_READDIR() int lfs_readdir(const char *dname, void *buf, fuse_fill_dir_t filler, off_t off, struct fuse_file_info *fi, enum fuse_readdir_flags flags)
 #else
-    #define FILLER(fn, buf, dentry, stat, off)  fn(buf, dentry, stat, off)
+    #define FILLER(fn, buf, dentry, stat, off, plus)  fn(buf, dentry, stat, off)
+    #define LFS_DIR_PLUS(ftype) 0
     #define LFS_INIT() void *lfs_init(struct fuse_conn_info *conn)
     #define LFS_READDIR() int lfs_readdir(const char *dname, void *buf, fuse_fill_dir_t filler, off_t off, struct fuse_file_info *fi)
 #endif
@@ -157,6 +167,7 @@
 typedef struct {
     char *dentry;
     struct stat stat;
+    int plus;           //** FILLER flags
 } lfs_dir_entry_t;
 
 typedef struct {
@@ -407,10 +418,13 @@ void lfs_pending_delete_destroy(lio_fuse_t *lfs)
     apr_ssize_t hlen;
     apr_hash_index_t *hi;
 
+    //** Each one is in the table twice, by its original path and its mapping, so both have to go before it's freed.
+    //** Removing the other one can break the iteration, so start over each time.
     apr_thread_mutex_lock(lfs->lock);
-    for (hi=apr_hash_first(NULL, lfs->pending_delete_table); hi != NULL; hi = apr_hash_next(hi)) {
+    while ((hi = apr_hash_first(NULL, lfs->pending_delete_table)) != NULL) {
        apr_hash_this(hi, NULL, &hlen, (void **)&map);
        apr_hash_set(lfs->pending_delete_table, map->original, APR_HASH_KEY_STRING, NULL);
+       apr_hash_set(lfs->pending_delete_table, map->mapping, APR_HASH_KEY_STRING, NULL);
        tbx_free(map->original);
        tbx_free(map->mapping);
        tbx_free(map);
@@ -556,6 +570,443 @@ int lfs_pending_delete_remove_object(lio_fuse_t *lfs, const char *original, char
     return(err);
 }
 
+#ifdef HAS_FUSE3
+//*************************************************************************
+// Hard linked files and the kernel's attribute cache
+//
+//   The high-level API gives each name of a hard linked file its own inode in the kernel, and each one caches its
+//   own attributes, including the size, for attr_timeout.  So a change made using one name isn't seen using another
+//   until they time out.  To fix that the names of hard linked files the kernel got the attributes for in the last
+//   attr_timeout are kept, by inode.  When the file's changed using one name the kernel's told to drop what it has
+//   for the others, which also drops their cached data.  The kernel then asks again using lfs_stat(), which adds the
+//   name back.  lfs_stat() is how the kernel gets the attributes except for listing a directory, and lfs_readdir()
+//   leaves them out for hard linked files.
+//
+//   Dropping them waits on any of the other name's pages that are locked by a request in progress.  A write locks
+//   them until it's done, and its own change can be waiting on dropping this name.  So:
+//     - Names with a write in progress are skipped.  The kernel drops their attributes when the write's done.
+//     - The dropping is done by a few threads of its own, and each change waits only for its own names.
+//     - A change waits at most LFS_HL_MAX_WAIT.  The kernel drops the attributes before the pages so it doesn't
+//       have to wait for the pages, just for the kernel to be told, which takes microseconds.  Waiting longer only
+//       slows down a mount with a single thread, where a request holding the pages can't run until the change is done.
+//*************************************************************************
+
+#define LFS_HL_THREADS 4
+#define LFS_HL_MAX_WAIT (APR_USEC_PER_SEC/100)
+
+typedef struct lfs_hl_s lfs_hl_t;
+typedef struct lfs_hl_name_s lfs_hl_name_t;
+struct lfs_hl_name_s {      //** A name the kernel got the attributes for
+    char *name;
+    apr_time_t expire;      //** When the kernel's copy has timed out
+    lfs_hl_name_t *next;
+};
+
+typedef struct {            //** The names for an inode
+    ex_id_t ino;
+    lfs_hl_name_t *names;
+} lfs_hl_inode_t;
+
+typedef struct {            //** Writes in progress using a name
+    char *name;
+    int n;
+} lfs_hl_writing_t;
+
+typedef struct lfs_hl_batch_s lfs_hl_batch_t;
+struct lfs_hl_batch_s {     //** The names to drop for a change
+    lfs_hl_name_t *names;
+    int waiting;            //** The change is waiting for it.  If not the thread doing it frees it
+    int done;
+    lfs_hl_batch_t *next;
+};
+
+struct lfs_hl_s {
+    struct fuse *fuse;
+    apr_pool_t *mpool;
+    apr_thread_mutex_t *lock;
+    apr_thread_cond_t *todo_cond;   //** Signals a new batch
+    apr_thread_cond_t *done_cond;   //** Signals a finished one
+    apr_thread_t *thread[LFS_HL_THREADS];
+    apr_hash_t *table;              //** lfs_hl_inode_t's by inode
+    apr_hash_t *writing;            //** lfs_hl_writing_t's by name
+    tbx_atomic_int_t n_inodes;      //** So changes can skip the lock when there's nothing
+    lfs_hl_batch_t *todo;           //** Oldest first
+    lfs_hl_batch_t *todo_last;
+    apr_time_t keep;                //** How long a name's kept
+    apr_time_t max_wait;            //** The longest a change waits for the names to be dropped
+    apr_time_t next_sweep;
+    int shutdown;
+};
+
+//*************************************************************************
+
+static void _lfs_hl_names_free(lfs_hl_name_t *hn)
+{
+    lfs_hl_name_t *next;
+
+    for ( ; hn != NULL; hn = next) {
+        next = hn->next;
+        tbx_free(hn->name);
+        tbx_free(hn);
+    }
+}
+
+//*************************************************************************
+
+static void _lfs_hl_batch_free(lfs_hl_batch_t *b)
+{
+    _lfs_hl_names_free(b->names);
+    tbx_free(b);
+}
+
+//*************************************************************************
+// _lfs_hl_prune - Removes the names that have timed out and returns how many are left.  NOTE: hl->lock must be held
+//*************************************************************************
+
+static int _lfs_hl_prune(lfs_hl_inode_t *hi, apr_time_t now)
+{
+    lfs_hl_name_t **hp, *hn;
+    int n = 0;
+
+    hp = &(hi->names);
+    while ((hn = *hp) != NULL) {
+        if (hn->expire < now) {
+            *hp = hn->next;
+            hn->next = NULL;
+            _lfs_hl_names_free(hn);
+        } else {
+            hp = &(hn->next);
+            n++;
+        }
+    }
+
+    return(n);
+}
+
+//*************************************************************************
+// _lfs_hl_inode_remove - Removes the inode and its names.  NOTE: hl->lock must be held
+//*************************************************************************
+
+static void _lfs_hl_inode_remove(lfs_hl_t *hl, lfs_hl_inode_t *hi)
+{
+    apr_hash_set(hl->table, &(hi->ino), sizeof(ex_id_t), NULL);
+    _lfs_hl_names_free(hi->names);
+    tbx_free(hi);
+    tbx_atomic_set(hl->n_inodes, apr_hash_count(hl->table));
+}
+
+//*************************************************************************
+// lfs_hl_thread - Tells the kernel to drop what it has for the names in each batch
+//*************************************************************************
+
+static void *lfs_hl_thread(apr_thread_t *th, void *arg)
+{
+    lfs_hl_t *hl = (lfs_hl_t *)arg;
+    lfs_hl_batch_t *b;
+    lfs_hl_name_t *hn;
+
+    apr_thread_mutex_lock(hl->lock);
+    while (hl->shutdown == 0) {
+        if (hl->todo == NULL) {
+            apr_thread_cond_wait(hl->todo_cond, hl->lock);
+            continue;
+        }
+
+        b = hl->todo;
+        hl->todo = b->next;
+        if (hl->todo == NULL) hl->todo_last = NULL;
+
+        for (hn = b->names; hn != NULL; hn = hn->next) {
+            if (apr_hash_get(hl->writing, hn->name, APR_HASH_KEY_STRING)) continue;  //** Its pages are locked until the write's done
+            apr_thread_mutex_unlock(hl->lock);
+            fuse_invalidate_path(hl->fuse, hn->name);  //** It's fine if FUSE doesn't have the name anymore
+            apr_thread_mutex_lock(hl->lock);
+        }
+
+        b->done = 1;
+        if (b->waiting) {
+            apr_thread_cond_broadcast(hl->done_cond);
+        } else {
+            _lfs_hl_batch_free(b);
+        }
+    }
+    apr_thread_mutex_unlock(hl->lock);
+
+    return(NULL);
+}
+
+//*************************************************************************
+// lfs_hl_note - Adds a name of a hard linked file that the kernel's getting the attributes for
+//*************************************************************************
+
+static void lfs_hl_note(lio_fuse_t *lfs, const char *fname, ex_id_t ino)
+{
+    lfs_hl_t *hl = lfs->hl;
+    lfs_hl_inode_t *hi;
+    lfs_hl_name_t *hn;
+    apr_hash_index_t *hidx;
+    apr_time_t now;
+
+    if ((hl == NULL) || (fname == NULL)) return;
+
+    now = apr_time_now();
+    apr_thread_mutex_lock(hl->lock);
+
+    //** Every so often clean out the ones nobody's asked about
+    if (now > hl->next_sweep) {
+        hl->next_sweep = now + hl->keep;
+        for (hidx = apr_hash_first(NULL, hl->table); hidx != NULL; hidx = apr_hash_next(hidx)) {
+            apr_hash_this(hidx, NULL, NULL, (void **)&hi);
+            if (_lfs_hl_prune(hi, now) == 0) _lfs_hl_inode_remove(hl, hi);  //** Removing the current entry is safe
+        }
+    }
+
+    hi = apr_hash_get(hl->table, &ino, sizeof(ex_id_t));
+    if (hi == NULL) {
+        tbx_type_malloc_clear(hi, lfs_hl_inode_t, 1);
+        hi->ino = ino;
+        apr_hash_set(hl->table, &(hi->ino), sizeof(ex_id_t), hi);
+        tbx_atomic_set(hl->n_inodes, apr_hash_count(hl->table));
+    }
+
+    for (hn = hi->names; hn != NULL; hn = hn->next) {
+        if (strcmp(hn->name, fname) == 0) break;
+    }
+    if (hn == NULL) {
+        tbx_type_malloc_clear(hn, lfs_hl_name_t, 1);
+        hn->name = tbx_stk_strdup(fname);
+        hn->next = hi->names;
+        hi->names = hn;
+    }
+    hn->expire = now + hl->keep;
+
+    apr_thread_mutex_unlock(hl->lock);
+}
+
+//*************************************************************************
+// lfs_hl_changed - The file was changed using fname, which can be NULL, so have the kernel drop what it has for the
+//     inode's other names.  The kernel takes care of the name used.  If wait is set it waits for them to be
+//     dropped, up to hl->max_wait, so whatever's done after the change sees it.
+//*************************************************************************
+
+static void lfs_hl_changed(lio_fuse_t *lfs, ex_id_t ino, const char *fname, int wait)
+{
+    lfs_hl_t *hl = lfs->hl;
+    lfs_hl_inode_t *hi;
+    lfs_hl_name_t **hp, *hn;
+    lfs_hl_batch_t *b;
+    apr_time_t now, deadline;
+
+    if ((hl == NULL) || (tbx_atomic_get(hl->n_inodes) == 0)) return;
+
+    now = apr_time_now();
+    apr_thread_mutex_lock(hl->lock);
+    hi = apr_hash_get(hl->table, &ino, sizeof(ex_id_t));
+    if (hi == NULL) {
+        apr_thread_mutex_unlock(hl->lock);
+        return;
+    }
+
+    //** Move the other names to a batch
+    _lfs_hl_prune(hi, now);
+    b = NULL;
+    hp = &(hi->names);
+    while ((hn = *hp) != NULL) {
+        if ((fname) && (strcmp(hn->name, fname) == 0)) {
+            hp = &(hn->next);
+            continue;
+        }
+        *hp = hn->next;
+        if (b == NULL) tbx_type_malloc_clear(b, lfs_hl_batch_t, 1);
+        hn->next = b->names;
+        b->names = hn;
+    }
+    if (hi->names == NULL) _lfs_hl_inode_remove(hl, hi);
+
+    if (b == NULL) {
+        apr_thread_mutex_unlock(hl->lock);
+        return;
+    }
+
+    b->waiting = wait;
+    if (hl->todo_last) {
+        hl->todo_last->next = b;
+    } else {
+        hl->todo = b;
+    }
+    hl->todo_last = b;
+    apr_thread_cond_signal(hl->todo_cond);
+
+    if (wait) {
+        deadline = now + hl->max_wait;
+        while ((b->done == 0) && (hl->shutdown == 0) && ((now = apr_time_now()) < deadline)) {
+            apr_thread_cond_timedwait(hl->done_cond, hl->lock, deadline - now);
+        }
+        if (b->done) {
+            _lfs_hl_batch_free(b);
+        } else {
+            b->waiting = 0;  //** Gave up so the thread doing it frees it
+        }
+    }
+
+    apr_thread_mutex_unlock(hl->lock);
+}
+
+//*************************************************************************
+// lfs_hl_changed_path - Same as lfs_hl_changed() for a change made using just the path
+//*************************************************************************
+
+static void lfs_hl_changed_path(lio_fuse_t *lfs, const char *fname, const char *mpath)
+{
+    struct stat sbuf;
+    int ftype;
+
+    if ((lfs->hl == NULL) || (tbx_atomic_get(lfs->hl->n_inodes) == 0)) return;  //** Skip the stat if there's nothing to do
+
+    if (lio_fs_stat_full(lfs->fs, NULL, mpath, &sbuf, &ftype, NULL, 1, lfs->no_cache_stat_if_file) != 0) return;
+    if (LFS_HL_FILE(ftype)) lfs_hl_changed(lfs, sbuf.st_ino, fname, 1);
+}
+
+//*************************************************************************
+// lfs_hl_write_begin/end - Bracket a write using fname of a hard linked file.  See the notes above.
+//*************************************************************************
+
+static void lfs_hl_write_begin(lio_fuse_t *lfs, const char *fname)
+{
+    lfs_hl_t *hl = lfs->hl;
+    lfs_hl_writing_t *w;
+
+    apr_thread_mutex_lock(hl->lock);
+    w = apr_hash_get(hl->writing, fname, APR_HASH_KEY_STRING);
+    if (w == NULL) {
+        tbx_type_malloc_clear(w, lfs_hl_writing_t, 1);
+        w->name = tbx_stk_strdup(fname);
+        apr_hash_set(hl->writing, w->name, APR_HASH_KEY_STRING, w);
+    }
+    w->n++;
+    apr_thread_mutex_unlock(hl->lock);
+}
+
+static void lfs_hl_write_end(lio_fuse_t *lfs, const char *fname)
+{
+    lfs_hl_t *hl = lfs->hl;
+    lfs_hl_writing_t *w;
+
+    apr_thread_mutex_lock(hl->lock);
+    w = apr_hash_get(hl->writing, fname, APR_HASH_KEY_STRING);
+    w->n--;
+    if (w->n == 0) {
+        apr_hash_set(hl->writing, w->name, APR_HASH_KEY_STRING, NULL);
+        tbx_free(w->name);
+        tbx_free(w);
+    }
+    apr_thread_mutex_unlock(hl->lock);
+}
+
+//*************************************************************************
+// lfs_hl_rename - FUSE moves the kernel's inode to the new name so do the same with the names kept
+//*************************************************************************
+
+static void lfs_hl_rename(lio_fuse_t *lfs, const char *oldname, const char *newname)
+{
+    lfs_hl_t *hl = lfs->hl;
+    apr_hash_index_t *hidx;
+    lfs_hl_inode_t *hi;
+    lfs_hl_name_t *hn;
+    char *name;
+    int n_old, n_new;
+
+    if ((hl == NULL) || (tbx_atomic_get(hl->n_inodes) == 0)) return;
+
+    n_old = strlen(oldname);
+    n_new = strlen(newname);
+    apr_thread_mutex_lock(hl->lock);
+    for (hidx = apr_hash_first(NULL, hl->table); hidx != NULL; hidx = apr_hash_next(hidx)) {
+        apr_hash_this(hidx, NULL, NULL, (void **)&hi);
+        for (hn = hi->names; hn != NULL; hn = hn->next) {
+            if ((strncmp(hn->name, oldname, n_old) != 0) || ((hn->name[n_old] != '\0') && (hn->name[n_old] != '/'))) continue;  //** Not it or under it
+            tbx_type_malloc(name, char, n_new + strlen(hn->name + n_old) + 1);
+            sprintf(name, "%s%s", newname, hn->name + n_old);
+            tbx_free(hn->name);
+            hn->name = name;
+        }
+    }
+    apr_thread_mutex_unlock(hl->lock);
+}
+
+//*************************************************************************
+// lfs_hl_create - Sets up tracking the names of hard linked files.  Not needed if the kernel doesn't cache attributes
+//*************************************************************************
+
+static lfs_hl_t *lfs_hl_create(struct fuse *fuse, double attr_timeout)
+{
+    lfs_hl_t *hl;
+    int i;
+
+    if ((fuse == NULL) || (attr_timeout <= 0)) return(NULL);
+
+    tbx_type_malloc_clear(hl, lfs_hl_t, 1);
+    hl->fuse = fuse;
+    hl->max_wait = attr_timeout * APR_USEC_PER_SEC;
+    hl->keep = hl->max_wait + APR_USEC_PER_SEC;  //** The kernel times it from when it gets the reply so add some slack
+    if (hl->max_wait > LFS_HL_MAX_WAIT) hl->max_wait = LFS_HL_MAX_WAIT;
+    hl->next_sweep = apr_time_now() + hl->keep;
+    tbx_apr_pool_create(&(hl->mpool), NULL);
+    apr_thread_mutex_create(&(hl->lock), APR_THREAD_MUTEX_DEFAULT, hl->mpool);
+    apr_thread_cond_create(&(hl->todo_cond), hl->mpool);
+    apr_thread_cond_create(&(hl->done_cond), hl->mpool);
+    hl->table = apr_hash_make(hl->mpool);
+    hl->writing = apr_hash_make(hl->mpool);
+    for (i=0; i<LFS_HL_THREADS; i++) {
+        tbx_thread_create_assert(&(hl->thread[i]), NULL, lfs_hl_thread, (void *)hl, hl->mpool);
+    }
+
+    return(hl);
+}
+
+//*************************************************************************
+// lfs_hl_destroy - Stops tracking names
+//*************************************************************************
+
+static void lfs_hl_destroy(lfs_hl_t *hl)
+{
+    apr_hash_index_t *hidx;
+    lfs_hl_inode_t *hi;
+    lfs_hl_batch_t *b;
+    apr_status_t val;
+    int i;
+
+    apr_thread_mutex_lock(hl->lock);
+    hl->shutdown = 1;
+    apr_thread_cond_broadcast(hl->todo_cond);
+    apr_thread_mutex_unlock(hl->lock);
+    for (i=0; i<LFS_HL_THREADS; i++) {
+        apr_thread_join(&val, hl->thread[i]);
+    }
+
+    while ((b = hl->todo) != NULL) {  //** Nobody's waiting on these anymore
+        hl->todo = b->next;
+        _lfs_hl_batch_free(b);
+    }
+    while ((hidx = apr_hash_first(NULL, hl->table)) != NULL) {
+        apr_hash_this(hidx, NULL, NULL, (void **)&hi);
+        _lfs_hl_inode_remove(hl, hi);
+    }
+
+    apr_thread_cond_destroy(hl->todo_cond);
+    apr_thread_cond_destroy(hl->done_cond);
+    apr_thread_mutex_destroy(hl->lock);
+    tbx_apr_pool_destroy(hl->mpool);
+    tbx_free(hl);
+}
+
+#else
+    #define lfs_hl_note(lfs, fname, ino)
+    #define lfs_hl_changed(lfs, ino, fname, wait)
+    #define lfs_hl_changed_path(lfs, fname, mpath)
+    #define lfs_hl_rename(lfs, oldname, newname)
+#endif
+
 //*************************************************************************
 // lfs_symlink_size_update - If it's a symlink then adjust the size to match
 //     what's returned by readlink.
@@ -576,6 +1027,22 @@ void lfs_symlink_size_update(lio_fuse_t *lfs, struct stat *sbuf, char *flink)
 }
 
 //*************************************************************************
+// lfs_open_fname - Returns the name to use for an open file.  FUSE passes a NULL path with the file handle when it
+//     can't make one, like for a removed file that's still open after its directory is removed.  Then the open
+//     file's current name is used, which is where it was moved to until it's closed.
+//*************************************************************************
+
+static const char *lfs_open_fname(const char *fname, struct fuse_file_info *fi)
+{
+    lio_fd_t *fd;
+
+    if (fname) return(fname);
+    if ((fi == NULL) || (fi->fh == 0)) return(NULL);
+    fd = SHADOW_GET_FD(fi->fh);
+    return(fd->fh->fname);  //** Old names are kept until it's closed so this is safe without a lock
+}
+
+//*************************************************************************
 // lfs_stat - Does a stat on the file/dir
 //*************************************************************************
 
@@ -583,17 +1050,25 @@ int lfs_stat(const char *fname, struct stat *sbuf, struct fuse_file_info *fi)
 {
     lio_fuse_t *lfs = lfs_get_context();
     lio_os_authz_local_t ug;
-    int err;
+    int err, ftype;
     char *flink;
     char *mpath;
+
+    if (fname == NULL) {  //** FUSE has no path for it so it has to be an open file
+        if ((fi == NULL) || (fi->fh == 0)) return(-ESTALE);
+        return(lio_fs_fstat(lfs->fs, SHADOW_GET_FD(fi->fh), sbuf));
+    }
 
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
 
     flink = NULL;
-    err = lio_fs_stat(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, sbuf, &flink, 1, lfs->no_cache_stat_if_file);
+    err = lio_fs_stat_full(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, sbuf, &ftype, &flink, 1, lfs->no_cache_stat_if_file);
     _lfs_hint_release(lfs, &ug);
 
-    if (err == 0) lfs_symlink_size_update(lfs, sbuf, flink);
+    if (err == 0) {
+        lfs_symlink_size_update(lfs, sbuf, flink);
+        if (LFS_HL_FILE(ftype)) lfs_hl_note(lfs, fname, sbuf->st_ino);  //** The kernel's getting attributes for this name
+    }
 
     SHADOW_CODE(
         SHADOW_MANGLE_FNAME(sfname, fname, is_shadow);
@@ -685,7 +1160,7 @@ LFS_READDIR()
     lfs_dir_iter_t *dit = (lfs_dir_iter_t *)fi->fh;
     lfs_dir_entry_t *de;
     char *flink;
-    int n, i, err;
+    int n, i, err, ftype;
     struct stat stbuf;
     apr_time_t now;
     double dt;
@@ -710,7 +1185,7 @@ LFS_READDIR()
         de = tbx_stack_get_current_data(dit->stack);
         while (de != NULL) {
             log_printf(2, "dname=%s off=" XOT "\n", de->dentry, off);
-            if (FILLER(filler, buf, de->dentry, &(de->stat), off) == 1) {
+            if (FILLER(filler, buf, de->dentry, &(de->stat), off, de->plus) == 1) {
                 dt = apr_time_now() - now;
                 dt /= APR_USEC_PER_SEC;
                 log_printf(1, "dt=%lf\n", dt);
@@ -730,17 +1205,18 @@ LFS_READDIR()
         //** If we made it here then grab the next file and look it up.
         tbx_type_malloc(de, lfs_dir_entry_t, 1);
         flink = NULL;
-        err = lio_fs_readdir(dit->fsit, &(de->dentry), &(de->stat), &flink, NULL);
+        err = lio_fs_readdir(dit->fsit, &(de->dentry), &(de->stat), &flink, &ftype);
         if (err != 0) {   //** Nothing left to process
             tbx_free(de);
             return((err == 1) ? 0 : -EIO);
         }
+        de->plus = LFS_DIR_PLUS(ftype);
         lfs_symlink_size_update(dit->lfs, &(de->stat), flink);
 
         tbx_stack_move_to_bottom(dit->stack);
         tbx_stack_insert_below(dit->stack, de);
 
-        if (FILLER(filler, buf, de->dentry, &(de->stat), off) == 1) {
+        if (FILLER(filler, buf, de->dentry, &(de->stat), off, de->plus) == 1) {
             dt = apr_time_now() - now;
             dt /= APR_USEC_PER_SEC;
             log_printf(15, "BUFFER FULL dt=%lf\n", dt);
@@ -787,6 +1263,11 @@ int lfs_chmod(const char *fname, mode_t mode)
     int err;
     char *mpath;
 
+#ifdef HAS_FUSE3
+    fname = lfs_open_fname(fname, fi);  //** FUSE has no path when the open file's directory is gone
+    if (fname == NULL) return(-ESTALE);
+#endif
+
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
     err = lio_fs_chmod(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, mode);
     _lfs_hint_release(lfs, &ug);
@@ -813,6 +1294,11 @@ int lfs_chown(const char *fname, uid_t owner, gid_t group)
     lio_os_authz_local_t ug;
     int err;
     char *mpath;
+
+#ifdef HAS_FUSE3
+    fname = lfs_open_fname(fname, fi);  //** FUSE has no path when the open file's directory is gone
+    if (fname == NULL) return(-ESTALE);
+#endif
 
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
     err = lio_fs_chown(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, owner, group);
@@ -948,6 +1434,9 @@ int lfs_open(const char *fname, struct fuse_file_info *fi)
 
     if (mpath != fname) tbx_free(mpath);
     if (!fd) return(-errno);  //On error lio_fs_open sets the error code in errno
+
+    if (fi->flags & O_TRUNC) lfs_hl_changed(lfs, fd->fh->ino, fname, 1);  //** Other names of a hard linked file
+
     return(0);
 }
 
@@ -959,6 +1448,8 @@ int lfs_release(const char *fname, struct fuse_file_info *fi)
 {
     lio_fuse_t *lfs = lfs_get_context();
     lio_fd_t *fd = SHADOW_GET_FD(fi->fh);
+    ex_id_t ino = fd->fh->ino;
+    int wrote = fd->mode & LIO_WRITE_MODE;
     int err;
 
     //** Check if we need to flag it as to remove on close by looking to see if it's in the trash LFS prefix
@@ -971,6 +1462,10 @@ int lfs_release(const char *fname, struct fuse_file_info *fi)
     }
 
     err = lio_fs_close(lfs->fs, fd);
+
+    //** Closing updates the modify time so other names of a hard linked file need it.  Nothing to wait for since
+    //** the kernel doesn't wait for the release
+    if (wrote) lfs_hl_changed(lfs, ino, fname, 0);
 
     SHADOW_CODE(
         shadow_fd_t *sfd = (shadow_fd_t *)fi->fh;
@@ -1029,7 +1524,23 @@ int lfs_write(const char *fname, const char *buf, size_t size, off_t off, struct
     lio_fd_t *fd = SHADOW_GET_FD(fi->fh);
     int err;
 
+    //** fcntl(F_SETFL) can turn O_APPEND on or off after the open.  FUSE doesn't pass that along but each write() has
+    //** the file's current flags.  Writes of cached or mmap'd pages don't, so they leave it alone.
+    if ((fi->writepage == 0) && (((fi->flags & O_APPEND) != 0) != ((fd->mode & LIO_APPEND_MODE) != 0))) lio_append_enable(fd, fi->flags & O_APPEND);
+
+#ifdef HAS_FUSE3
+    int hl_write = ((lfs->hl) && (fname) && (fd->ftype & OS_OBJECT_HARDLINK_FLAG));
+    if (hl_write) lfs_hl_write_begin(lfs, fname);
+#endif
+
     err = lio_fs_pwrite(lfs->fs, fd, buf, size, off);
+
+    //** Other names of a hard linked file.  Writes of cached pages aren't from a write() so there's nothing to wait for
+    if (err > 0) lfs_hl_changed(lfs, fd->fh->ino, fname, (fi->writepage == 0));
+
+#ifdef HAS_FUSE3
+    if (hl_write) lfs_hl_write_end(lfs, fname);
+#endif
 
     SHADOW_CODE(
         shadow_fd_t *sfd = (shadow_fd_t *)fi->fh;
@@ -1086,6 +1597,7 @@ ssize_t lfs_copy_file_range(const char *path_in,  struct fuse_file_info *fi_in, 
     }
 
     err = lio_fs_copy_file_range(lfs->fs, fd_in, offset_in, fd_out, offset_out, size);
+    if (err > 0) lfs_hl_changed(lfs, fd_out->fh->ino, path_out, 1);  //** Other names of a hard linked file
 
     return(err);
 }
@@ -1107,6 +1619,20 @@ int lfs_fsync(const char *fname, int datasync, struct fuse_file_info *fi)
 }
 
 //*************************************************************************
+// lfs_rename_flags_check - Checks the renameat2() flags for both APIs.  Returns 0 if the rename can go ahead or
+//     the -errno.  LIO can't swap 2 names in one step so RENAME_EXCHANGE isn't supported.  RENAME_WHITEOUT is only
+//     for overlayfs.  The kernel checks RENAME_NOREPLACE using what it has cached, so it's checked again in case
+//     another client made it.  It could still be made between the check and the move.
+//*************************************************************************
+
+int lfs_rename_flags_check(lio_fuse_t *lfs, const char *newname, unsigned int flags)
+{
+    if (flags & ~RENAME_NOREPLACE) return(-EINVAL);
+    if ((flags & RENAME_NOREPLACE) && (lio_fs_exists(lfs->fs, newname) > 0)) return(-EEXIST);
+    return(0);
+}
+
+//*************************************************************************
 // lfs_rename - Renames a file
 //*************************************************************************
 
@@ -1117,6 +1643,9 @@ int lfs_rename(const char *oldname, const char *newname, unsigned int flags)
     int err;
     char *cptr;
 
+    err = lfs_rename_flags_check(lfs, newname, flags);
+    if (err) return(err);
+
     //** See if this is a .fuse_hidden rename
     cptr = rindex(newname, '/');
     if ((lfs->enable_pending_delete_relocate == 1) && (strncmp(cptr, "/.fuse_hidden", 13) == 0)) {
@@ -1125,6 +1654,7 @@ int lfs_rename(const char *oldname, const char *newname, unsigned int flags)
         err = lio_fs_rename(lfs->fs,  _get_fuse_ug(lfs, &ug, fuse_get_context()), oldname, newname);
         _lfs_hint_release(lfs, &ug);
     }
+    if (err == 0) lfs_hl_rename(lfs, oldname, newname);
 
     SHADOW_GENERIC_COMPARE_DUAL(oldname, newname, err, rename(sfname1, sfname2));
 
@@ -1152,6 +1682,7 @@ int lfs_truncate(const char *fname, off_t new_size)
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
     err = lio_fs_truncate(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, new_size);
     _lfs_hint_release(lfs, &ug);
+    if (err == 0) lfs_hl_changed_path(lfs, fname, mpath);  //** Other names of a hard linked file
 
     SHADOW_GENERIC_COMPARE(fname, err, truncate(sfname, new_size));
 
@@ -1171,6 +1702,7 @@ int lfs_ftruncate(const char *fname, off_t new_size, struct fuse_file_info *fi)
 
     if (fd) {
         err = lio_fs_ftruncate(lfs->fs, fd, new_size);
+        if (err == 0) lfs_hl_changed(lfs, fd->fh->ino, fname, 1);  //** Other names of a hard linked file
         SHADOW_GENERIC_COMPARE(fname, err, ftruncate(((shadow_fd_t *)fi->fh)->sfd, new_size));
     } else {
         err = lfs_truncate(fname, new_size);
@@ -1191,6 +1723,9 @@ int lfs_utimens(const char *fname, const struct timespec tv[2], struct fuse_file
     lio_os_authz_local_t ug;
     int err;
     char *mpath;
+
+    fname = lfs_open_fname(fname, fi);  //** FUSE has no path when the open file's directory is gone
+    if (fname == NULL) return(-ESTALE);
 
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
 
@@ -1289,9 +1824,12 @@ int lfs_setxattr(const char *fname, const char *name, const char *fval, size_t s
     lio_fuse_t *lfs = lfs_get_context();
     lio_os_authz_local_t ug;
     int err;
+    char *mpath;
 
-    err = lio_fs_setxattr(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, name, fval, size, flags);
+    mpath = lfs_pending_delete_mapping_get(lfs, fname);  //** A removed file that's still open was moved
+    err = lio_fs_setxattr(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, name, fval, size, flags);
     _lfs_hint_release(lfs, &ug);
+    if (mpath != fname) tbx_free(mpath);
 
     SHADOW_GENERIC_COMPARE(fname, err, setxattr(sfname, name, fval, size, flags));
 
@@ -1307,9 +1845,12 @@ int lfs_removexattr(const char *fname, const char *name)
     lio_fuse_t *lfs = lfs_get_context();
     lio_os_authz_local_t ug;
     int err;
+    char *mpath;
 
-    err = lio_fs_removexattr(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, name);
+    mpath = lfs_pending_delete_mapping_get(lfs, fname);  //** A removed file that's still open was moved
+    err = lio_fs_removexattr(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, name);
     _lfs_hint_release(lfs, &ug);
+    if (mpath != fname) tbx_free(mpath);
 
     SHADOW_GENERIC_COMPARE(fname, err, removexattr(sfname, name));
 
@@ -1597,6 +2138,9 @@ void lio_fuse_info_fn(void *arg, FILE *fd)
     fprintf(fd, "pending_delete_prefix = %s\n", lfs->pending_delete_prefix);
     n = tbx_atomic_get(lfs->n_pending_delete);
     fprintf(fd, "n_pending_delete = %d\n", n);
+#ifdef HAS_FUSE3
+    if (lfs->hl) fprintf(fd, "hardlink_inodes_tracked = %d\n", (int)tbx_atomic_get(lfs->hl->n_inodes));
+#endif
     fprintf(fd, "use_lowlevel_api = %d\n", lfs->use_lowlevel_api);
     if (lfs->use_lowlevel_api) lfs_ll_print_fuse_info(arg, fd);
     fprintf(fd, "\n");
@@ -1735,6 +2279,7 @@ LFS_INIT()
     struct fuse_config *fuse_cfg = NULL;
     lio_fuse_init_args_t *init_args;
     struct fuse_context *ctx;
+    lio_fuse_t *lfs;
 
 #ifdef HAS_FUSE3
     fuse_cfg = cfg;   //** Pass in the FUSE config if available
@@ -1743,7 +2288,13 @@ LFS_INIT()
     ctx = fuse_get_context();
     init_args = (lio_fuse_init_args_t*)ctx->private_data;
 
-    return lfs_init_real(fuse_cfg, conn,init_args);
+    lfs = lfs_init_real(fuse_cfg, conn,init_args);
+
+#ifdef HAS_FUSE3
+    if (lfs && cfg) lfs->hl = lfs_hl_create(ctx->fuse, cfg->attr_timeout);
+#endif
+
+    return(lfs);
 }
 
 //*************************************************************************
@@ -1767,6 +2318,10 @@ void lfs_destroy(void *private_data)
     }
 
     tbx_siginfo_handler_remove(SIGUSR1, lio_fuse_info_fn, lfs);
+
+#ifdef HAS_FUSE3
+    if (lfs->hl) lfs_hl_destroy(lfs->hl);
+#endif
 
     lio_fs_destroy(lfs->fs);  //** Destroy the file system handler
 

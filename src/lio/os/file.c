@@ -1673,7 +1673,11 @@ int full_object_lock(int fol_slot, fobject_lock_t *flock, osfile_fd_t *fd, int r
         if (err == 0) fol->write_count++;
     }
 
-    if (err == 0) fobj_add_active(fol, fd);
+    if (err == 0) {
+        fobj_add_active(fol, fd);
+    } else {  //** We didn't get it so don't keep the reference.  It's released once the holders are done, and could be reused
+        fd->fol[fol_slot] = NULL;
+    }
 
     log_printf(15, "END id=%s uuid=" LU " fname=%s mymode=%d read_count=%d write_count=%d\n", fd->id, fd->uuid, fd->opath, fd->mode, fol->read_count, fol->write_count);
 
@@ -1698,6 +1702,10 @@ void full_object_unlock(int fol_slot, fobject_lock_t *flock, osfile_fd_t *fd, in
     slot = (do_lock_rp) ? osf_realpath_lock(fd) : 0;  //** If needed lock the RP
 
     apr_thread_mutex_lock(flock->fobj_lock);
+
+    //** We're done with it either way.  The last one out releases it below, and the next lock could be someone else's,
+    //** so a relock has to look it up again instead of using this
+    fd->fol[fol_slot] = NULL;
 
     err = fobj_remove_active(fol, fd);
 
@@ -5254,7 +5262,7 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
     if ((osaz_object_remove(osf->osaz, creds, NULL, srpath) == 0) || (osaz_object_create(osf->osaz, creds, NULL, drpath) == 0)) {
         status = gop_failure_status;
         status.error_code = EACCES;
-        return(gop_failure_status);
+        return(status);
     }
 
     //** Lock the individual objects based on their slot positions to avoid a deadlock
@@ -5274,7 +5282,10 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
        snprintf(dfname2, OS_PATH_MAX, "%s_mv_%u", dest_path, ui);
        status = osf_move_object(os, creds, dest_path, dfname2, id, 0);
        err = status.op_status;
-       if (status.op_status != OP_STATE_SUCCESS) goto fail;
+       if (status.op_status != OP_STATE_SUCCESS) {
+           rename_errno = status.error_code;  //** Keep why, like EACCES if we can't remove what's there
+           goto fail;
+       }
     }
 
     //** If we made it here we know the DEST does NOT exist
@@ -6947,26 +6958,31 @@ gop_op_status_t osfile_abort_open_object_fn(void *arg, int id)
     gop_op_status_t status;
     fobj_lock_t *fol;
     fobj_lock_task_t *handle;
+    tbx_list_iter_t it;
+    char *key;
 
     if (op->mode == OS_MODE_READ_IMMEDIATE) return(gop_success_status);
 
     apr_thread_mutex_lock(osf->os_lock->fobj_lock);
 
-    fol = tbx_list_search(osf->os_lock->fobj_table, op->path);
-
-    //** Find the task in the pending list and remove it
+    //** Find the task in a pending list and remove it.  The lock table is keyed by the realpath, which isn't the path
+    //** that was opened if it went through a symlink, and can change while the open waits if the object is renamed.  So
+    //** look for our open's UUID in all of them.  Only objects with blocking locks are in the table so it's short.
     status = gop_failure_status;
-    tbx_stack_move_to_top(fol->pending_stack);
-    while ((handle = (fobj_lock_task_t *)tbx_stack_get_current_data(fol->pending_stack)) != NULL) {
-        if (handle->fd->uuid == op->uuid) {
-            tbx_stack_delete_current(fol->pending_stack, 1, 0);
-            status = gop_success_status;
-            handle->abort = 1;
-            apr_thread_cond_signal(handle->cond);   //** They will wake up when fobj_lock is released
-            fobj_wake_next(fol);                    //** And they could have been holding up the person behind them
-            break;
+    it = tbx_list_iter_search(osf->os_lock->fobj_table, NULL, 0);
+    while ((status.op_status != OP_STATE_SUCCESS) && (tbx_list_next(&it, (tbx_list_key_t **)&key, (tbx_list_data_t **)&fol) == 0)) {
+        tbx_stack_move_to_top(fol->pending_stack);
+        while ((handle = (fobj_lock_task_t *)tbx_stack_get_current_data(fol->pending_stack)) != NULL) {
+            if (handle->fd->uuid == op->uuid) {
+                tbx_stack_delete_current(fol->pending_stack, 1, 0);
+                status = gop_success_status;
+                handle->abort = 1;
+                apr_thread_cond_signal(handle->cond);   //** They will wake up when fobj_lock is released
+                fobj_wake_next(fol);                    //** And they could have been holding up the person behind them
+                break;
+            }
+            tbx_stack_move_down(fol->pending_stack);
         }
-        tbx_stack_move_down(fol->pending_stack);
     }
 
     apr_thread_mutex_unlock(osf->os_lock->fobj_lock);

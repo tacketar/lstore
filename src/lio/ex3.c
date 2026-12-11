@@ -361,17 +361,35 @@ lio_exnode_exchange_t *lio_exnode_exchange_load_file(char *fname)
 {
     FILE *fd;
     char *text;
-    int i, n;
+    long i, n, got;
 
+    //** Returns NULL if the file can't be read.  An empty file isn't an exnode either
     fd = tbx_io_fopen(fname, "r");
-   FATAL_UNLESS(fd != NULL);
+    if (fd == NULL) {
+        log_printf(0, "ERROR: Can't open the exnode file %s\n", fname);
+        return(NULL);
+    }
     tbx_io_fseek(fd, 0, SEEK_END);
     i = tbx_io_ftell(fd);
+    if (i <= 0) {
+        log_printf(0, "ERROR: The exnode file is empty or can't be sized: %s size=%ld\n", fname, i);
+        tbx_io_fclose(fd);
+        return(NULL);
+    }
     tbx_type_malloc(text, char, i + 2);
-    fseek(fd, 0, SEEK_SET);
-    do {
-        n = tbx_io_fread(text, i, 1, fd);
-    } while (n != 1);
+    tbx_io_fseek(fd, 0, SEEK_SET);
+
+    //** Read it all.  Trying the whole read again after a short one never finishes, so take what we get until the end
+    for (n=0; n<i; n += got) {
+        got = tbx_io_fread(text + n, 1, i - n, fd);
+        if (got == 0) break;  //** End of file or an error.  Either way there's no more
+    }
+    if (n != i) {
+        log_printf(0, "ERROR: Short read of the exnode file %s got=%ld size=%ld\n", fname, n, i);
+        tbx_free(text);
+        tbx_io_fclose(fd);
+        return(NULL);
+    }
     text[i] = '\n';
     text[i+1] = '\0';
     tbx_io_fclose(fd);

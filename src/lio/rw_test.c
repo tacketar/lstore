@@ -397,6 +397,12 @@ void io_open(target_t *t, rw_config_t *rwc)
         case RW_SEGMENT:
             //** Open the file
             t->exp = lio_exnode_exchange_load_file(rwc->ex_fname);
+            if (t->exp == NULL) {
+                printf("[ti=%d] Unable to load the exnode file %s!  Aborting!\n", t->index, rwc->ex_fname);
+                tbx_log_flush();
+                fflush(stdout);
+                abort();
+            }
             //** and parse it
             t->ex = lio_exnode_create();
             lio_exnode_deserialize(t->ex, t->exp, lio_gc->ess);

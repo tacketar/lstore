@@ -75,6 +75,7 @@ struct lio_fuse_t {
     double ll_entry_timeout;
     double ll_stat_timeout;
     apr_time_t ll_stat_retry_wait;
+    struct lfs_hl_s *hl;    //** Names of hard linked files the kernel has attributes for.  High-level API only
 };
 
 #define IS_CAP(cap, var) (((cap) & (var)) ? 1 : 0)
@@ -97,6 +98,7 @@ int lfs_pending_delete_remove_object(lio_fuse_t *lfs, const char *original, char
 char *lfs_pending_delete_mapping_get(lio_fuse_t *lfs, const char *path);
 void _lfs_hint_release(lio_fuse_t *lfs, lio_os_authz_local_t *ug);
 void lfs_symlink_size_update(lio_fuse_t *lfs, struct stat *sbuf, char *flink);
+int lfs_rename_flags_check(lio_fuse_t *lfs, const char *newname, unsigned int flags);
 void lfs_ll_print_fuse_info(void *arg, FILE *fd);
 void *lfs_init_real(struct fuse_config *fuse_cfg, struct fuse_conn_info *conn, lio_fuse_init_args_t *lfs_init_args);
 

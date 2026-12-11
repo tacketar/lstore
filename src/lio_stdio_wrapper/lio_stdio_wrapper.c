@@ -666,7 +666,12 @@ int WRAPPER_PREFIX(renameat2)(int olddirfd, const char *oldpath, int newdirfd, c
     if (fold && fnew) { //** Both are LIO paths
         if (flags) {errno = EINVAL; return(-1); }
         if (lio_fs_same_namespace(fs_old, fs_new) != 1) { errno = EXDEV; return(-1); }  //** Make sure they are using the same LStore namespace
-        return(lio_fs_rename(fs_old, NULL, fold, fnew));
+        err = lio_fs_rename(fs_old, NULL, fold, fnew);
+        if (err != 0) {  //** It returns the -errno
+            errno = -err;
+            err = -1;
+        }
+        return(err);
     } else if (fold) { //** Source is LIO and dest is local
         if (flags) {errno = EINVAL; return(-1); }
         ftype_old = lio_fs_exists(fs_old, fold);
@@ -699,6 +704,10 @@ int WRAPPER_PREFIX(renameat2)(int olddirfd, const char *oldpath, int newdirfd, c
                 err = -1;
             } else {
                 err = lio_fs_copy(fs_old, NULL, 1, fold, 0, newfull, -1, 0, 0, NULL);
+                if (err != 0) {  //** It doesn't say why
+                    errno = EIO;
+                    err = -1;
+                }
             }
             FPRINTF("renameat2: lio2local: %s -> %s  err=%d\n", fold, newfull, err);
         }
@@ -722,6 +731,10 @@ int WRAPPER_PREFIX(renameat2)(int olddirfd, const char *oldpath, int newdirfd, c
                     __xstat_stdio(0, fold, &sbuf);
 #endif
                     err = lio_fs_object_create(fs_new, NULL, fnew, sbuf.st_mode, 0);
+                    if (err != 0) {  //** It returns the -errno
+                        errno = -err;
+                        err = -1;
+                    }
                 } else {  //** Destination already exists
                     if ((ftype & OS_OBJECT_DIR_FLAG) == 0) {
                         errno = ENOTDIR;
@@ -740,6 +753,10 @@ int WRAPPER_PREFIX(renameat2)(int olddirfd, const char *oldpath, int newdirfd, c
                 err = -1;
             } else {
                 err = lio_fs_copy(fs_new, NULL, 0, oldfull, 1, fnew, -1, 0, 0, NULL);
+                if (err != 0) {  //** It doesn't say why
+                    errno = EIO;
+                    err = -1;
+                }
             }
             FPRINTF("renameat2: local2lio: %s -> %s err=%d\n", oldfull, fnew, err);
         }

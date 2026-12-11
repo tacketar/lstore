@@ -27,6 +27,7 @@
 #include <apr_thread_mutex.h>
 #include <apr_time.h>
 #include <ctype.h>
+#include <errno.h>
 #include <gop/mq_ongoing.h>
 #include <gop/mq_stream.h>
 #include <gop/mq.h>
@@ -1103,6 +1104,19 @@ void lc_object_remove_unused(int remove_all_unused)
 }
 
 //***************************************************************
+// lio_option_values_check - Makes sure the option at argv[i] has the n values it takes after it.  If it was given
+//   last without them there's nothing to use, so say so and quit.  For the command line tools' option parsing.
+//***************************************************************
+
+void lio_option_values_check(int argc, char **argv, int i, int n)
+{
+    if ((i + n) < argc) return;
+
+    fprintf(stderr, "Missing %s for option %s!\n", (n == 1) ? "the value" : "values", argv[i]);
+    exit(EINVAL);
+}
+
+//***************************************************************
 // lio_print_options - Prints the standard supported lio options
 //   Use "LIO_COMMON_OPTIONS" in the arg list
 //***************************************************************
@@ -1989,15 +2003,18 @@ int lio_init(int *argc, char ***argvp)
 
     do {
         if (strcmp(argv[i], "-d") == 0) { //** Enable debugging
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             ll_override = atoi(argv[i]);
             tbx_set_log_level(ll_override);
             i++;
         } else if (strcmp(argv[i], "-u") == 0) { //** Default UserID/Account
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             userid = tbx_stk_strdup(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-log") == 0) { //** Override log file output
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             out_override = argv[i];
             i++;
@@ -2005,33 +2022,40 @@ int lio_init(int *argc, char ***argvp)
             i++;
             auto_mode = 0;
         } else if (strcmp(argv[i], "-np") == 0) { //** Parallel task count
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             lio_parallel_task_count = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-i") == 0) { //** Info level w/o header
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             ifll = atoi(argv[i]);
             i++;
             if_mode = INFO_HEADER_NONE;
         } else if (strcmp(argv[i], "-it") == 0) { //** Info level w thread header
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             ifll = atoi(argv[i]);
             i++;
             if_mode = INFO_HEADER_THREAD;
         } else if (strcmp(argv[i], "-if") == 0) { //** Info level w full header
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             ifll = atoi(argv[i]);
             i++;
             if_mode = INFO_HEADER_FULL;
         } else if (strcmp(argv[i], "-ilog") == 0) { //** Override Info log file output
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             info_fname = argv[i];
             i++;
         } else if (strcmp(argv[i], "-c") == 0) { //** Load a config file from either a remote or local source
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             cfg_name = argv[i];
             i++;
         } else if (strcmp(argv[i], "-lc") == 0) { //** Default LIO config section
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             section_name = argv[i];
             i++;
@@ -2048,14 +2072,17 @@ int lio_init(int *argc, char ***argvp)
             i++;
             print_config |= 4;
         } else if (strcmp(argv[i], "--monitor_fname") == 0) { //** Override the monitor file name
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             _monitoring_fname = argv[i];
             i++;
         } else if (strcmp(argv[i], "--monitor_state") == 0) { //** Override the monitor state
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             _monitoring_state = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "--fcreds") == 0) { //** File to use for getting creds
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             setenv(LIO_ENV_KEY_FILE, argv[i], 1);
             i++;

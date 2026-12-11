@@ -603,6 +603,8 @@ int os_inode_lut_dentry_get(os_inode_lut_t *ilut, int do_lock, ex_id_t parent_ta
     strcpy(de->dentry, dentry_target);
 
     *parent_inode = OS_INODE_MISSING;
+    if (ilut->dentry_table == NULL) return(1);  //** Without the dentry table (ilut/enable_dentry) names can't be looked up
+
     if (do_lock) apr_thread_mutex_lock(ilut->lock);
     r = tbx_list_search(ilut->dentry_table, de);
     if (r) {
@@ -708,6 +710,8 @@ void os_inode_lut_dentry_del(os_inode_lut_t *ilut, int do_lock, ex_id_t parent, 
     de->parent_inode = parent;
     de->len = strlen(name);
     strcpy(de->dentry, name);
+
+    if (ilut->dentry_table == NULL) return;  //** Without the dentry table (ilut/enable_dentry) there's no name to remove
 
     if (do_lock) apr_thread_mutex_lock(ilut->lock);
     r = tbx_list_search(ilut->dentry_table, de);
