@@ -1384,9 +1384,14 @@ void tbx_inip_hint_options_parse(tbx_stack_t *list, char **argv, int *argc)
         hit = 0;
         for (op=0; op<HINT_OPS_SIZE; op++) {  //** See if we find a match
             if (strcmp(hint_ops[op], argv[i]) == 0) {  //** If so store it
-                h = tbx_inip_hint_parse(op, argv[i+1]);
-                tbx_stack_move_to_bottom(list);
-                tbx_stack_insert_below(list, h);
+                if ((i+1) >= *argc) {  //** Given last without its value so there's nothing to apply.  This also parses
+                                       //** hints from config files so it's dropped instead of quitting
+                    fprintf(stderr, "Missing the value for option %s!  Ignoring it\n", argv[i]);
+                } else {
+                    h = tbx_inip_hint_parse(op, argv[i+1]);
+                    tbx_stack_move_to_bottom(list);
+                    tbx_stack_insert_below(list, h);
+                }
                 hit = 1;
                 break;
             }
