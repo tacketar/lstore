@@ -1,8 +1,10 @@
 //** Removing symlinks under path ACLs, in-process.  Whether a symlink can be removed has to be checked on the link
-//** itself, not on what it points to.  /w is writable and /r is read only (see osrm.sh and osl/pacl_rw.cfg)
+//** itself, not on what it points to.  /w is writable and /r is read only (see osrm.sh and osl/pacl_rw.cfg).  Renames
+//** the ACLs don't allow have to fail with EACCES, not just fail.
 //** usage: osrm -c cfg setup     Makes the objects.  Run with an ACL that lets you write everywhere
 //**        osrm -c cfg check     Tries the removes with /r read only
 #define _log_module_index 1
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +31,17 @@ static void rmcase(const char *path, int allowed, const char *target, const char
     if (target) { snprintf(b, sizeof(b), "%s: what it points to is gone", what); check(there(target), b); }
 }
 
+//** Renames src to dest, which the ACLs don't allow.  It has to fail with EACCES and leave both names as they were
+static void mvdeny(const char *src, const char *dest, int dest_there, const char *what)
+{
+    char b[300];
+    gop_op_status_t st = gop_sync_exec_status(os_move_object(os, cr, (char *)src, (char *)dest));
+    snprintf(b, sizeof(b), "%s: rename %s with error %d instead of failing with EACCES (%d)", what, (st.op_status == OP_STATE_SUCCESS) ? "worked" : "failed", st.error_code, EACCES);
+    check((st.op_status != OP_STATE_SUCCESS) && (st.error_code == EACCES), b);
+    snprintf(b, sizeof(b), "%s: the source is gone", what); check(there(src), b);
+    snprintf(b, sizeof(b), "%s: the destination is %s afterwards", what, there(dest) ? "there" : "gone"); check(there(dest) == dest_there, b);
+}
+
 int main(int argc, char **argv)
 {
     int setup;
@@ -45,6 +58,10 @@ int main(int argc, char **argv)
         lio_shutdown();
         return((nchk) ? 0 : 1);
     }
+
+    mvdeny("/r/g", "/w/g2", 0, "rename out of read only /r");
+    mvdeny("/w/f", "/r/f3", 0, "rename into read only /r");
+    mvdeny("/w/f", "/r/g", 1, "rename over a file in read only /r");
 
     rmcase("/w/s", 1, "/r/g", "link in /w to a file in read only /r");
     rmcase("/r/s", 0, "/w/f", "link in read only /r to a file in /w");

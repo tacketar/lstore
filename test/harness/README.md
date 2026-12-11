@@ -155,7 +155,7 @@ it `lio_rw_test`.
 | `symlinks` | `sym_test` in both areas with five setups (default, stream buffer, `cache-direct`, attribute cache, write merging), `sym_test lock` with lock modes 1 and 2, `psym.sh` |
 | `race` | `race_test`: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends, the stream buffer on and off, flushes, the write queue with read only handles (`wqmode`), seeking from the end (`seekend`) |
 | `append` | `append_test`: appends, `readv`, `writev`, appends racing truncates, reopening |
-| `open` | `open_test` in five setups, `cpself.sh` in both areas, `lio_rm` with no paths (it should exit with 2) |
+| `open` | `open_test` in five setups, `cpself.sh` in both areas, then 44 runs of the LIO tools with no paths, only options, an option missing its value, or an empty exnode: each should say what is missing, never crash |
 | `wrapper` | `posix_test` (`trunc`, `append`, `readonly`, `seekend`) and `wrap_test` through the wrapper |
 | `fuse` | `posix_test` (the same 4 modes) on both FUSE APIs |
 | `cache` | `size_test`, `trunc_test`, `sysstats_test`, `clone_test`, `fscopy_test`, `fsrange_test`, `conc_test`, `leak_test`, `stats_test`, every `range_test` case, `copy_test.sh` |
@@ -164,13 +164,12 @@ it `lio_rw_test`.
 
 ## Known failures
 
-As of commit `fd0d6f96` (2026-12-09), on the dev2 test setup. The numbers are from the bug list these were found with.
+As of commit `d8306260` plus the fixes for bugs 3, 18, 20, 21, 22, 25, 27 and 31 (2026-12-10), on the dev2 test setup.
 
 | Where | What | Why |
 |---|---|---|
-| `run_links.sh open`: `fdops` on high-level FUSE | About 465 wrong, starting with `Permission denied` from xattr calls on a deleted open file. Then `lio_fuse` crashes (SEGV in `apr_hash_get` from `lfs_pending_delete_mapping_get`), and `fdops_<tag>` is left for `clean.sh` | Bugs 25 and 21 (`lio_fuse_core.c:446`, called from `lfs_stat` at `:590` with a NULL path). Low-level FUSE passes |
+| `run_links.sh open`: `fdops` on high-level FUSE | 28 wrong, all `unlink, rmdir` with `Stale file handle`: `fstat`, `fchmod`, times, xattrs and reopening through `/proc/self/fd` (14 for each size) | Stock libfuse: once the removed file's directory is removed too, the high-level API can't make a path for it, so a call the kernel sends without the file handle gets `ESTALE` before `lio_fuse` sees it. Reads, writes and `ftruncate` carry the handle and pass. Low-level FUSE passes |
 | `run_links.sh locks`: `lkwx` `stress` | Usually 1 wrong: a lock is still held at the end | Bug 26: the client gives up on an open after the same `max_wait` the server waits, so a lock granted at the deadline is never closed (`remote_client.c`, `osrc_open_object`) |
-| `run_io.sh fuse`: `posix_test append` on both APIs | 2 wrong: `opened with O_APPEND then turned off` | FUSE ignores turning `O_APPEND` off with `fcntl`. An older problem; the wrapper passes the same test |
 | `run_io.sh append`: `appends 2` with `cache-direct` | `rc=124`, timed out, in both areas | Only slow: about 20 appends a second, since each one rereads and rewrites data on the depots. It passes with a longer limit |
 | `run_io.sh cache`: `trunc_test` | Old data reads back after a shrink and regrow | The deferred LUN regrow issue |
 | `lkwx.sh caseflock` (not in the regression runs) | 4 or 5 wrong, all in case 8: `readers behind the one that's closed` | By design over the network: the server's close waits for requests still in progress on the same handle (`os/remote_server.c:1428`), so the closed file's lock request runs to its timeout and the readers behind it time out. In-process (`osl.sh lkw caseflock`) it passes |
@@ -314,7 +313,8 @@ left at the end. `AZ=fake` uses the fake authorization instead of path ACLs.
 **`osrm`** (`osrm.sh`) removes symlinks under path ACLs, in-process. The objects are made with `osl/pacl.cfg`, then the
 removes are tried with `osl/pacl_rw.cfg`, where `/w` is writable and `/r` is read only. Whether a symlink can be
 removed has to be decided by where the link is, not by what it points to: a link in `/w` to a file in `/r` can be
-removed, and a link in `/r` to a file in `/w` can't. Neither remove may touch what the link points to.
+removed, and a link in `/r` to a file in `/w` can't. Neither remove may touch what the link points to. Renames out of
+`/r`, into it, and over a file in it have to fail with `EACCES` and leave both names as they were.
 
 **`oscopy`** (`oscopy.sh local|normal|encrypted`) copies an attribute between two open files
 (`os_copy_multiple_attrs`) for every ordered pair of 10 files, a file and itself, and a file opened through a symlink.
@@ -323,8 +323,10 @@ through the server. A copy that doesn't come back in 60 seconds prints `HUNG` an
 
 **`lkw`** (`osl.sh lkw MODE SECS THREADS`) checks lock waits and timeouts exactly, in-process. `case` runs 7
 scenarios and checks who gets the lock, and when, to within a fraction of a second: timeouts at the head, the middle
-and the end of the line, readers behind a writer that gives up, and so on. Then it aborts an open that's waiting.
-`caseflock` runs the 7 with user locks, then closes a file while its lock request waits. `stress` runs threads taking read and write locks with short
+and the end of the line, readers behind a writer that gives up, and so on. Then it aborts an open that's waiting,
+one made through a symlink, and one whose file is renamed while it waits. `caseflock` runs the 7 with user locks,
+then closes a file while its lock request waits, then unlocks and locks again on the same handle, and upgrades a
+read lock, each time checking that another handle can't get a write lock too. `stress` runs threads taking read and write locks with short
 timeouts and checks they never overlap, nobody gives up early and nothing is left locked. `stressmove` adds renames.
 `stressflock` and `stressmoveflock` use user locks.
 

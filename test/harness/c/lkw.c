@@ -93,6 +93,43 @@ static void *stress(void *arg)
     return(NULL);
 }
 static void *shuffle(void *arg) { int i = 0; while (!stop) { gop_sync_exec(os_move_object(os, cr, i ? "/l2" : "/l", i ? "/l" : "/l2")); i = 1 - i; gop_sync_exec(os_move_object(os, cr, i ? "/l2" : "/l", i ? "/l" : "/l2")); i = 1 - i; usleep(20000); } return(NULL); }
+//** 10 and 11: the waiting open that's aborted was made through a symlink, or its file is renamed while it waits.  The
+//** lock table uses the realpath, so the abort has to find it some other way than the path that was opened
+static void acases2()
+{
+    char p[64], l[64], p2[64]; os_fd_t *h, *afd = NULL; double t; int i, st; gop_op_generic_t *g;
+    START(10, WR); snprintf(l, sizeof(l), "%s.lnk", p); check(OKST(gop_sync_exec(os_symlink_object(os, cr, p, l, "me"))), "10. making the symlink");
+    g = os_open_object(os, cr, l, WR, "me", &afd, 6); gop_start_execution(g); usleep(300000);
+    st = gop_sync_exec(os_abort_open_object(os, g)); check(OKST(st), "10. abort of an open through a symlink failed");
+    st = gop_waitall(g); gop_free(g, OP_DESTROY); check(!OKST(st), "10. aborted open got the lock"); if (OKST(st) && afd) put(afd);
+    check(now() - t < 2, "10. the aborted open didn't come back until %.1fs", now() - t); i = pending(p); check(i == 0, "10. pending=%d instead of 0", i);
+    put(h); is_free(p, "10"); gop_sync_exec(os_remove_object(os, cr, l));
+    afd = NULL; START(11, WR); snprintf(p2, sizeof(p2), "%s.moved", p);
+    g = os_open_object(os, cr, p, WR, "me", &afd, 6); gop_start_execution(g); usleep(300000);
+    check(OKST(gop_sync_exec(os_move_object(os, cr, p, p2))), "11. renaming the file while the open waits");
+    st = gop_sync_exec(os_abort_open_object(os, g)); check(OKST(st), "11. abort of an open whose file was renamed failed");
+    st = gop_waitall(g); gop_free(g, OP_DESTROY); check(!OKST(st), "11. aborted open got the lock"); if (OKST(st) && afd) put(afd);
+    check(now() - t < 2, "11. the aborted open didn't come back until %.1fs", now() - t); i = pending(p2); check(i == 0, "11. pending=%d instead of 0", i);
+    put(h); is_free(p2, "11");
+}
+//** 12: unlocking and locking again on the same handle, and an upgrade, which does the same inside.  The new lock has to
+//** be a real one: another handle's write lock has to wait.  Another file's lock taken in between gets the released
+//** lock's slot, which the old handle used to go on using.
+static int ulock(os_fd_t *fd, int mode) { return(OKST(gop_sync_exec(os_lock_user_object(os, fd, mode, 1)))); }
+static void rcases()
+{
+    char p[64], q[64]; os_fd_t *a = NULL, *b = NULL, *c = NULL; int ok;
+    snprintf(p, sizeof(p), "/l/c%d_12", flk); snprintf(q, sizeof(q), "/l/c%d_12q", flk); mk(p, OS_OBJECT_FILE_FLAG); mk(q, OS_OBJECT_FILE_FLAG);
+    gop_sync_exec(os_open_object(os, cr, p, OS_MODE_READ_IMMEDIATE, "me", &a, 5)); gop_sync_exec(os_open_object(os, cr, p, OS_MODE_READ_IMMEDIATE, "me", &b, 5));
+    gop_sync_exec(os_open_object(os, cr, q, OS_MODE_READ_IMMEDIATE, "me", &c, 5));
+    check(ulock(a, WR), "12. lock"); check(ulock(a, OS_MODE_UNLOCK), "12. unlock"); check(ulock(c, WR), "12. lock on another file");
+    check(ulock(a, WR), "12. lock again after an unlock, with another file locked in between");
+    ok = ulock(b, WR); check(!ok, "12. another handle got a write lock after an unlock and relock"); if (ok) ulock(b, OS_MODE_UNLOCK);
+    ulock(a, OS_MODE_UNLOCK); ulock(c, OS_MODE_UNLOCK);
+    check(ulock(a, RD), "12. read lock"); check(ulock(a, WR), "12. upgrade");
+    ok = ulock(b, WR); check(!ok, "12. another handle got a write lock after an upgrade"); if (ok) ulock(b, OS_MODE_UNLOCK);
+    ulock(a, OS_MODE_UNLOCK); put(a); put(b); put(c); is_free(p, "12"); is_free(q, "12q");
+}
 int main(int argc, char **argv)
 {
     pthread_t *t, r; long i; int secs; char *mode, p[512]; lio_osfile_priv_t *osf; int nobj, nrp, nl, nlu;
@@ -101,7 +138,7 @@ int main(int argc, char **argv)
     int n, nt; pthread_t th[200], sh; char pp[64]; mode = argv[1]; secs = atoi(argv[2]); nt = atoi(argv[3]);
     signal(SIGALRM, hung); alarm(secs + 80); setvbuf(stdout, NULL, _IOLBF, 0); mk("/l", OS_OBJECT_DIR_FLAG); for (n=0; n<nfiles; n++) { snprintf(pp, sizeof(pp), "/l/s%d", n); mk(pp, OS_OBJECT_FILE_FLAG); }
     if (strstr(mode, "flock")) flk = 1; if (strstr(mode, "move")) moving = 1;
-    if (!strncmp(mode, "case", 4)) { cases(); if (flk) fcases(); else acases(); }
+    if (!strncmp(mode, "case", 4)) { cases(); if (flk) { fcases(); rcases(); } else { acases(); acases2(); } }
     else {
         for (n=0; n<nt; n++) pthread_create(&th[n], NULL, stress, (void *)(long)n);
         if (strstr(mode, "move")) pthread_create(&sh, NULL, shuffle, NULL);

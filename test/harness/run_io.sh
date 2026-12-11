@@ -6,7 +6,8 @@
 #**   race      race_test: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends,
 #**             the stream buffer on and off, flushes, the write queue with read only handles, seeking from the end
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
-#**   open      open_test: opening with truncate while it's open, failed I/O; cpself.sh in both areas; lio_rm with no paths
+#**   open      open_test: opening with truncate while it's open, failed I/O; cpself.sh in both areas; the LIO tools with
+#**             no paths
 #**   wrapper   posix_test and wrap_test through the LD_PRELOAD wrapper
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
@@ -26,6 +27,68 @@ HT_RW_PARAMS=${HT_RW_PARAMS:-$HT_BUILD/rw_params.cfg}
 r() { timeout 290 "$HT_BIN/race_test" -c "$HT_CFG" -log "$HT_OUT/race_test.log" "$@" 2>&1 | grep -aE 'WRONG|RESULT|LOST|stress|runs|truncates|Sanitizer' | cut -c1-170; }
 h() { timeout 150 "$HT_BIN/race_test" -c "$HT_CFG" -log "$HT_OUT/race_test.log" "$@" > "$HT_OUT/race_h.out" 2>&1; e=$?; echo "rc=$e $(grep -aE 'stuck|longest truncate|threads (reading|writing)|copy stress|finished without|RESULT|racing|Sanitizer: ' "$HT_OUT/race_h.out" | cut -c1-165 | tr '\n' '|')"; }
 a() { timeout 290 "$HT_BIN/append_test" -c "$HT_CFG" -log "$HT_OUT/append_test.log" "$@" > "$HT_OUT/append_test.out" 2>&1; e=$?; echo "rc=$e $(grep -aE 'WRONG|RESULT|failed=|Sanitizer: ' "$HT_OUT/append_test.out" | cut -c1-230 | tr '\n' '|')"; }
+
+#** Each tool should say what's missing, never crash: no paths, an option given last without its value, an empty exnode.  lio_warm_bake and lio_warm_prep_delta aren't here: they take no
+#** paths, so with no options they go ahead with the real warmer DBs in /lio/log
+tools_nopaths() {
+    local t a rc e n=0 bad=""
+    while read -r t a; do
+        if [ "$t" = zadler32 ]; then
+            timeout 60 "$HT_LIO_BIN/$t" $a < /dev/null > "$HT_OUT/nopaths.out" 2>&1; rc=$?
+        else
+            timeout 60 "$HT_LIO_BIN/$t" -c "$HT_CFG" -log "$HT_OUT/lio_tools.log" $a < /dev/null > "$HT_OUT/nopaths.out" 2>&1; rc=$?
+        fi
+        n=$((n+1)); e=$(ht_asan "$HT_OUT/nopaths.out")
+        if [ -n "$e" ] || [ $rc -ge 124 ]; then bad="$bad  $t $a: rc=$rc $e\n"; fi
+    done <<'TOOLS'
+lio_rm
+lio_rm -rd 2
+lio_du
+lio_find
+lio_getattr
+lio_setattr
+lio_inspect
+lio_segtool
+lio_mkdir
+lio_mkdir -ex /dev/null
+lio_touch
+lio_realpath
+lio_realpath -2
+lio_put
+lio_get
+lio_signature
+lio_mv
+lio_ln -s x
+os_fsck -n
+lio_warm
+lio_warm_v1
+lio_warm_prep_walk
+lio_inode_mgmt
+ex_clone
+ex_get
+ex_inspect
+ex_inspect -force
+ex_put
+ex_put -b
+ex_put -b 4
+mk_linear
+mk_linear -q x 1 2
+zadler32 -b 10
+lio_rm -rd
+mk_linear -q
+lio_fsck -o user
+lio_inspect -select k eq
+lio_ls -i
+lio_ls --ini-hint-add
+ex_put -i
+ex_put --timing
+ex_get /dev/null out
+ex_inspect inspect_quick_check /dev/null
+ex_load /dev/null
+TOOLS
+    [ -n "$bad" ] && printf "$bad"
+    echo "RESULT tools with no paths: $([ -z "$bad" ] && echo "PASS ($n cases)" || echo "FAIL ($(printf "$bad" | wc -l) of $n crashed)")"
+}
 
 symlinks() {
     echo "=== symlinks"
@@ -72,7 +135,7 @@ open() {
     done; done
     ht_lio lio_rm $OT $OE > /dev/null 2>&1
     echo "=== lio_cp onto itself"; "$H/cpself.sh" normal; "$H/cpself.sh" encrypted
-    echo "=== lio_rm with no paths"; ht_lio lio_rm > "$HT_OUT/rm_none.out" 2>&1; echo "rc=$? (want 2) $(head -c 60 "$HT_OUT/rm_none.out" | tr '\n' ' ') $(ht_asan "$HT_OUT/rm_none.out")"
+    echo "=== the LIO tools with no paths, only options, or an option missing its value"; tools_nopaths
 }
 wrapper() {
     echo "=== wrapper"
