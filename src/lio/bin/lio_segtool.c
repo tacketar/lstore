@@ -226,19 +226,23 @@ int main(int argc, char **argv)
     rp_single = ro_single = NULL;
     rg_mode = lio_parse_path_options(&argc, argv, lio_gc->auto_translate, &static_tuple, &rp_single, &ro_single);
 
+    //** lio_init() and the path options can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "--seg-depth") == 0) { //** Recurse depth for the segments
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             seg_depth = tbx_stk_string_get_integer(argv[i]);
             i++;
         } else if (strcmp(argv[i], "--segment") == 0) { //** Target a specfic segment SID
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             segment_id = tbx_stk_string_get_integer(argv[i]);
             i++;
@@ -246,18 +250,22 @@ int main(int argc, char **argv)
             i++;
             dryrun = 1;
         } else if (strcmp(argv[i], "--stype") == 0) { //** Target a specfic segment type
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             segment_type = argv[i];
             i++;
         } else if (strcmp(argv[i], "--match-section") == 0) { //** INI section to use for the match
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             match_section = argv[i];
             i++;
         } else if (strcmp(argv[i], "--args-section") == 0) { //** INI section to use for the segment args
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             args_section = argv[i];
             i++;
         } else if (strcmp(argv[i], "--args") == 0) { //** Args file to use if any
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             argfile = argv[i];
             i++;
@@ -269,7 +277,8 @@ int main(int argc, char **argv)
             print_mode += 2;
         }
 
-    } while ((start_option < i) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_option = i;
 
     //** Open the INI args file if specified otherwise make a dummy

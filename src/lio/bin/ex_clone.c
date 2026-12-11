@@ -62,8 +62,9 @@ int main(int argc, char **argv)
     mode = CLONE_STRUCTURE;
 
     //*** Parse the args
+    //** lio_init() can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-structure") == 0) { //** Clone the structure only
@@ -73,31 +74,37 @@ int main(int argc, char **argv)
             i++;
             mode = CLONE_STRUCT_AND_DATA;
         } else if (strcmp(argv[i], "-a") == 0) { //** Alternate query attribute
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             clone_arg = argv[i];
             i++;
         }
 
-    } while (start_option < i);
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
 
     //** This is the source file
-    sfname = argv[i];
-    i++;
-    if (sfname == NULL) {
+    if (i >= argc) {
         printf("Missing source file!\n");
         return(2);
     }
+    sfname = argv[i];
+    i++;
 
     //** This is the cloned file
-    cfname = argv[i];
-    i++;
-    if (cfname == NULL) {
+    if (i >= argc) {
         printf("Missing cloned file!\n");
         return(2);
     }
+    cfname = argv[i];
+    i++;
 
     //** Load the source
     exp = lio_exnode_exchange_load_file(sfname);
+    if (exp == NULL) {
+        printf("Unable to load the exnode file %s!\n", sfname);
+        return(2);
+    }
     ex = lio_exnode_create();
     lio_exnode_deserialize(ex, exp, lio_gc->ess);
 

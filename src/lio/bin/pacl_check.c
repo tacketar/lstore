@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/xattr.h>
+#include <lio/lio.h>
 
 //*************************************************************************
 //*************************************************************************
@@ -64,23 +65,28 @@ int __attribute__((optimize("O0"))) main(int argc, char **argv)
     do {
         start_option = i;
         if (strcmp(argv[i], "-d") == 0) { //** Leg level default is -1
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             ll = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "--path") == 0) { //** Want to check a path as well
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             check_path = argv[i];
             i++;
         } else if (strcmp(argv[i], "--path-tree") == 0) { //** Want to check a path and print the ACL tree
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             do_acl_tree = 1;
             check_path = argv[i];
             i++;
         } else if (strcmp(argv[i], "--apply-acl") == 0) { //** Want to apply the ACL to a real object
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             apply_path = argv[i];
             i++;
         } else if (strcmp(argv[i], "--seed") == 0) { //** Want to check a path as well
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             seed = atoi(argv[i]);
             i++;

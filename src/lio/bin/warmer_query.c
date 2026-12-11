@@ -436,6 +436,7 @@ int main(int argc, char **argv)
         start_option = i;
 
         if (strcmp(argv[i], "-db") == 0) { //** DB output base directory
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             db_base = argv[i];
             i++;
@@ -443,10 +444,12 @@ int main(int argc, char **argv)
             i++;
             summary = 1;
         } else if (strcmp(argv[i], "-r") == 0) { //** Use the RID name for selection
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             rid_key = argv[i];
             i++;
         } else if (strcmp(argv[i], "-b") == 0) { //** Use the RID name for selection
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             total_bytes = tbx_stk_string_get_integer(argv[i]);
             i++;

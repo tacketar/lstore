@@ -140,35 +140,43 @@ int main(int argc, char **argv)
 
     rg_mode = lio_parse_path_options(&argc, argv, lio_gc->auto_translate, &tuple, &rp_single, &ro_single);
 
+    //** lio_init() and the path options can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-t") == 0) {  //** Object types
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             obj_types = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-vmax") == 0) {  //** MAx attribute size
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             max_attr = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-new_obj") == 0) {  //**  New object format
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             new_obj_fmt = argv[i];
             i++;
         } else if (strcmp(argv[i], "-end_obj") == 0) {  //**  End object format
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             end_obj_fmt = argv[i];
             i++;
         } else if (strcmp(argv[i], "-attr_fmt") == 0) {  //**  Attribute format
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             attr_fmt = argv[i];
             i++;
         } else if (strcmp(argv[i], "-attr_sep") == 0) {  //**  Attribute separator
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             attr_sep = argv[i];
             i++;
@@ -188,14 +196,17 @@ int main(int argc, char **argv)
             i++;
             attr_fmt = "\t%s\\n";
         } else if (strcmp(argv[i], "-ga") == 0) {  //**  Attribute glob
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             attr_regex = lio_os_path_glob2regex(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-ra") == 0) {  //**  Attribute regex
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             attr_regex = lio_os_regex2table(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-al") == 0) {  //**  Attribute list
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             key[0]=tbx_stk_string_token(argv[i], ",", &bstate, &fin);
             n_keys = 0;
@@ -207,7 +218,8 @@ int main(int argc, char **argv)
             i++;
             //for(err=0; err<n_keys; err++) printf("key[%d]=%s\n", err, key[err]);
         }
-    } while ((start_option - i < 0) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_index = i;
 
     //** Convert all the format strings

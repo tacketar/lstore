@@ -116,10 +116,12 @@ int main(int argc, char **argv)
             i++;
             cp_hints |= LIO_COPY_INDIRECT;
         } else if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-b") == 0) {  //** Get the buffer size
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             bufsize = tbx_stk_string_get_integer(argv[i]);
             i++;

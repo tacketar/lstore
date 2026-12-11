@@ -712,9 +712,11 @@ int main(int argc, char **argv)
     i=1;
     summary_mode = 0;
     verbose = 0;
-    do {
+    //** lio_init() and the path options can use up all the arguments so check before looking at them
+    while (i<argc) {
         start_option = i;
         if (strcmp(argv[i], "-db") == 0) { //** DB output base directory
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             db_base = argv[i];
             i++;
@@ -722,22 +724,27 @@ int main(int argc, char **argv)
             i++;
             bulk_mode = 0;
         } else if (strcmp(argv[i], "-dt") == 0) { //** Time
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             dt = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-n_bulk") == 0) { //** Time
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             n_bulk = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-n_warm") == 0) { //** Time
+            lio_option_values_check(argc, argv, i, 1);
             i++;
            n_warm = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-n_partitions") == 0) { //** Number of partitions to manage workload
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             n_partitions = atoi(argv[i]);
             i++;
@@ -751,19 +758,23 @@ int main(int argc, char **argv)
             i++;
             verbose = 1;
         } else if (strcmp(argv[i], "-t") == 0) { //** Got a list of RIDs to tag
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             parse_tag_file(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-count") == 0) { //** They want ongoing updates
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             count = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-setwarm") == 0) { //** See if they want to set the warming attr
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             do_setattr = atoi(argv[i]);
             i++;
         }
-    } while ((start_option < i) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_option = i;
 
     if (rg_mode == 0) {

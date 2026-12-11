@@ -75,14 +75,16 @@ int main(int argc, char **argv)
     force_repair = 0;
 
     //*** Parse the args
+    //** lio_init() can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-force") == 0) { //** Force repair
             i++;
             force_repair = INSPECT_FORCE_REPAIR;
         } else if (strcmp(argv[i], "-bufsize") == 0) { //** Change the buffer size
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             bufsize = atoi(argv[i])*1024*1024;
             i++;
@@ -93,9 +95,14 @@ int main(int argc, char **argv)
             }
         }
 
-    } while (start_option < i);
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
 
     //** Get the inspect_opt;
+    if (i >= argc) {
+        printf("Missing inspect option!\n");
+        return(2);
+    }
     whattodo = -1;
     for(j=1; j<n_inspect; j++) {
         if (strcasecmp(inspect_opts[j], argv[i]) == 0) {
@@ -111,15 +118,19 @@ int main(int argc, char **argv)
     i++;
 
     //** This is the file to inspect
-    fname = argv[i];
-    i++;
-    if (fname == NULL) {
+    if (i >= argc) {
         printf("Missing remote file!\n");
         return(2);
     }
+    fname = argv[i];
+    i++;
 
     //** Load it
     exp = lio_exnode_exchange_load_file(fname);
+    if (exp == NULL) {
+        printf("Unable to load the exnode file %s!\n", fname);
+        return(2);
+    }
     ex = lio_exnode_create();
     lio_exnode_deserialize(ex, exp, lio_gc->ess);
 

@@ -603,11 +603,13 @@ fprintf(stderr, "argc=%d\n", argc);
     do_check = 0;
     mode = -1;
     fsrc = fdest = NULL;
+    //** lio_init() can use up all the arguments so check before looking at them
     i = 1;
-    do {
+    while (i<argc) {
         start_option = i;
 fprintf(stderr, "ARGV[%d]=%s\n", i, argv[i]);
         if (strcmp(argv[i], "--generate") == 0) { //** Generating or updating a DB
+            lio_option_values_check(argc, argv, i, 3);
             i++;
             n_shards = atoi(argv[i]);
             i++;
@@ -625,14 +627,17 @@ fprintf(stderr, "ARGV[%d]=%s\n", i, argv[i]);
             mode = 2;
             i++;
         } else if (strcmp(argv[i], "--src") == 0) {
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             fsrc = argv[i];
             i++;
         } else if (strcmp(argv[i], "--dest") == 0) {
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             fdest = argv[i];
             i++;
         } else if (strcmp(argv[i], "--merge") == 0) {
+            lio_option_values_check(argc, argv, i, 1);
             mode = 3;
             i++;
             changelog = argv[i];
@@ -652,6 +657,7 @@ fprintf(stderr, "ARGV[%d]=%s\n", i, argv[i]);
    loop_inode_hack = 1;
    i++;
         } else if (strcmp(argv[i], "--lut") == 0) {
+            lio_option_values_check(argc, argv, i, 4);
             i++;
             n_lut_max = atoi(argv[i]);
             i++;
@@ -663,7 +669,8 @@ fprintf(stderr, "ARGV[%d]=%s\n", i, argv[i]);
             i++;
             ilut = os_inode_lut_create(n_lut_max, shrink, n_epoch, n_new_epoch, 0);
         }
-    } while ((start_option < i) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so that's the end of the options
+    }
     start_option = i;
 
     if (mode == 1) {

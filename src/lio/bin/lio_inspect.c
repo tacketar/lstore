@@ -1199,19 +1199,23 @@ int main(int argc, char **argv)
     rtol_mode = DELTA_MODE_PERCENT;
     keys[0] = "system.exnode";
 
-    do {
+    //** lio_init() and the path options can use up all the arguments so check before looking at them
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-1") == 0) {  //** Enable individual log files 
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             log_prefix = argv[i];
             log_prefix_len = strlen(log_prefix);
             i++;
         } else if (strcmp(argv[i], "-b") == 0) {  //** Get the buffer size
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             bufsize = tbx_stk_string_get_integer(argv[i]);
             i++;
@@ -1242,6 +1246,7 @@ int main(int argc, char **argv)
             i++;
             global_whattodo |= INSPECT_FORCE_RECONSTRUCTION;
         } else if (strcmp(argv[i], "-check_expiration") == 0) { //** Check the expiration
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             expiration = tbx_stk_string_get_time(argv[i]);
             i++;
@@ -1261,6 +1266,7 @@ int main(int argc, char **argv)
             i++;
             global_whattodo |= INSPECT_FIX_WRITE_ERROR;
         } else if (strcmp(argv[i], "-set") == 0) { //** Set clause
+            lio_option_values_check(argc, argv, i, 3);
             i++;
             set_key = argv[i];
             i++;
@@ -1293,6 +1299,7 @@ int main(int argc, char **argv)
                 }
             }
         } else if (strcmp(argv[i], "-select") == 0) { //** USer specified selection
+            lio_option_values_check(argc, argv, i, 2);
             i++;
             select_key = argv[i];
             i++;
@@ -1305,6 +1312,7 @@ int main(int argc, char **argv)
             }
             i++;
             if ((select_mode == SMODE_EQ) || (select_mode == SMODE_NEQ)) {
+                lio_option_values_check(argc, argv, i-1, 1);  //** These modes take a value too
                 select_value = argv[i];
                 i++;
             }
@@ -1316,12 +1324,14 @@ int main(int argc, char **argv)
             i++;
             do_print = 1;
         } else if (strcmp(argv[i], "-pp") == 0) { //** Print the pool configs
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             print_pools = 1;
             pools = tbx_stack_new();
             dump_iter = tbx_stk_string_get_integer(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-pcheck") == 0) { //** Change the converged iteration check interval
+            lio_option_values_check(argc, argv, i, 2);
             i++;
             check_iter = tbx_stk_string_get_integer(argv[i]);
             i++;
@@ -1336,11 +1346,13 @@ int main(int argc, char **argv)
             }
             i++;
         } else if (strcmp(argv[i], "-pc") == 0) { //** Load a pool config for rebalancing
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             pool_cfg = argv[i];
             i++;
 
         } else if (strcmp(argv[i], "-rebalance") == 0) { //** Auto generate a pool config using the given key/tol
+            lio_option_values_check(argc, argv, i, 2);
             i++;
             key_rebalance = argv[i];
             i++;
@@ -1365,6 +1377,7 @@ int main(int argc, char **argv)
             i++;
             base = 1024;
         } else if (strcmp(argv[i], "-q") == 0) { //** Add additional query
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             rsq = rs_query_parse(lio_gc->rs, argv[i]);
             if (rsq == NULL) {
@@ -1376,12 +1389,14 @@ int main(int argc, char **argv)
             rs_query_destroy(lio_gc->rs, rsq);
             i++;
         } else if (strcmp(argv[i], "-bl") == 0) { //** Blacklist
+            lio_option_values_check(argc, argv, i, 2);
             i++;
             q_count++;
             rs_query_add(lio_gc->rs, &query, RSQ_BASE_OP_KV, argv[i], RSQ_BASE_KV_EXACT, argv[i+1], RSQ_BASE_KV_EXACT);
             rs_query_add(lio_gc->rs, &query, RSQ_BASE_OP_NOT, "*", RSQ_BASE_KV_ANY, "*", RSQ_BASE_KV_ANY);
             i = i + 2;
         } else if (strcmp(argv[i], "-o") == 0) { //** Inspect option
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             option = -1;
             for(j=1; j<n_inspect; j++) {
@@ -1397,7 +1412,8 @@ int main(int argc, char **argv)
             i++;
         }
 
-    } while ((start_option < i) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_option = i;
 
     //** Finish forming the query.  We need to add all the AND operations

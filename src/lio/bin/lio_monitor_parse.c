@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <tbx/lio_monitor.h>
 #include <tbx/string_token.h>
+#include <lio/lio.h>
 
 const char *type_label[256];
 
@@ -94,12 +95,14 @@ int main(int argc, char **argv)
             start_option = i;
 
             if (strcmp(argv[i], "-t") == 0) {  //** Thread object
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 tid_list[n_tid] = tbx_stk_string_get_integer(argv[i]);
 fprintf(stderr, "TRACKING_TID n_tid=%d tid=%d\n", n_tid, tid_list[n_tid]);
                 n_tid++;
                 i++;
             } else if (strcmp(argv[i], "-o") == 0) {
+                lio_option_values_check(argc, argv, i, 2);
                 i++;
                 obj_list[n_obj].type = tbx_stk_string_get_integer(argv[i]);
                 i++;
@@ -108,15 +111,18 @@ fprintf(stderr, "TRACKING_TID n_tid=%d tid=%d\n", n_tid, tid_list[n_tid]);
 fprintf(stderr, "TRACKING_OBJ n_obj=%d type=%d id=%ld\n", n_obj, obj_list[n_obj].type, obj_list[n_obj].id);
                 n_obj++;
             } else if (strcmp(argv[i], "--dt") == 0) {
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 stime = argv[i];
 fprintf(stderr, "TIME OFFSET: %s\n", stime);
                 i++;
             } else if (strcmp(argv[i], "--in") == 0) {
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 fname = argv[i];
                 i++;
             } else if (strcmp(argv[i], "--out") == 0) {
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 fname_out = argv[i];
                 fd_out = fopen(fname_out, "w");

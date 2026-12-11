@@ -88,6 +88,7 @@ int main(int argc, char **argv)
     do {
         start_option = i;
         if (strcmp(argv[i], "-fix") == 0) {
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             if (strcmp(argv[i], "delete") == 0) {
                 mode = OS_FSCK_REMOVE;
@@ -104,6 +105,10 @@ int main(int argc, char **argv)
         }
     } while ((start_option < i) && (i<argc));
 
+    if (i >= argc) {
+        printf("Missing path!\n");
+        return(1);
+    }
     path = argv[i];
 
     info_printf(lio_ifd, 0, "--------------------------------------------------------------------\n");

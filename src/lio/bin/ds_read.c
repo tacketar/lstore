@@ -71,6 +71,7 @@ int main(int argc, char **argv)
             start_option = i;
 
             if (strcmp(argv[i], "-dt") == 0) {  //** Command timeout
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 timeout = tbx_stk_string_get_integer(argv[i]);
                 i++;

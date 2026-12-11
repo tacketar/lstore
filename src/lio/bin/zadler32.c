@@ -21,6 +21,7 @@
 #include <tbx/string_token.h>
 #include <tbx/type_malloc.h>
 #include <zlib.h>
+#include <lio/lio.h>
 
 //*************************************************************************
 // adler32_fd- Calculates the adler32 for the given FD
@@ -62,17 +63,20 @@ int main(int argc, char **argv)
     }
 
     //*** Parse the args
+    //** An option can be the last argument so check before looking at the next one
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-b") == 0) { //** Load the buffer
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             bufsize = tbx_stk_string_get_integer(argv[i]);
             i++;
         }
 
-    } while (start_option - i < 0);
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_index = i;
 
     //** Make the buffer

@@ -548,33 +548,40 @@ int main(int argc, char **argv)
     lio_init(&argc, &argv);
 
     //** Parse the args
+    //** lio_init() can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-db") == 0) { //** DB base directory
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             db_base = argv[i];
             i++;
         } else if (strcmp(argv[i], "-cdir") == 0) { //** change lol base directory
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             clog_base = argv[i];
             i++;
         } else if (strcmp(argv[i], "-date") == 0) { //** change log start date
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             parse_date(argv[0], &year, &month, &day);
             clog_date = argv[i];
             i++;
         } else if (strcmp(argv[i], "-date") == 0) { //** change log start date
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             clog_line = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-count") == 0) { //** They want ongoing updates
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             count = atoi(argv[i]);
             i++;
         }
-    } while ((start_option < i) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so that's the end of the options
+    }
 
     //** Make the change log hashes
     assert_result(tbx_apr_pool_create(&mpool, NULL), APR_SUCCESS);

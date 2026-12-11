@@ -192,10 +192,12 @@ int main(int argc, char **argv)
         start_option = i;
 
         if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-t") == 0) {  //** Object types
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             obj_types = atoi(argv[i]);
             i++;

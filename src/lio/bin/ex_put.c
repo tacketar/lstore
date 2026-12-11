@@ -55,11 +55,11 @@ int main(int argc, char **argv)
 
     if (argc < 2) {
         printf("\n");
-        printf("ex_put LIO_COMMON_OPTIONS [-i] [-b bufsize] local_file remote_file.ex3\n");
+        printf("ex_put LIO_COMMON_OPTIONS [--timing] [-b bufsize] local_file remote_file.ex3\n");
         lio_print_options(stdout);
         printf("    -c system.cfg   - IBP and Cache configuration options\n");
         printf("    -b bufsize      - Buffer size to use in MBytes (Default=%dMB)\n", bufsize_mb);
-        printf("    -i              - Print timing and bandwith information\n");
+        printf("    --timing        - Print timing and bandwith information\n");
         printf("    local_file - Local file to upload or \"-\" to use stdin\n");
         printf("    remote_file.ex3 - Remote ex3 object to store the local file\n");
         printf("\n");
@@ -71,19 +71,22 @@ int main(int argc, char **argv)
     print_timing = 0;
 
     //*** Parse the args
+    //** lio_init() can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-b") == 0) { //** Get the buffer size
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             bufsize_mb = atoi(argv[i]);
             i++;
-        } else if (strcmp(argv[i], "-i") == 0) { //** Enable timing
+        } else if (strcmp(argv[i], "--timing") == 0) { //** Enable timing.  Not -i since lio_init() takes that for the info level
             i++;
             print_timing = 1;
         }
-    } while (start_option < i);
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
 
     bufsize = 1024*1024*bufsize_mb / 2;
     tbx_type_malloc(rbuf, char, bufsize+1);
@@ -91,6 +94,10 @@ int main(int argc, char **argv)
     log_printf(1, "bufsize= 2 * " XOT " bytes (%d MB total)\n", bufsize, bufsize_mb);
 
     //** Open the source file
+    if (i >= argc) {
+        printf("Missing local file!\n");
+        return(2);
+    }
     if (strcmp(argv[i], "-") == 0) {
         fd = stdin;
     } else {
@@ -102,15 +109,19 @@ int main(int argc, char **argv)
     }
     i++;
 
-    fname = argv[i];
-    i++; // ** This is the remote file
-    if (fname == NULL) {
+    if (i >= argc) {
         printf("Missing input filename!\n");
         return(2);
     }
+    fname = argv[i];
+    i++; // ** This is the remote file
 
     //** Load it
     exp = lio_exnode_exchange_load_file(fname);
+    if (exp == NULL) {
+        printf("Unable to load the exnode file %s!\n", fname);
+        return(2);
+    }
 
     //** and parse it
     ex = lio_exnode_create();

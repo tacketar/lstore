@@ -106,6 +106,7 @@ int main(int argc, char **argv)
         start_option = i;
 
         if (strcmp(argv[i], "-o") == 0) {    //** How to handle owner problems
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             if (strcmp(argv[i], "manual") == 0) {
                 owner_mode = LIO_FSCK_MANUAL;
@@ -115,11 +116,13 @@ int main(int argc, char **argv)
                 owner_mode = LIO_FSCK_DELETE;
             } else if (strcmp(argv[i], "user") == 0) {
                 owner_mode = LIO_FSCK_USER;
+                lio_option_values_check(argc, argv, i, 1);  //** user takes the owner too
                 i++;
                 owner = argv[i];
             }
             i++;
         } else if (strcmp(argv[i], "-ex") == 0) {  //** How to handle exnode issues
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             if (strcmp(argv[i], "manual") == 0) {
                 exnode_mode = LIO_FSCK_MANUAL;
@@ -130,6 +133,7 @@ int main(int argc, char **argv)
             }
             i++;
         } else if (strcmp(argv[i], "-s") == 0) {   //** How to handle size problems
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             if (strcmp(argv[i], "manual") == 0) {
                 size_mode = LIO_FSCK_MANUAL;

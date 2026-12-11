@@ -106,6 +106,7 @@ int main(int argc, char **argv)
             start_option = i;
 
             if (strcmp(argv[i], "-C") == 0) {  //** Change the CWD
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 if (chdir(argv[i]) != 0) {
                     fprintf(stderr, "ERROR setting CWD=%s.  errno=%d\n", argv[i], errno);

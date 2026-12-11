@@ -160,18 +160,25 @@ int main(int argc, char **argv)
     lio_init(&argc, &argv);
 
     //*** Parse the args
+    //** lio_init() can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
-    } while ((start_option < i) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_index = i;
+
+    if (i>=argc) {
+        info_printf(lio_ifd, 0, "Missing directory!\n");
+        return(2);
+    }
 
     //** Make the path iterator
     n_paths = argc-start_index;
     max_spawn = lio_parallel_task_count / n_paths;
     if (max_spawn <= 0) max_spawn = 1;
-    it = tbx_stdinarray_iter_create(argc-start_option, (const char **)(argv+start_index));
+    it = tbx_stdinarray_iter_create(argc-start_index, (const char **)(argv+start_index));
 
     //** Make the dest tuple
     path = tbx_stdinarray_iter_last(it);
@@ -185,11 +192,6 @@ int main(int argc, char **argv)
         return(EINVAL);
     }
     tbx_free(path);
-
-    if (i>=argc) {
-        info_printf(lio_ifd, 0, "Missing directory!\n");
-        return(2);
-    }
 
     //** Get the dest filetype/exists
     dtype = lio_exists(dtuple.lc, dtuple.creds, dtuple.path);

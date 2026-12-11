@@ -82,6 +82,11 @@ int main(int argc, char **argv)
         }
     } while ((start_option < i) && (i<argc));
 
+    if ((argc - i) < 2) {
+        fprintf(stderr, "Missing the source or the link name!\n");
+        return(EINVAL);
+    }
+
     src_fname = argv[i];
     i++;
     stuple = lio_path_resolve(lio_gc->auto_translate, src_fname);

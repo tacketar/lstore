@@ -107,22 +107,25 @@ int main(int argc, char **argv)
     ex_fname = NULL;
 
     //*** Parse the args
+    //** lio_init() can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-ex") == 0) { //** Use an alternative exnode
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             ex_fname = argv[i];
             i++;
         }
 
-    } while (start_option - i < 0);
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
 
     start_index = i;
 
     //** This is the file to create
-    if (argv[i] == NULL) {
+    if (i >= argc) {
         fprintf(stderr, "Missing source file!\n");
         return(2);
     }

@@ -154,11 +154,13 @@ int main(int argc, char **argv)
     sumonly = 0;
     obj_types = OS_OBJECT_ANY_FLAG;
     de_prev = NULL;
+    //** lio_init() and the path options can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
@@ -180,7 +182,8 @@ int main(int argc, char **argv)
             obj_types |= OS_OBJECT_FOLLOW_SYMLINK_FLAG;
         }
 
-    } while ((start_option < i) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_index = i;
 
     if (sumonly == 1) {

@@ -45,13 +45,12 @@ int main(int argc, char **argv)
 
     //** Load the fixed options
     i = 1;
-    fname = argv[i];
-    i++;
-
-    if (fname == NULL) {
+    if (i >= argc) {
         printf("Missing input filename!\n");
         return(2);
     }
+    fname = argv[i];
+    i++;
 
 
     //** Create a blank exnode
@@ -59,6 +58,10 @@ int main(int argc, char **argv)
 
     //** Load it
     exp_in = lio_exnode_exchange_load_file(fname);
+    if (exp_in == NULL) {
+        printf("Unable to load the exnode file %s!\n", fname);
+        return(2);
+    }
 
     printf("Initial exnode=====================================\n");
     printf("%s", exp_in->text.text);

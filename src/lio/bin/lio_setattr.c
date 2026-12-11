@@ -129,23 +129,28 @@ int main(int argc, char **argv)
 
     rg_mode = lio_parse_path_options(&argc, argv, lio_gc->auto_translate, &tuple, &rp_single, &ro_single);
 
+    //** lio_init() and the path options can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-rd") == 0) { //** Recurse depth
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-t") == 0) {  //** Object types
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             obj_types = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-delim") == 0) {  //** Get the delimiter
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             delims = argv[i];
             i++;
         } else if (strcmp(argv[i], "-as") == 0) {  //** String attribute
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             key[n_keys] = tbx_stk_string_token(argv[i], delims, &bstate, &fin);
             val[n_keys] = bstate;  //** Everything else is the value
@@ -154,6 +159,7 @@ int main(int argc, char **argv)
             n_keys++;
             i++;
         } else if (strcmp(argv[i], "-ar") == 0) {  //** Remove the attribute
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             key[n_keys] = tbx_stk_string_token(argv[i], delims, &bstate, &fin);
             val[n_keys] = NULL;
@@ -161,6 +167,7 @@ int main(int argc, char **argv)
             n_keys++;
             i++;
         } else if (strcmp(argv[i], "-af") == 0) {  //** File attribute
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             key[n_keys] = tbx_stk_string_token(argv[i], delims, &bstate, &fin);
             load_file(tbx_stk_string_token(NULL, delims, &bstate, &fin), &(val[n_keys]), &(v_size[n_keys]));
@@ -168,6 +175,7 @@ int main(int argc, char **argv)
             n_keys++;
             i++;
         } else if (strcmp(argv[i], "-al") == 0) {  //** Symlink attributes
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             dkey[n_skeys] = tbx_stk_string_token(argv[i], delims, &bstate, &fin);
             tmp = tbx_stk_string_token(NULL, delims, &bstate, &fin);
@@ -175,7 +183,8 @@ int main(int argc, char **argv)
             n_skeys++;
             i++;
         }
-    } while ((start_option - i < 0) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_index = i;
 
     if (rg_mode == 0) {

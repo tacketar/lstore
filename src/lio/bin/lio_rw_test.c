@@ -74,10 +74,12 @@ int main(int argc, char **argv)
                 i++;
                 rw_mode = 3;
             } else if (strcmp(argv[i], "-s") == 0) { //** Change the default section to use
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 section = argv[i];
                 i++;
             } else if (strcmp(argv[i], "-params") == 0) { //** Change the default section to use
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 pfile = argv[i];
                 i++;

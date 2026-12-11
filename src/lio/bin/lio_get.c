@@ -104,10 +104,12 @@ int main(int argc, char **argv)
             start_option = i;
 
             if (strcmp(argv[i], "-b") == 0) {  //** Get the buffer size
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 bufsize = tbx_stk_string_get_integer(argv[i]);
                 i++;
             } else if (strcmp(argv[i], "-o") == 0) {
+                lio_option_values_check(argc, argv, i, 2);
                 i++;
                 offset = tbx_stk_string_get_integer(argv[i]);
                 i++;
@@ -126,7 +128,7 @@ int main(int argc, char **argv)
     start_index = i;
 
     //** This is the 1st dir to remove
-    if (argv[start_index] == NULL) {
+    if (start_index >= argc) {
         fprintf(stderr, "Missing Source!\n");
         return(EINVAL);
     }

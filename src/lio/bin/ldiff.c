@@ -24,6 +24,7 @@
 #include <tbx/fmttypes.h>
 #include <tbx/string_token.h>
 #include <tbx/type_malloc.h>
+#include <lio/lio.h>
 
 //*************************************************************************
 // compare_buffers - Compares the byte ranges.  Single byte matches are suppressed
@@ -118,10 +119,12 @@ int main(int argc, char **argv)
         do {
             start_option = i;
             if (strcmp(argv[i], "-b") == 0) { //** Block size
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 block_size = tbx_stk_string_get_integer(argv[i]);
                 i++;
             } else if (strcmp(argv[i], "-s") == 0) { //** Buffer size
+                lio_option_values_check(argc, argv, i, 1);
                 i++;
                 buf_size = tbx_stk_string_get_integer(argv[i]);
                 i++;

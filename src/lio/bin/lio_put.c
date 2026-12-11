@@ -18,6 +18,7 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <errno.h>
 #include <fcntl.h>
 
 #include <gop/gop.h>
@@ -69,7 +70,7 @@ int local_put(lio_path_tuple_t *tuple, ex_off_t bufsize, char *buffer, ex_off_t 
 int main(int argc, char **argv)
 {
     ex_off_t bufsize, offset, len;
-    int err, err_close, dtype, i, start_index, start_option, truncate, enable_local;
+    int err, dtype, i, start_index, start_option, truncate, enable_local;
     lio_fd_t *fd;
     char *buffer;
     char ppbuf[32];
@@ -102,15 +103,18 @@ int main(int argc, char **argv)
     len = -1;
     truncate = 1;
     enable_local = 0;
+    //** lio_init() can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-b") == 0) {  //** Get the buffer size
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             bufsize = tbx_stk_string_get_integer(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-o") == 0) {
+            lio_option_values_check(argc, argv, i, 2);
             i++;
             offset = tbx_stk_string_get_integer(argv[i]);
             i++;
@@ -126,11 +130,12 @@ int main(int argc, char **argv)
             i++;
             cp_hints &= ~LIO_COPY_DIRECT_IO_WRITE;
         }
-    } while ((start_option - i < 0) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
     start_index = i;
 
     //** This is the 1st dir to remove
-    if (argv[start_index] == NULL) {
+    if (start_index >= argc) {
         info_printf(lio_ifd, 0, "Missing destination file!\n");
         return(2);
     }
@@ -159,30 +164,32 @@ int main(int argc, char **argv)
         status = gop_sync_exec_status(lio_create_gop(tuple.lc, tuple.creds, tuple.path, OS_OBJECT_FILE_FLAG, NULL, NULL, NULL, NULL, NULL, 0));
         if (status.op_status != OP_STATE_SUCCESS) {
             info_printf(lio_ifd, 1, "ERROR creating file(%s)! errno=%d\n", tuple.path, status.error_code);
+            err = EIO;
             goto finished;
         }
     } else if ((dtype & OS_OBJECT_DIR_FLAG) > 0) { //** It's a dir so fail
         info_printf(lio_ifd, 0, "Destination(%s) is a dir!\n", tuple.path);
+        err = EISDIR;
         goto finished;
     }
 
     gop_sync_exec(lio_open_gop(tuple.lc, tuple.creds, tuple.path, lio_fopen_flags("r+"), NULL, &fd, 60));
     if (fd == NULL) {
         info_printf(lio_ifd, 0, "Failed opening file!  path=%s\n", tuple.path);
+        err = EIO;
         goto finished;
     }
 
-    //** Do the put
-    err = gop_sync_exec(lio_cp_local2lio_gop(stdin, fd, bufsize, buffer, offset, len, truncate, cp_hints, NULL));
-    if (err != OP_STATE_SUCCESS) {
+    //** Do the put.  The exit code is 0 or an errno like lio_get's, not the GOP state
+    if (gop_sync_exec(lio_cp_local2lio_gop(stdin, fd, bufsize, buffer, offset, len, truncate, cp_hints, NULL)) != OP_STATE_SUCCESS) {
         info_printf(lio_ifd, 0, "Failed writing data!  path=%s\n", tuple.path);
+        err = EIO;
     }
 
     //** Close the file
-    err_close = gop_sync_exec(lio_close_gop(fd));
-    if (err_close != OP_STATE_SUCCESS) {
-        err = err_close;
+    if (gop_sync_exec(lio_close_gop(fd)) != OP_STATE_SUCCESS) {
         info_printf(lio_ifd, 0, "Failed closing LIO file!  path=%s\n", tuple.path);
+        err = EIO;
     }
 
 

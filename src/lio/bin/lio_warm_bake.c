@@ -782,14 +782,17 @@ int main(int argc, char **argv)
     i=1;
     summary_mode = 0;
     verbose = 0;
-    do {
+    //** lio_init() can use up all the arguments so check before looking at them
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-db_prep") == 0) { //** DB prep input  base directory
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             db_prep_base = argv[i];
             i++;
         } else if (strcmp(argv[i], "-db_bake") == 0) { //** DB output base directory
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             db_bake_base = argv[i];
             i++;
@@ -797,10 +800,12 @@ int main(int argc, char **argv)
             i++;
             bulk_mode = 0;
         } else if (strcmp(argv[i], "-dt") == 0) { //** Time
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             dt = atoi(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-n_bulk") == 0) { //** How many allocatiosn to warm at a time
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             n_bulk = atoi(argv[i]);
             i++;
@@ -814,11 +819,13 @@ int main(int argc, char **argv)
             i++;
             verbose = 1;
         } else if (strcmp(argv[i], "-setwarm") == 0) { //** See if they want to set the warming attr
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             do_setattr = atoi(argv[i]);
             i++;
         }
-    } while ((start_option < i) && (i<argc));
+        if (start_option == i) break;  //** Not one of ours so that's the end of the options
+    }
 
     //** Set things up
     tbx_type_malloc_clear(wp, warm_partition_t, 1);

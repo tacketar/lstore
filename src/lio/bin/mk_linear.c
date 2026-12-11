@@ -56,19 +56,26 @@ int main(int argc, char **argv)
     lio_init(&argc, &argv);
 
     //*** Parse the args
+    //** lio_init() can use up all the arguments so check before looking at them
     i=1;
-    do {
+    while (i<argc) {
         start_option = i;
 
         if (strcmp(argv[i], "-q") == 0) { //** Load the query
+            lio_option_values_check(argc, argv, i, 1);
             i++;
             query_text = argv[i];
             i++;
         }
 
-    } while (start_option - i < 0);
+        if (start_option == i) break;  //** Not one of ours so the paths start here
+    }
 
     //** Load the fixed options
+    if ((argc - i) < 4) {
+        printf("Missing n_rid, block_size, total_size or file.ex3!\n");
+        return(2);
+    }
     n_rid = atoi(argv[i]);
     i++;
     block_size = atoi(argv[i]);
