@@ -188,7 +188,7 @@ int tbx_mlog_printf(int suppress_header, int module_index, int level, const char
 void tbx_log_flush()
 {
     _lock_log();
-    fflush(_log_fd);
+    if (_log_fd) fflush(_log_fd);  //** fflush(NULL) flushes every stream, including one that's being written
     _unlock_log();
 }
 
