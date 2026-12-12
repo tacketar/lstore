@@ -221,8 +221,9 @@ lio_os_regex_table_t *lio_os_path_glob2regex_full(const char *path, int is_liter
 
     log_printf(15, "START path=%s max_frags=%d\n", path, j);
 
-    //** Make the  table space
-    table = os_regex_table_create(n);
+    //** Make the  table space.  There's at most one entry per fragment, and the check for a trailing fixed
+    //** fragment at the end looks at the entry after the last one used, so leave room for it too.
+    table = os_regex_table_create(j+1);
 
 
     //** Cycle through the fragments converting them
