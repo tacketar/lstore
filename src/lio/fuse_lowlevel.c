@@ -359,7 +359,7 @@ hl_exists:  //** We've done any cleanup needed so continue as normal
             apr_sleep(lfs->ll_stat_retry_wait);
             goto retry;
         }
-        fuse_reply_err(req, -EREMOTEIO);
+        fuse_reply_err(req, EREMOTEIO);
         return;
     }
 
