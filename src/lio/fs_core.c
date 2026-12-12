@@ -1033,13 +1033,13 @@ lio_fs_dir_iter_t *lio_fs_opendir(lio_fs_t *fs, lio_os_authz_local_t *ug, const 
 
     dit->state = 0;
 
-    //** Add "."
+    //** Add "."  It has to be a directory, or a symlink to one.  The closedir() frees dit so ungroup first.
     dit->dot_path = tbx_stk_strdup(fname);
-    if (lio_fs_stat_full(fs, ug, fname, &(dit->dot_de.stat), &(dit->dot_de.ftype), NULL, 1, 0) != 0) {
+    if ((lio_fs_stat_full(fs, ug, fname, &(dit->dot_de.stat), &(dit->dot_de.ftype), NULL, 1, 0) != 0) || ((dit->dot_de.ftype & OS_OBJECT_DIR_FLAG) == 0)) {
         TBX_STATS_INC(fs->stats.op[FS_SLOT_OPENDIR].errors);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_OPENDIR].finished);
-        lio_fs_closedir(dit);
         tbx_monitor_thread_ungroup(&(dit->mo), MON_MY_THREAD);
+        lio_fs_closedir(dit);
         return(NULL);
     }
 
@@ -1055,8 +1055,8 @@ lio_fs_dir_iter_t *lio_fs_opendir(lio_fs_t *fs, lio_os_authz_local_t *ug, const 
     log_printf(2, "dot=%s dotdot=%s\n", dit->dot_path, dit->dotdot_path);
 
     if (lio_fs_stat_full(fs, ug, dit->dotdot_path, &(dit->dotdot_de.stat), &(dit->dotdot_de.ftype), NULL, 1, 0) != 0) {
-        lio_fs_closedir(dit);
         tbx_monitor_thread_ungroup(&(dit->mo), MON_MY_THREAD);
+        lio_fs_closedir(dit);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_OPENDIR].errors);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_OPENDIR].finished);
         return(NULL);
@@ -1933,6 +1933,30 @@ int fs_open_changed(lio_fs_t *fs, const char *fname, const char *rpath)
 }
 
 //*****************************************************************
+// _fs_open_denied_errno - Works out the errno for an open the permission check turned down.
+//     A missing object or directory fails the check too, and those get ENOENT or ENOTDIR.
+//*****************************************************************
+
+static int _fs_open_denied_errno(lio_fs_t *fs, const char *fname, int create)
+{
+    char *parent_dir, *file;
+    int ftype;
+
+    if (lio_fs_exists(fs, fname) != 0) return(EACCES);  //** It's there so it's a real permission problem
+    if (!create) return(ENOENT);
+
+    //** Creating it so look at the directory it goes in
+    lio_os_path_split(fname, &parent_dir, &file);
+    if (file) tbx_free(file);
+    ftype = (parent_dir) ? lio_fs_exists(fs, parent_dir) : OS_OBJECT_DIR_FLAG;
+    if (parent_dir) tbx_free(parent_dir);
+
+    if (ftype == 0) return(ENOENT);
+    if ((ftype & OS_OBJECT_DIR_FLAG) == 0) return(ENOTDIR);
+    return(EACCES);
+}
+
+//*****************************************************************
 // lio_fs_open - Opens a file for I/O
 //*****************************************************************
 
@@ -1955,8 +1979,8 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
             log_printf(0, "Invalid access for create: path=%s\n", fname);
             TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
             FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCESS: CREATE");
-            errno = EACCES;
-            return(NULL);  //EACCESS
+            errno = _fs_open_denied_errno(fs, fname, 1);
+            return(NULL);
         }
     } else {
         os_mode = (lflags & LIO_WRITE_MODE) ? OS_MODE_WRITE_IMMEDIATE : OS_MODE_READ_IMMEDIATE;
@@ -1964,8 +1988,8 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
             log_printf(0, "Invalid access: path=%s\n", fname);
             TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
             FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCESS");
-            errno = EACCES;
-            return(NULL);  //EACCESS
+            errno = _fs_open_denied_errno(fs, fname, 0);
+            return(NULL);
         }
     }
 
@@ -1994,13 +2018,17 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
         }
     } while (again);
 
-    if (fd == NULL) {
+    if (fd == NULL) {  //** The open's error code is a negative errno.  If there isn't one it's a remote problem
         log_printf(0, "Failed opening file!  path=%s errno=%d\n", fname, status.error_code);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].finished);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EREMOTEIO: open failed errno=%d", status.error_code);
-        errno = EREMOTEIO;
-        return(NULL);  //EREMOTEIO
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("open failed errno=%d", status.error_code);
+        if (status.error_code != 0) {
+            errno = (status.error_code < 0) ? -status.error_code : status.error_code;
+        } else {
+            errno = (rpath == NULL) ? ENOENT : EREMOTEIO;  //** No rpath means a symlink in the path couldn't be followed
+        }
+        return(NULL);
     }
 
     fs_lock(fs);
@@ -2305,6 +2333,41 @@ int fs_open_file_stat(lio_fs_t *fs, lio_os_authz_local_t *ug, fs_open_file_t *fo
     if ((err == 0) && ((ex_id_t)sbuf->st_ino != ino)) err = -ENOENT;
 
     return(err);
+}
+
+//*****************************************************************
+// lio_fs_fd_path_hold - Returns the open file's current name, for running path based
+//     calls on an open file like fchmod().  That's where it was renamed or moved to if
+//     it was removed.  The file can't be moved again until lio_fs_fd_path_release() is
+//     called, so don't rename or remove anything in between.
+//*****************************************************************
+
+const char *lio_fs_fd_path_hold(lio_fs_t *fs, lio_fd_t *fd)
+{
+    fs_open_file_t *fop = fd->fs_fop;
+    char *busy;
+
+    if (fop == NULL) return(fd->path);
+
+    fs_lock(fs);
+    while (_fs_open_file_is_moving(fs, fop)) _fs_wait(fs);
+    busy = _fs_path_add(fs->busy, fop->fname);
+    fs_unlock(fs);
+
+    return(busy);
+}
+
+//*****************************************************************
+// lio_fs_fd_path_release - Lets the file be moved again after lio_fs_fd_path_hold()
+//*****************************************************************
+
+void lio_fs_fd_path_release(lio_fs_t *fs, lio_fd_t *fd, const char *path)
+{
+    if (fd->fs_fop == NULL) return;
+
+    fs_lock(fs);
+    _fs_path_remove(fs->busy, (char *)path);
+    fs_unlock(fs);
 }
 
 //*****************************************************************
@@ -3046,7 +3109,7 @@ gop_op_generic_t *lio_fs_copy_gop(lio_fs_t *fs, lio_os_authz_local_t *ug, int sr
     cp->enable_local = enable_local2local;
     cp->cp_hints = cp_hints;
     cp->rw_hints = rw_hints;
-    gop = gop_tp_op_new(fs->lc->tpc_unlimited, NULL, lio_file_copy_op, (void *)cp, NULL, 1);
+    gop = gop_tp_op_new(fs->lc->tpc_unlimited, NULL, lio_file_copy_op, (void *)cp, tbx_free, 1);  //** The op doesn't free it
 
     return(gop);
 }
@@ -3147,10 +3210,11 @@ int lio_fs_ftruncate(lio_fs_t *fs, lio_fd_t *fd, off_t new_size)
 
 
 //*****************************************************************
-// lio_fs_utimens - Sets the access and mod times in ns
+// _fs_utimens - Does the work for lio_fs_utimens() and lio_fs_futimens().  On success *mtime
+//    has the time that was stored, or is -1 if the call didn't change it.
 //*****************************************************************
 
-int lio_fs_utimens(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const struct timespec tv[2])
+static int _fs_utimens(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const struct timespec tv[2], ex_off_t *mtime)
 {
     char buf[1024];
     char *key;
@@ -3160,13 +3224,15 @@ int lio_fs_utimens(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, co
     int err;
     osaz_attr_filter_t filter;
 
-    key = "system.modify_attr";
+    *mtime = -1;
+    key = "system.modify_data";
     if (fs_osaz_attr_access(fs, ug, fname, key, OS_MODE_WRITE_IMMEDIATE, &filter) != 2) {
-        log_printf(0, "ERROR accessing system.modify_attr fname=%s\n", fname);
+        log_printf(0, "ERROR accessing system.modify_data fname=%s\n", fname);
         return(-EACCES);
     }
 
-    ts = (tv) ? tv[1].tv_sec : time(NULL);
+    if ((tv) && (tv[1].tv_nsec == UTIME_OMIT)) return(0);  //** There's no access time to set
+    ts = ((tv == NULL) || (tv[1].tv_nsec == UTIME_NOW)) ? time(NULL) : tv[1].tv_sec;
     snprintf(buf, 1024, XOT "|%s", ts, fs->id);
     val = buf;
     v_size = strlen(buf);
@@ -3177,7 +3243,61 @@ int lio_fs_utimens(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, co
         return(-EBADE);
     }
 
+    *mtime = ts;
     return(0);
+}
+
+//*****************************************************************
+// lio_fs_utimens - Sets the access and mod times in ns.  Only the mod time is kept, in system.modify_data, which
+//    is where stat gets it.  UTIME_NOW and UTIME_OMIT work like they do for utimensat().  If the file is open
+//    the time is kept when it's closed unless it's written to first.
+//*****************************************************************
+
+int lio_fs_utimens(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const struct timespec tv[2])
+{
+    fs_open_file_t *fop;
+    char *rpath;
+    ex_off_t mtime;
+    ex_id_t sid;
+    int err, n;
+
+    err = _fs_utimens(fs, ug, fname, tv, &mtime);
+    if ((err != 0) || (mtime == -1)) return(err);
+
+    //** See if it's open.  The open files are tracked by their real path
+    fs_lock(fs);
+    n = apr_hash_count(fs->open_files);
+    fs_unlock(fs);
+    if (n == 0) return(0);
+
+    rpath = fs_real_path(fs, fname);
+    if (rpath == NULL) return(0);
+    fs_lock(fs);
+    fop = apr_hash_get(fs->open_files, rpath, APR_HASH_KEY_STRING);
+    sid = (fop) ? fop->sid : 0;
+    fs_unlock(fs);
+    tbx_free(rpath);
+
+    if (fop) lio_open_mtime_set(fs->lc, sid, mtime);
+    return(0);
+}
+
+//*****************************************************************
+// lio_fs_futimens - Same as lio_fs_utimens() but for an open file
+//*****************************************************************
+
+int lio_fs_futimens(lio_fs_t *fs, lio_os_authz_local_t *ug, lio_fd_t *fd, const struct timespec tv[2])
+{
+    const char *path;
+    ex_off_t mtime;
+    int err;
+
+    path = lio_fs_fd_path_hold(fs, fd);
+    err = _fs_utimens(fs, ug, path, tv, &mtime);
+    lio_fs_fd_path_release(fs, fd, path);
+
+    if ((err == 0) && (mtime != -1)) lio_fd_mtime_set(fd, mtime);
+    return(err);
 }
 
 //*****************************************************************

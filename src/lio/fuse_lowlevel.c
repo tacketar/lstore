@@ -505,7 +505,7 @@ retry:
 
 //*****************************************************************
 // ll_setattr Set file attributes
-// NOTE: We don't support setting atime an mtime directly
+// NOTE: Setting the modify time is only done if ll_enable_set_times is on.  The access time isn't kept.
 //*****************************************************************
 
 void ll_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set, struct fuse_file_info *fi)
@@ -518,6 +518,7 @@ void ll_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set, s
     uid_t uid;
     gid_t gid;
     struct stat sbuf;
+    struct timespec tv[2];
     int err, ftype;
     int force_os = 0;
 
@@ -551,6 +552,19 @@ retry:
         err = (fd) ? lio_fs_ftruncate(lfs->fs, fd, attr->st_size) : lio_fs_truncate(lfs->fs, &ug, fname, attr->st_size);
         if (err) goto oops;
 	}
+
+    if ((lfs->ll_enable_set_times) && (to_set & (FUSE_SET_ATTR_MTIME|FUSE_SET_ATTR_MTIME_NOW))) {
+        tv[0].tv_sec = 0;
+        tv[0].tv_nsec = UTIME_OMIT;
+        if (to_set & FUSE_SET_ATTR_MTIME_NOW) {
+            tv[1].tv_sec = 0;
+            tv[1].tv_nsec = UTIME_NOW;
+        } else {
+            tv[1] = attr->st_mtim;
+        }
+        err = (fd) ? lio_fs_futimens(lfs->fs, &ug, fd, tv) : lio_fs_utimens(lfs->fs, &ug, fname, tv);
+        if (err) goto oops;
+    }
 
     err = (fd) ? lio_fs_fstat(lfs->fs, fd, &sbuf) : ll_fs_stat(lfs, &ug, fname, &sbuf, &ftype);
     if (err != 0) goto oops;
@@ -1462,6 +1476,7 @@ void ll_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
     int ftype;
     lio_fd_t *fd;
     int force_os = 0;
+    int err;
 
     //** See if we have a valid inode
 retry:
@@ -1471,12 +1486,13 @@ retry:
     }
 
     fd = lio_fs_open(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, lio_open_flags(fi->flags, 0));
+    err = errno;  //** lio_fs_open() sets it on failure
     _lfs_hint_release(lfs, &ug);
     fi->fh = (uint64_t)fd;
 
     if (fd == NULL) {
         if (force_os == 0) { force_os = 1; goto retry; }
-        fuse_reply_err(req, EREMOTEIO);
+        fuse_reply_err(req, (err > 0) ? err : EREMOTEIO);
         return;
     }
 
@@ -1702,6 +1718,7 @@ void lfs_ll_print_fuse_info(void *arg, FILE *fd)
     double d;
 
     fprintf(fd, "ll_drop_mangled_inodes = %d\n", lfs->ll_drop_mangled_inodes);
+    fprintf(fd, "ll_enable_set_times = %d  # Setting a file's modify time is ignored if 0\n", lfs->ll_enable_set_times);
     fprintf(fd, "ll_stat_timeout = %lf\n", lfs->ll_stat_timeout);
     fprintf(fd, "ll_entry_timeout = %lf\n", lfs->ll_entry_timeout);
     d = lfs->ll_stat_retry_wait / (1.0*APR_USEC_PER_SEC);
@@ -1738,6 +1755,9 @@ void lfs_ll_init(void *userdata, struct fuse_conn_info *conn)
 
     //** And what we do with mangled inodes
     glfs->ll_drop_mangled_inodes = tbx_inip_get_integer(glfs->lc->ifd, glfs->lfs_section, "ll_drop_mangled_inodes", 1);
+
+    //** Setting the modify time (touch, cp -p, tar, rsync) is off unless it's asked for
+    glfs->ll_enable_set_times = tbx_inip_get_integer(glfs->lc->ifd, glfs->lfs_section, "ll_enable_set_times", 0);
 
     //** Load the LUT
     glfs->ilut_section = tbx_inip_get_string(glfs->lc->ifd, glfs->lfs_section, "ilut_section", "ilut");

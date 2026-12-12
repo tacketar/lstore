@@ -72,6 +72,7 @@ struct lio_fuse_t {
     struct fuse_config *fuse_cfg;
     lio_fs_t *fs;
     int ll_drop_mangled_inodes;
+    int ll_enable_set_times;    //** Low-level API: setting a file's modify time is ignored unless this is on
     double ll_entry_timeout;
     double ll_stat_timeout;
     apr_time_t ll_stat_retry_wait;

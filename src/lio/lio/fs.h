@@ -48,6 +48,8 @@ LIO_API int lio_fs_same_namespace(lio_fs_t *fs1, lio_fs_t *fs2);
 LIO_API int lio_fs_stat(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, struct stat *stat, char **symlink, int stat_symlink, int no_cache_stat_if_file);
 LIO_API int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, struct stat *stat, int *ftype, char **symlink, int stat_symlink, int no_cache_stat_if_file);
 LIO_API int lio_fs_fstat(lio_fs_t *fs, lio_fd_t *fd, struct stat *sbuf);
+LIO_API const char *lio_fs_fd_path_hold(lio_fs_t *fs, lio_fd_t *fd);
+LIO_API void lio_fs_fd_path_release(lio_fs_t *fs, lio_fd_t *fd, const char *path);
 LIO_API int lio_fs_stat_open_inode(lio_fs_t *fs, lio_os_authz_local_t *ug, ex_id_t ino, struct stat *sbuf, int no_cache_stat_if_file);
 LIO_API lio_fs_dir_iter_t *lio_fs_opendir(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int stat_symlink);
 LIO_API int lio_fs_realpath(lio_fs_t *fs, const char *path, char *realpath);
@@ -93,6 +95,7 @@ LIO_API int lio_fs_copy(lio_fs_t *fs, lio_os_authz_local_t *ug, int src_is_lio, 
 LIO_API int lio_fs_truncate(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, off_t new_size);
 LIO_API int lio_fs_ftruncate(lio_fs_t *fs, lio_fd_t *fd, off_t new_size);
 LIO_API int lio_fs_utimens(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const struct timespec tv[2]);
+LIO_API int lio_fs_futimens(lio_fs_t *fs, lio_os_authz_local_t *ug, lio_fd_t *fd, const struct timespec tv[2]);
 LIO_API int lio_fs_listxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, char *list, size_t size);
 LIO_API void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const char *mytape_val, int tape_size);
 LIO_API void lio_fs_get_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, char **tape_val, int *tape_size);

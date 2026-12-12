@@ -1724,6 +1724,12 @@ int lfs_utimens(const char *fname, const struct timespec tv[2], struct fuse_file
     int err;
     char *mpath;
 
+    if ((fi) && (fi->fh)) {  //** Use the open file so the time is kept when it's closed
+        err = lio_fs_futimens(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), SHADOW_GET_FD(fi->fh), tv);
+        _lfs_hint_release(lfs, &ug);
+        return(err);
+    }
+
     fname = lfs_open_fname(fname, fi);  //** FUSE has no path when the open file's directory is gone
     if (fname == NULL) return(-ESTALE);
 

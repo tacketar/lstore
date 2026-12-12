@@ -210,35 +210,33 @@ mode_t lio_os2mode_flags(const int osflags)
 
 //***********************************************************************
 // lio_fopen_flags - Handles fopen type string flags and converts them
-//   to an integer which can be passed to lio_open calls.
+//   to an integer which can be passed to lio_open calls.  The mode starts with r, w, or a, or W or A to also
+//   make the file executable, followed by any of + b t x e c m in any order.  Anything after a ',' is ignored.
 //   On error -1 is returned
 //***********************************************************************
 
 int lio_fopen_flags(const char *sflags)
 {
-    int mode = -1;
+    int mode, plus, i;
 
-    if (strcmp(sflags, "r") == 0) {
-        mode = LIO_READ_MODE;
-    } else if (strcmp(sflags, "r+") == 0) {
-        mode = LIO_RW_MODE;
-    } else if (strcmp(sflags, "w") == 0) {
-        mode = LIO_WRITE_MODE | LIO_TRUNCATE_MODE | LIO_CREATE_MODE;
-    } else if (strcmp(sflags, "W") == 0) {
-        mode = LIO_WRITE_MODE | LIO_TRUNCATE_MODE | LIO_CREATE_MODE | LIO_EXEC_MODE;
-    } else if (strcmp(sflags, "w+") == 0 ) {
-        mode = LIO_RW_MODE | LIO_TRUNCATE_MODE | LIO_CREATE_MODE;
-    } else if (strcmp(sflags, "W+") == 0 ) {
-        mode = LIO_RW_MODE | LIO_TRUNCATE_MODE | LIO_CREATE_MODE | LIO_EXEC_MODE;
-    } else if (strcmp(sflags, "a") == 0) {
-        mode = LIO_WRITE_MODE | LIO_CREATE_MODE | LIO_APPEND_MODE;
-    } else if (strcmp(sflags, "A") == 0) {
-        mode = LIO_WRITE_MODE | LIO_CREATE_MODE | LIO_APPEND_MODE | LIO_EXEC_MODE;
-    } else if (strcmp(sflags, "a+") == 0) {
-        mode = LIO_RW_MODE | LIO_CREATE_MODE | LIO_APPEND_MODE;
-    } else if (strcmp(sflags, "A+") == 0) {
-        mode = LIO_RW_MODE | LIO_CREATE_MODE | LIO_APPEND_MODE;
+    switch (sflags[0]) {
+        case 'r': mode = LIO_READ_MODE; break;
+        case 'w': mode = LIO_WRITE_MODE | LIO_TRUNCATE_MODE | LIO_CREATE_MODE; break;
+        case 'W': mode = LIO_WRITE_MODE | LIO_TRUNCATE_MODE | LIO_CREATE_MODE | LIO_EXEC_MODE; break;
+        case 'a': mode = LIO_WRITE_MODE | LIO_CREATE_MODE | LIO_APPEND_MODE; break;
+        case 'A': mode = LIO_WRITE_MODE | LIO_CREATE_MODE | LIO_APPEND_MODE | LIO_EXEC_MODE; break;
+        default: return(-1);
     }
+
+    plus = 0;
+    for (i=1; (sflags[i] != '\0') && (sflags[i] != ','); i++) {
+        if (sflags[i] == '+') {
+            plus = 1;
+        } else if (sflags[i] == 'x') {
+            mode |= LIO_EXCL_MODE;
+        }
+    }
+    if (plus) mode |= LIO_RW_MODE;
 
     mode |= LIO_FILE_MODE;
     return(mode);
@@ -392,7 +390,7 @@ int lio_update_exnode_attrs_full(lio_fd_t *fd, lio_segment_errors_t *serr, int a
     int n, err, ret, v_size[7];
     int err_index;
     lio_segment_errors_t my_serr;
-    char ebuf[128];
+    char ebuf[128], mbuf[256];
 
     ssize = 0;
     ret = 0;
@@ -422,9 +420,16 @@ int lio_update_exnode_attrs_full(lio_fd_t *fd, lio_segment_errors_t *serr, int a
     val[1] = buffer;
     v_size[1] = strlen(val[1]);
 
-    //** And update the modify timestamp
-    val[2] = fd->fh->lc->host_id;
-    v_size[2] = fd->fh->lc->host_id_len;
+    //** And update the modify timestamp.  If one was set since the file was last written that's kept
+    if (fd->fh->mtime_is_set) {
+        key[2] = "system.modify_data";
+        snprintf(mbuf, sizeof(mbuf), XOT "|%s", fd->fh->mtime, fd->fh->lc->host_id);
+        val[2] = mbuf;
+        v_size[2] = strlen(mbuf);
+    } else {
+        val[2] = fd->fh->lc->host_id;
+        v_size[2] = fd->fh->lc->host_id_len;
+    }
 
     n = err_index;
     n += lio_encode_error_counts(serr, &(key[n]), &(val[n]), ebuf, &(v_size[n]), 0);
@@ -598,6 +603,40 @@ lio_file_handle_t *_lio_get_file_handle(lio_config_t *lc, ex_id_t sid_ino)
 {
     return(tbx_list_search(lc->open_index, (tbx_list_key_t *)&sid_ino));
 
+}
+
+//***********************************************************************
+// lio_fd_mtime_set - Records the modify time that was just set on the open file.  When the
+//     file's attributes are updated, at a flush or the close, it's stored instead of the
+//     current time unless the file is written to first.
+//***********************************************************************
+
+void lio_fd_mtime_set(lio_fd_t *fd, ex_off_t mtime)
+{
+    apr_thread_mutex_lock(fd->fh->lock);
+    fd->fh->mtime = mtime;
+    fd->fh->mtime_is_set = 1;
+    apr_thread_mutex_unlock(fd->fh->lock);
+}
+
+//***********************************************************************
+// lio_open_mtime_set - Same as lio_fd_mtime_set() but for the file with the given view ID, if
+//     it's open.
+//***********************************************************************
+
+void lio_open_mtime_set(lio_config_t *lc, ex_id_t sid, ex_off_t mtime)
+{
+    lio_file_handle_t *fh;
+
+    lio_lock(lc);  //** The handle can't be removed while we have this
+    fh = _lio_get_file_handle(lc, sid);
+    if (fh) {
+        apr_thread_mutex_lock(fh->lock);
+        fh->mtime = mtime;
+        fh->mtime_is_set = 1;
+        apr_thread_mutex_unlock(fh->lock);
+    }
+    lio_unlock(lc);
 }
 
 //***********************************************************************
@@ -1249,6 +1288,7 @@ int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight)
     //** Flag it as modified.  We have to have the lock to do this.  Flushing data stored as metadata clears the flag, so if it was
     //** done before getting the lock a flush that's already running would clear it and then our data would never get stored.
     tbx_atomic_set(fh->modified, 1);
+    fh->mtime_is_set = 0;  //** Writing changes the modify time
 
     //** See which tier the data sits in
     if (fh->data_size == -1) {  //**Stored in the segment
@@ -1363,6 +1403,7 @@ int _lio_open_truncate(lio_fd_t *fd)
 {
     lio_segment_errors_t serr;
 
+    fd->fh->mtime_is_set = 0;  //** Truncating changes the modify time
     if (gop_sync_exec(lio_truncate_full_gop(fd, 0, 0)) != OP_STATE_SUCCESS) {
         log_printf(1, "ERROR with lio_truncate! fname=%s\n", fd->path);
         if (_lio_append_offset(fd->fh) > 0) return(OP_STATE_FAILURE);
@@ -1483,10 +1524,10 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     } else if (dtype == 0) { //** No file so return an error
         info_printf(lio_ifd, 20, "Destination(%s) doesn't exist!\n", op->path);
         log_printf(1, "ERROR: Destination(%s) doesn't exist!\n", op->path);
-        notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=ENOTDIR\n", op->path, op->mode);
+        notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=ENOENT\n", op->path, op->mode);
         tbx_free(op->path);
         *op->fd = NULL;
-        _op_set_status(status, OP_STATE_FAILURE, -ENOTDIR);
+        _op_set_status(status, OP_STATE_FAILURE, -ENOENT);
         return(status);
     }
 
@@ -2711,6 +2752,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
                     _metadata_grow(lfh, off);
                 }
                 lfh->modified = 1;
+                lfh->mtime_is_set = 0;  //** Copying into it changes the modify time
                 memcpy(lfh->data + op->offset, buffer, got);
                 if ((op->offset+got) > lfh->data_size) lfh->data_size = op->offset + got;
             } else { //** Stored in the segment currently
@@ -2760,6 +2802,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
 cleanup:
     stream_drop(op->dlfd);  //** Someone could have loaded the old data
     tbx_atomic_set(lfh->modified, 1); //** Flag it as modified so the new exnode gets stored
+    lfh->mtime_is_set = 0;  //** Copying into it changes the modify time
 
     //** Clean up
     if (localbuf) {
@@ -2898,6 +2941,7 @@ gop_op_status_t cp_md2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
     memcpy(dfh->data + op->offset2, sfh->data + op->offset, op->len);
     if (dend > dfh->data_size) dfh->data_size = dend;
     tbx_atomic_set(dfh->modified, 1);
+    dfh->mtime_is_set = 0;  //** Copying into it changes the modify time
 
     return(gop_success_status);
 }
@@ -2931,6 +2975,7 @@ gop_op_status_t cp_md2seg(lio_cp_fn_t *op, ex_off_t dsize)
     if (status.op_status == OP_STATE_SUCCESS) {
         if (op->truncate == 1) gop_sync_exec(lio_segment_truncate(dfh->seg, dfh->lc->da, dsize, dfh->lc->timeout));  //** Truncate the segment
         tbx_atomic_set(dfh->modified, 1);
+        dfh->mtime_is_set = 0;  //** Copying into it changes the modify time
     }
 
     return(status);
@@ -2961,7 +3006,7 @@ gop_op_status_t cp_seg2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
     tbx_tbuf_single(&tbuf, op->len, dfh->data + op->offset2);
     iov.len = op->len; iov.offset = op->offset;
     status = gop_sync_exec_status(segment_read(sfh->seg, sfh->lc->da, NULL, 1, &iov, &tbuf, 0, sfh->lc->timeout));
-    if (status.op_status == OP_STATE_SUCCESS) tbx_atomic_set(dfh->modified, 1);
+    if (status.op_status == OP_STATE_SUCCESS) { tbx_atomic_set(dfh->modified, 1); dfh->mtime_is_set = 0; }
     if (dend > dfh->data_size) dfh->data_size = dend;
 
     return(status);
@@ -3065,6 +3110,7 @@ finished:
     notify_printf(op->dlfd->lc->notify, 1, op->dlfd->creds, "COPY_WRITE: fname=%s fd=" XIDT " STATUS=%s\n", op->dlfd->path, op->dlfd->id, ((status.op_status == OP_STATE_SUCCESS) ? "SUCCESS" : "FAIL"));
 
     tbx_atomic_set(dfh->modified, 1); //** Flag it as modified so the new exnode gets stored
+    dfh->mtime_is_set = 0;  //** Copying into it changes the modify time
 
     return(status);
 }
@@ -3658,7 +3704,10 @@ gop_op_status_t lio_truncate_fn(void *arg, int id)
     if (fh->is_special) return(status);
 
     //** Wait for our turn so an append can't end up at the old end of the file
-    if (op->which_align) apr_thread_mutex_lock(fh->lock);
+    if (op->which_align) {
+        apr_thread_mutex_lock(fh->lock);
+        fh->mtime_is_set = 0;  //** Truncating changes the modify time.  The ones without the lock come from the open and close
+    }
     _lio_resize_start(fh);
 
     //** Go ahead and adjust the tier based on the new size. Then we'll do the truncate.

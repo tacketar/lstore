@@ -101,6 +101,8 @@ struct lio_file_handle_t {  //** Shared file handle
     int is_special;
     int quick_lock;         //** This is just used to keep the FH from being destroyed while checking. Protected by the lio_lock()
     ex_off_t readahead_end;
+    ex_off_t mtime;         //** A modify time that was set while the file was open.  It's stored in place of the current
+    int mtime_is_set;       //**   time when the file's attributes are updated.  Writing to the file clears it.  Both use the lock
     tbx_atomic_int_t modified;
     tbx_atomic_int_t is_stream_flushing_size;   //** Has the size based on the stream if it's flushing. 
     tbx_list_t *write_table;
@@ -168,6 +170,8 @@ int lio_get_symlink_inode(lio_config_t *lc, lio_creds_t *creds, const char *fnam
 
 int lio_update_error_counts(lio_config_t *lc, lio_creds_t *creds, char *path, lio_segment_t *seg, int mode);
 int lio_update_exnode_attrs(lio_fd_t *fd, lio_segment_errors_t *serr);
+void lio_fd_mtime_set(lio_fd_t *fd, ex_off_t mtime);
+void lio_open_mtime_set(lio_config_t *lc, ex_id_t sid, ex_off_t mtime);
 
 ex_off_t lio_size_fh(lio_file_handle_t *fh);
 
