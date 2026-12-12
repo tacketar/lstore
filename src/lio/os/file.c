@@ -4619,9 +4619,9 @@ gop_op_status_t osfile_create_object_fn(void *arg, int id)
     if (op->type & (OS_OBJECT_FILE_FLAG|OS_OBJECT_SOCKET_FLAG|OS_OBJECT_FIFO_FLAG)) {
         if (op->type & (OS_OBJECT_SOCKET_FLAG|OS_OBJECT_FIFO_FLAG)) {
             if (op->type & OS_OBJECT_SOCKET_FLAG) {
-                err = tbx_io_mknod(fname, S_IFSOCK|S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH, dev);  //** For FIFOs we just set the flag that it's a FIFO. It's up to the higher level routines to make it work
+                err = tbx_io_mknod(fname, S_IFSOCK|S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH, dev);  //** For sockets we just set the flag that it's a socket. It's up to the higher level routines to make it work
             } else {
-                err = tbx_io_mknod(fname, S_IFIFO|S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH, dev);  //** For sockets we just set the flag that it's a socket. It's up to the higher level routines to make it work
+                err = tbx_io_mknod(fname, S_IFIFO|S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH, dev);  //** For FIFOs we just set the flag that it's a FIFO. It's up to the higher level routines to make it work
             }
             if (err == -1) {
                 if (op->no_lock == 0) { REBALANCE_UNLOCK(osf, did_lock); osf_obj_unlock(lock); }
