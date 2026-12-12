@@ -20,6 +20,11 @@ configure_file(${PROJECT_SOURCE_DIR}/config.h.in
 
 set(CMAKE_C_FLAGS "-std=c11 -D_REENTRANT -D_GNU_SOURCE -D_LARGEFILE64_SOURCE -fvisibility=hidden -fno-strict-aliasing -Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations -Wno-error=sign-compare")
 
+# tbx_free has to match the allocator the libraries were built with, since the wrapper frees strings they return
+if (ENABLE_TBX_TYPE_MALLOC_PROFILE)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DENABLE_TBX_TYPE_MALLOC_PROFILE")
+endif()
+
 # Find dependencies.
 if(NOT USE_SUPERBUILD)
     find_package(Jerasure REQUIRED)

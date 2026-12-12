@@ -28,6 +28,8 @@ limitations under the License.
 #include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/time.h>
+#include <utime.h>
 
 #ifndef WRAPPER_PREFIX
 #define WRAPPER_PREFIX(a) a
@@ -55,6 +57,18 @@ LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(statfs64)(const char *pathname, struct 
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fstatfs64)(int fd, struct statfs64 *buf);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(ftruncate64)(int fd, off_t length);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(truncate64)(const char *path, off_t length);
+LIO_STDIO_WRAPPER_API off64_t WRAPPER_PREFIX(lseek64)(int fd, off64_t offset, int whence);
+LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(preadv64)(int fd, const struct iovec *iov, int iovcnt, off64_t offset);
+LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(pwritev64)(int fd, const struct iovec *iov, int iovcnt, off64_t offset);
+LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(preadv64v2)(int fd, const struct iovec *iov, int iovcnt, off64_t offset, int flags);
+LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(pwritev64v2)(int fd, const struct iovec *iov, int iovcnt, off64_t offset, int flags);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(posix_fadvise64)(int fd, off64_t offset, off64_t len, int advice);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(creat64)(const char *pathname, mode_t mode);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(readdir64_r)(DIR *dirp, struct dirent64 *dentry, struct dirent64 **result);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(stat64)(const char *pathname, struct stat64 *statbuf);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(lstat64)(const char *pathname, struct stat64 *statbuf);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fstat64)(int fd, struct stat64 *statbuf);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fstatat64)(int dirfd, const char *pathname, struct stat64 *statbuf, int flags);
 
 // ** Everything else
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(flock)(int fd, int operation);
@@ -71,6 +85,9 @@ LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(symlink)(const char *target, const char
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(linkat)(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(link)(const char *oldpath, const char *newpath);
 LIO_STDIO_WRAPPER_API FILE *WRAPPER_PREFIX(fopen)(const char *pathname, const char *mode);
+LIO_STDIO_WRAPPER_API FILE *WRAPPER_PREFIX(fdopen)(int fd, const char *mode);
+LIO_STDIO_WRAPPER_API FILE *WRAPPER_PREFIX(freopen)(const char *pathname, const char *mode, FILE *stream);
+LIO_STDIO_WRAPPER_API FILE *WRAPPER_PREFIX(freopen64)(const char *pathname, const char *mode, FILE *stream);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(creat)(const char *pathname, mode_t mode);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(open)(const char *pathname, int flags, ...);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(openat)(int dirfd, const char *pathname, int flags, ...);
@@ -89,35 +106,11 @@ LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fcntl64)(int fd, int cmd, ...);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fcntl)(int fd, int cmd, ...);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(getrlimit64)(__rlimit_resource_t  resource, struct rlimit64 *rlim);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(setrlimit64)(__rlimit_resource_t  resource, const struct rlimit64 *rlim);
-LIO_STDIO_WRAPPER_API size_t WRAPPER_PREFIX(fread)(void *ptr, size_t size, size_t nmemb, FILE *stream);
-
-//** Some OSes have this defined as a macro like: __extension__ fread_unlocked(...) which trips up the WRAPPER_PREFIX macro
-#ifdef fread_unlocked
-#pragma push_macro("fread_unlocked")
-#undef fread_unlocked
-LIO_STDIO_WRAPPER_API size_t WRAPPER_PREFIX(fread_unlocked)(void *ptr, size_t size, size_t nmemb, FILE *stream);
-#pragma push_macro("fread_unlocked")
-#else
-LIO_STDIO_WRAPPER_API size_t WRAPPER_PREFIX(fread_unlocked)(void *ptr, size_t size, size_t nmemb, FILE *stream);
-#endif
-
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(pread)(int fd, void *buf, size_t count, off_t offset);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(read)(int fd, void *buf, size_t count);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(readv)(int fd, const struct iovec *iov, int iovcnt);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(preadv)(int fd, const struct iovec *iov, int iovcnt, off_t offset);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(preadv2)(int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags);
-LIO_STDIO_WRAPPER_API size_t WRAPPER_PREFIX(fwrite)(const void *ptr, size_t size, size_t nmemb, FILE *stream);
-
-//** Some OSes have this defined as a macro like: __extension__ fwrite_unlocked(...) which trips up the WRAPPER_PREFIX macro
-#ifdef fwrite_unlocked
-#pragma push_macro("fwrite_unlocked")
-#undef fwrite_unlocked
-LIO_STDIO_WRAPPER_API size_t WRAPPER_PREFIX(fwrite_unlocked)(const void *ptr, size_t size, size_t nmemb, FILE *stream);
-#pragma push_macro("fwrite_unlocked")
-#else
-LIO_STDIO_WRAPPER_API size_t WRAPPER_PREFIX(fwrite_unlocked)(const void *ptr, size_t size, size_t nmemb, FILE *stream);
-#endif
-
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(write)(int fd, const void *buf, size_t count);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(writev)(int fd, const struct iovec *iov, int iovcnt);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(pwritev)(int fd, const struct iovec *iov, int iovcnt, off_t offset);
@@ -127,16 +120,10 @@ LIO_STDIO_WRAPPER_API off_t WRAPPER_PREFIX(lseek)(int fd, off_t offset, int when
 
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(ftruncate)(int fd, off_t length);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(truncate)(const char *path, off_t length);
-LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fseek)(FILE *stream, long offset, int whence);
-LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fseeko)(FILE *stream, long offset, int whence);
-LIO_STDIO_WRAPPER_API off_t  WRAPPER_PREFIX(ftello)(FILE *stream);
-LIO_STDIO_WRAPPER_API long WRAPPER_PREFIX(ftell)(FILE *stream);
-LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fgetpos)(FILE *stream, fpos_t *pos);
-LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fsetpos)(FILE *stream, const fpos_t *pos);
-LIO_STDIO_WRAPPER_API void WRAPPER_PREFIX(rewind)(FILE *stream);
 
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(dup)(int oldfd);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(dup2)(int oldfd, int newfd);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(dup3)(int oldfd, int newfd, int flags);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(readlinkat)(int dirfd, const char *pathname, char *buf, size_t bufsiz);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(readlink)(const char *pathname, char *buf, size_t bufsiz);
 #ifdef HAS_STATX
@@ -146,6 +133,11 @@ LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(__fxstatat)(int __ver, int dirfd, const
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(__fxstat)(int __ver, int fd, struct stat *statbuf);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(__lxstat)(int __ver, const char *pathname, struct stat *statbuf);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(__xstat)(int __ver, const char *pathname, struct stat *statbuf);
+//** glibc 2.33 and later call these instead of the __xstat versions
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(stat)(const char *pathname, struct stat *statbuf);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(lstat)(const char *pathname, struct stat *statbuf);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fstat)(int fd, struct stat *statbuf);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fstatat)(int dirfd, const char *pathname, struct stat *statbuf, int flags);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(access)(const char *pathname, int mode);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(faccessat)(int dirfd, const char *pathname, int mode, int flags);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(statvfs)(const char *pathname, struct statvfs *buf);
@@ -176,6 +168,11 @@ LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(listxattr)(const char *path, char *
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(llistxattr)(const char *path, char *list, size_t size);
 LIO_STDIO_WRAPPER_API ssize_t WRAPPER_PREFIX(flistxattr)(int fd, char *list, size_t size);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(futimens)(int fd, const struct timespec times[2]);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(utimensat)(int dirfd, const char *pathname, const struct timespec times[2], int flags);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(utimes)(const char *filename, const struct timeval times[2]);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(lutimes)(const char *filename, const struct timeval times[2]);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(futimes)(int fd, const struct timeval times[2]);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(utime)(const char *filename, const struct utimbuf *times);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(unlink)(const char *pathname);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(unlinkat)(int dirfd, const char *pathname, int flags);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(remove)(const char *pathname);
