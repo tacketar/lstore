@@ -45,7 +45,10 @@ regex_t *tbx_normalize_check_make()
 
 void tbx_normalize_check_destroy(regex_t *r)
 {
-    if (r) regfree(r);
+    if (r) {
+        regfree(r);
+        tbx_free(r);
+    }
 }
 
 //*****************************************************************************************
