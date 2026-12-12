@@ -143,6 +143,8 @@ typedef void *(tcfree_t)();
 tcfree_t *_tcfree = NULL;
 
 char **myargv = NULL;  // ** This is used to hold the new argv we return from lio_init so we can properly clean it up
+static char **_lio_env_argv = NULL;  //** argv with the options from LIO_OPTIONS* added.  Freed by lio_shutdown()
+static char *_lio_env_args = NULL;   //** Those options.  The arguments point into it
 
 tbx_stats_t _misc_stats[LIO_MISC_STATS_SIZE];
 
@@ -1969,16 +1971,18 @@ int lio_init(int *argc, char ***argvp)
 
         if (neargs > 0) {
             ll = *argc + neargs;
-            tbx_type_malloc_clear(myargv, char *, ll);
-            myargv[0] = argv[0];
-            memcpy(&(myargv[1]), eargv, sizeof(char *)*neargs);
-            if (*argc > 1) memcpy(&(myargv[neargs+1]), &(argv[1]), sizeof(char *)*(*argc - 1));
-            argv = myargv;
-            *argvp = myargv;
+            tbx_type_malloc_clear(_lio_env_argv, char *, ll);
+            _lio_env_argv[0] = argv[0];
+            memcpy(&(_lio_env_argv[1]), eargv, sizeof(char *)*neargs);
+            if (*argc > 1) memcpy(&(_lio_env_argv[neargs+1]), &(argv[1]), sizeof(char *)*(*argc - 1));
+            argv = _lio_env_argv;
+            *argvp = _lio_env_argv;
             *argc = ll;
-            tbx_free(eargv);
-
+            _lio_env_args = env;  //** The arguments point into it so it's kept until lio_shutdown()
+        } else {
+            tbx_free(env);
         }
+        if (eargv) tbx_free(eargv);
     }
 
     tbx_type_malloc_clear(myargv, char *, *argc);
@@ -2314,7 +2318,13 @@ int lio_shutdown()
     tbx_info_destroy(lio_ifd);
     lio_ifd = NULL;
     if (_lio_exe_name) tbx_free(_lio_exe_name);
+    _lio_exe_name = NULL;
     if (myargv != NULL) tbx_free(myargv);
+    myargv = NULL;
+    if (_lio_env_argv != NULL) tbx_free(_lio_env_argv);
+    _lio_env_argv = NULL;
+    if (_lio_env_args != NULL) tbx_free(_lio_env_args);
+    _lio_env_args = NULL;
 
     tbx_list_destroy(_lc_object_list);
 
