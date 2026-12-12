@@ -3848,8 +3848,17 @@ int osf_purge_dir(lio_object_service_fn_t *os, const char *path, int depth)
         return(1);
     }
 
-    errno = 0;
-    while ((entry = readdir(d)) != NULL) {
+    eno = 0;
+    while (1) {
+        //** readdir() only sets errno on an error.  The calls below can leave it set by things that are fine,
+        //** like the stat() of a symlink that doesn't resolve here, so clear it each time and keep it at the end.
+        errno = 0;
+        entry = readdir(d);
+        if (entry == NULL) {
+            eno = errno;
+            break;
+        }
+
         if ((strcmp(".", entry->d_name) == 0) || (strcmp("..", entry->d_name) == 0)) continue;
         snprintf(fname, OS_PATH_MAX, "%s/%s", path, entry->d_name);
         ftype = lio_os_local_filetype(fname);
@@ -3875,10 +3884,10 @@ int osf_purge_dir(lio_object_service_fn_t *os, const char *path, int depth)
 
     closedir(d);
 
-    if (errno != 0) {
+    if (eno != 0) {
         err_cnt++;
-        notify_printf(osf->olog, 1, NULL, "ERROR: OSF_PURGE_DIR(%s) -- depth=%d readdir failed errno=%d\n", path, depth, errno);
-        log_printf(0, "ERROR: OSF_PURGE_DIR(%s) -- depth=%d readdir failed errno=%d\n", path, depth, errno);
+        notify_printf(osf->olog, 1, NULL, "ERROR: OSF_PURGE_DIR(%s) -- depth=%d readdir failed errno=%d\n", path, depth, eno);
+        log_printf(0, "ERROR: OSF_PURGE_DIR(%s) -- depth=%d readdir failed errno=%d\n", path, depth, eno);
     }
     return(err_cnt);
 }
