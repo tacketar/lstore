@@ -141,7 +141,7 @@ Both take sections as arguments (`./run_links.sh hl locks`) and run all of them 
 | `cache` | `hl_test` `rx` and `rl` with the attribute cache (`os_timecache`) |
 | `wrapper` | `sdw.sh` in both areas, with an extra wrapper mount entry (`--fs <prefix>/<top>:/<top>`) |
 | `symdirs` | `hl_test`'s symlinked directory modes: plain, with the attribute cache, with lock mode 2 |
-| `hl` | 21 `hl_test` modes in both areas, 11 with the attribute cache, 10 with lock mode 2 |
+| `hl` | 22 `hl_test` modes in both areas (`fifo` with `--ini-hint-add lfs/enable_fifo=1`), 11 with the attribute cache, 10 with lock mode 2 |
 | `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh`, `osrm.sh` |
 | `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level |
 | `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server, `oscopy.sh` in-process and in both areas |
@@ -219,7 +219,7 @@ Each script's header has its usage. These are the programs.
 | `stat` | Linked or unlinked by another process right after we looked at it |
 | `names` | Both names open; one is closed and its name changed, then the file's changed through the other |
 | `alias` | The same file through a symlinked directory |
-| `fifo` | Special files |
+| `fifo` | A FIFO made through the FS layer, opened, then kept, removed, renamed, or renamed and removed while open. FIFOs are off by default, so it needs `--ini-hint-add lfs/enable_fifo=1`; without it the first step fails with EOPNOTSUPP |
 | `rename` | Renames with the files open |
 | `ro` | Renaming a file over one that's open |
 | `rf` | Failed renames of open files |
