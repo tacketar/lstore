@@ -102,6 +102,11 @@ typedef gop_op_generic_t *(*lio_os_abort_remove_regex_object_fn_t)(lio_object_se
 typedef gop_op_generic_t *(*lio_os_regex_object_set_multiple_attrs_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *id, lio_os_regex_table_t *path, lio_os_regex_table_t *object_regex, int object_types, int recurse_depth, char **key, void **val, int *v_size, int n);
 typedef gop_op_generic_t *(*lio_os_abort_regex_object_set_multiple_attrs_fn_t)(lio_object_service_fn_t *os, gop_op_generic_t *gop);
 typedef gop_op_generic_t *(*lio_os_move_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path);
+//** Moves src_path to dest_path, replacing what's there.  What was at dest_path is kept at stash_path instead of being
+//** removed.  Anything but a directory is replaced in one step, so dest_path never goes missing for anyone looking it up.
+//** On success error_code is 1 if something was kept at stash_path and 0 if dest_path was empty.  A failure with
+//** EOPNOTSUPP means it can't be done here, so do it with move_object.
+typedef gop_op_generic_t *(*lio_os_replace_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *stash_path);
 typedef gop_op_generic_t *(*lio_os_symlink_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *id);
 typedef gop_op_generic_t *(*lio_os_hardlink_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *id);
 typedef os_object_iter_t *(*lio_os_create_object_iter_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, lio_os_regex_table_t *path, lio_os_regex_table_t *obj_regex, int object_types, lio_os_regex_table_t *attr, int recurse_dpeth, os_attr_iter_t **it, int v_max);
@@ -259,6 +264,7 @@ struct lio_object_service_fn_t {
     lio_os_next_attr_fn_t next_attr;
     lio_os_add_virtual_attr_fn_t add_virtual_attr;
     lio_os_destroy_attr_iter_fn_t destroy_attr_iter;
+    lio_os_replace_object_fn_t replace_object;   //** Optional.  NULL if it isn't supported
 };
 
 struct lio_os_regex_entry_t {

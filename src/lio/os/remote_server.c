@@ -1277,6 +1277,71 @@ void osrs_move_object_cb(void *arg, gop_mq_task_t *task)
 
 
 //***********************************************************************
+// osrs_replace_object_cb - Processes the replace object command
+//***********************************************************************
+
+void osrs_replace_object_cb(void *arg, gop_mq_task_t *task)
+{
+    lio_object_service_fn_t *os = (lio_object_service_fn_t *)arg;
+    lio_osrs_priv_t *osrs = (lio_osrs_priv_t *)os->priv;
+    gop_mq_frame_t *fid, *fsname, *fdname, *ftname, *fcred;
+    char *src_name, *dest_name, *stash_name;
+    lio_creds_t *creds;
+    int fsize;
+    mq_msg_t *msg, *response;
+    gop_op_generic_t *gop;
+    gop_op_status_t status;
+
+    log_printf(5, "Processing incoming request\n");
+
+    //** Parse the command
+    msg = task->msg;
+    gop_mq_remove_header(msg, 0);
+
+    fid = mq_msg_pop(msg);  //** This is the ID
+    gop_mq_frame_destroy(mq_msg_pop(msg));  //** Drop the application command frame
+
+    fcred = mq_msg_pop(msg);  //** This has the creds
+    creds = osrs_get_creds(os, fcred);
+
+    fsname = mq_msg_pop(msg);  //** Source file
+    gop_mq_get_frame(fsname, (void **)&src_name, &fsize);
+
+    fdname = mq_msg_pop(msg);  //** Destination file
+    gop_mq_get_frame(fdname, (void **)&dest_name, &fsize);
+
+    ftname = mq_msg_pop(msg);  //** Where to keep what's in the destination
+    gop_mq_get_frame(ftname, (void **)&stash_name, &fsize);
+
+    if (creds == NULL) {
+        status = bad_creds_status;
+    } else if (osrs->os_child->replace_object == NULL) {
+        _op_set_status(status, OP_STATE_FAILURE, EOPNOTSUPP);
+    } else {
+        gop = os_replace_object(osrs->os_child, creds, src_name, dest_name, stash_name);
+        gop_waitall(gop);
+        status = gop_get_status(gop);
+        gop_free(gop, OP_DESTROY);
+    }
+
+    osrs_release_creds(os, creds);
+
+    gop_mq_frame_destroy(fsname);
+    gop_mq_frame_destroy(fdname);
+    gop_mq_frame_destroy(ftname);
+    gop_mq_frame_destroy(fcred);
+
+    //** Form the response
+    response = gop_mq_make_response_core_msg(msg, fid);
+    gop_mq_msg_append_frame(response, gop_mq_make_status_frame(status));
+    gop_mq_msg_append_mem(response, NULL, 0, MQF_MSG_KEEP_DATA);  //** Empty frame
+
+    //** Lastly send it
+    gop_mq_submit(osrs->server_portal, gop_mq_task_new(osrs->mqc, response, NULL, NULL, 30));
+}
+
+
+//***********************************************************************
 // osrs_open_object_cb - Processes the object open command
 //***********************************************************************
 
@@ -3775,6 +3840,7 @@ lio_object_service_fn_t *object_service_remote_server_create(lio_service_manager
     gop_mq_command_set(ctable, OSR_REMOVE_REGEX_OBJECT_KEY, OSR_REMOVE_REGEX_OBJECT_SIZE, os, osrs_remove_regex_object_cb);
     gop_mq_command_set(ctable, OSR_ABORT_REMOVE_REGEX_OBJECT_KEY, OSR_ABORT_REMOVE_REGEX_OBJECT_SIZE, os, osrs_abort_remove_regex_object_cb);
     gop_mq_command_set(ctable, OSR_MOVE_OBJECT_KEY, OSR_MOVE_OBJECT_SIZE, os, osrs_move_object_cb);
+    gop_mq_command_set(ctable, OSR_REPLACE_OBJECT_KEY, OSR_REPLACE_OBJECT_SIZE, os, osrs_replace_object_cb);
     gop_mq_command_set(ctable, OSR_SYMLINK_OBJECT_KEY, OSR_SYMLINK_OBJECT_SIZE, os, osrs_symlink_object_cb);
     gop_mq_command_set(ctable, OSR_HARDLINK_OBJECT_KEY, OSR_HARDLINK_OBJECT_SIZE, os, osrs_hardlink_object_cb);
     gop_mq_command_set(ctable, OSR_OPEN_OBJECT_KEY, OSR_OPEN_OBJECT_SIZE, os, osrs_open_object_cb);

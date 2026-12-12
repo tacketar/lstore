@@ -57,6 +57,8 @@ lio_object_service_fn_t *object_service_remote_client_create(lio_service_manager
 #define OSR_ABORT_REMOVE_REGEX_OBJECT_SIZE 28
 #define OSR_MOVE_OBJECT_KEY        "os_move_object"
 #define OSR_MOVE_OBJECT_SIZE       14
+#define OSR_REPLACE_OBJECT_KEY     "os_replace_object"
+#define OSR_REPLACE_OBJECT_SIZE    17
 #define OSR_SYMLINK_OBJECT_KEY     "os_symlink_object"
 #define OSR_SYMLINK_OBJECT_SIZE    17
 #define OSR_HARDLINK_OBJECT_KEY    "os_hardlink_object"
@@ -158,6 +160,7 @@ struct lio_osrc_priv_t {
     int heartbeat;
     int shutdown;
     int max_stream;
+    int replace_object;            //** 1 if the server can replace an object in one step.  Cleared if it doesn't answer.
 };
 
 

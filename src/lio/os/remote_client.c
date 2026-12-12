@@ -63,7 +63,8 @@ static lio_osrc_priv_t osrc_default_options = {
     .max_stream = 10*1024*1024,
     .stream_timeout = 65,
     .spin_interval = 1,
-    .spin_fail = 4
+    .spin_fail = 4,
+    .replace_object = 1
 };
 
 #define OSRS_HANDLE(ofd) (void *)(*(intptr_t *)(ofd)->data)
@@ -1105,6 +1106,106 @@ gop_op_generic_t *osrc_move_object(lio_object_service_fn_t *os, lio_creds_t *cre
     log_printf(5, "END\n");
 
     return(gop);
+}
+
+//***********************************************************************
+// osrc_replace_object - Moves an object over another keeping the original at the stash.
+//    Servers without the command don't answer at all.  If that happens we stop
+//    using it for the life of the process and the caller falls back to moves.
+//***********************************************************************
+
+typedef struct {
+    lio_object_service_fn_t *os;
+    lio_creds_t *creds;
+    char *src_path;
+    char *dest_path;
+    char *stash_path;
+    int got_response;
+} osrc_replace_op_t;
+
+//***********************************************************************
+
+gop_op_status_t osrc_response_replace(void *task_arg, int tid)
+{
+    gop_mq_task_t *task = (gop_mq_task_t *)task_arg;
+    osrc_replace_op_t *op = (osrc_replace_op_t *)task->arg;
+    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)op->os->priv;
+    gop_op_status_t status;
+
+    tbx_atomic_set(op->got_response, 1);
+
+    //** Parse the response
+    gop_mq_remove_header(task->response, 1);
+    status = gop_mq_read_status_frame(gop_mq_msg_first(task->response), 0);
+    log_printf(5, "END status=%d %d\n", status.op_status, status.error_code);
+
+    if ((status.op_status == OP_STATE_FAILURE) && (status.error_code == -ENOKEY)) {
+        notify_printf(osrc->notify, 1, NULL, "ERROR: osrc_response_replace -- Invalid creds!\n");
+    }
+
+    return(status);
+}
+
+//***********************************************************************
+
+gop_op_status_t osrc_replace_object_fn(void *arg, int id)
+{
+    osrc_replace_op_t *op = (osrc_replace_op_t *)arg;
+    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)op->os->priv;
+    mq_msg_t *msg;
+    gop_op_generic_t *gop;
+    gop_op_status_t status;
+
+    //** Form the message
+    msg = gop_mq_make_exec_core_msg(osrc->remote_host, 1);
+    gop_mq_msg_append_mem(msg, OSR_REPLACE_OBJECT_KEY, OSR_REPLACE_OBJECT_SIZE, MQF_MSG_KEEP_DATA);
+    osrc_add_creds(op->os, op->creds, msg);
+    gop_mq_msg_append_mem(msg, op->src_path, strlen(op->src_path)+1, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, op->dest_path, strlen(op->dest_path)+1, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, op->stash_path, strlen(op->stash_path)+1, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
+
+    OSRC_DEBUG_MQ_PRINTF(msg, "src=%s dest=%s stash=%s\n", op->src_path, op->dest_path, op->stash_path);
+
+    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_replace, op, NULL, osrc->timeout);
+    tbx_monitor_obj_label(gop_mo(gop), "OS:REPLACE src_path=%s dest_path=%s stash_path=%s", op->src_path, op->dest_path, op->stash_path);
+    status = gop_sync_exec_status(gop);
+
+    if (tbx_atomic_get(op->got_response) == 0) {  //** No answer.  Older servers just drop commands they don't know.
+        if (tbx_atomic_get(osrc->replace_object) == 1) {
+            tbx_atomic_set(osrc->replace_object, 0);
+            log_printf(0, "WARNING: No response to OS:REPLACE.  The server probably doesn't support it so we won't use it again. src=%s dest=%s\n", op->src_path, op->dest_path);
+            notify_printf(osrc->notify, 1, op->creds, "WARNING: osrc_replace_object -- No response from the server.  It probably doesn't support replace_object so we won't use it again. src=%s dest=%s\n", op->src_path, op->dest_path);
+        }
+        status.op_status = OP_STATE_FAILURE;
+        status.error_code = EOPNOTSUPP;
+    }
+
+    return(status);
+}
+
+//***********************************************************************
+
+gop_op_generic_t *osrc_replace_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *stash_path)
+{
+    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
+    osrc_replace_op_t *op;
+    gop_op_status_t status;
+
+    if (tbx_atomic_get(osrc->replace_object) == 0) {  //** The server doesn't support it
+        status.op_status = OP_STATE_FAILURE;
+        status.error_code = EOPNOTSUPP;
+        return(gop_dummy(status));
+    }
+
+    tbx_type_malloc_clear(op, osrc_replace_op_t, 1);
+    op->os = os;
+    op->creds = creds;
+    op->src_path = src_path;
+    op->dest_path = dest_path;
+    op->stash_path = stash_path;
+
+    return(gop_tp_op_new(osrc->tpc, NULL, osrc_replace_object_fn, (void *)op, tbx_free, 1));
 }
 
 //***********************************************************************
@@ -2842,6 +2943,7 @@ void osrc_print_running_config(lio_object_service_fn_t *os, FILE *fd, int print_
     fprintf(fd, "stream_timeout = %d #seconds\n", osrc->stream_timeout);
     fprintf(fd, "spin_interval = %d #seconds\n", osrc->spin_interval);
     fprintf(fd, "spin_fail = %d\n", osrc->spin_fail);
+    fprintf(fd, "replace_object = %d  # 0 if the server doesn't support it.  Set automatically if it doesn't answer.\n", tbx_atomic_get(osrc->replace_object));
     fprintf(fd, "max_stream = %s\n", tbx_stk_pretty_print_int_with_scale(osrc->max_stream, text));
     fprintf(fd, "\n");
 
@@ -2912,6 +3014,7 @@ lio_object_service_fn_t *object_service_remote_client_create(lio_service_manager
     osrc->stream_timeout = tbx_inip_get_integer(fd, section, "stream_timeout", osrc_default_options.stream_timeout);
     osrc->spin_interval = tbx_inip_get_integer(fd, section, "spin_interval", osrc_default_options.spin_interval);
     osrc->spin_fail = tbx_inip_get_integer(fd, section, "spin_fail", osrc_default_options.spin_fail);
+    osrc->replace_object = tbx_inip_get_integer(fd, section, "replace_object", osrc_default_options.replace_object);
 
     tbx_apr_pool_create(&osrc->mpool, NULL);
     apr_thread_mutex_create(&(osrc->lock), APR_THREAD_MUTEX_DEFAULT, osrc->mpool);
@@ -2947,6 +3050,7 @@ lio_object_service_fn_t *object_service_remote_client_create(lio_service_manager
     os->remove_regex_object = osrc_remove_regex_object;
     os->abort_remove_regex_object = osrc_abort_remove_regex_object;
     os->move_object = osrc_move_object;
+    os->replace_object = osrc_replace_object;
     os->symlink_object = osrc_symlink_object;
     os->hardlink_object = osrc_hardlink_object;
     os->create_object_iter = osrc_create_object_iter;

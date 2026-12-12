@@ -71,6 +71,7 @@ struct lio_os_attr_list_t {
 #define os_regex_object_set_multiple_attrs(os, c, id, path, obj_regex, otypes, depth, key, val, v_size, n) (os)->regex_object_set_multiple_attrs(os, c, id, path, obj_regex, otypes, depth, key, val, v_size, n)
 #define os_abort_regex_object_set_multiple_attrs(os, gop) (os)->abort_regex_object_set_multiple_attrs(os, gop)
 #define os_move_object(os, c, src_path, dest_path) (os)->move_object(os, c, src_path, dest_path)
+#define os_replace_object(os, c, src_path, dest_path, stash_path) (os)->replace_object(os, c, src_path, dest_path, stash_path)
 #define os_symlink_object(os, c, src_path, dest_path, id) (os)->symlink_object(os, c, src_path, dest_path, id)
 #define os_hardlink_object(os, c, src_path, dest_path, id) (os)->hardlink_object(os, c, src_path, dest_path, id)
 

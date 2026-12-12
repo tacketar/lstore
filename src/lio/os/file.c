@@ -320,6 +320,7 @@ typedef struct {
     lio_creds_t *creds;
     char *src_path;
     char *dest_path;
+    char *stash_path;    //** Only used by replace_object
     char **key;
     void **val;
     int *v_size;
@@ -3892,6 +3893,7 @@ void osfile_free_mk_mv_rm(void *arg)
 
     if (op->src_path != NULL) tbx_free(op->src_path);
     if (op->dest_path != NULL) tbx_free(op->dest_path);
+    if (op->stash_path != NULL) tbx_free(op->stash_path);
     if (op->id != NULL) tbx_free(op->id);
 
     tbx_free(op);
@@ -5225,30 +5227,136 @@ gop_op_generic_t *osfile_hardlink_object(lio_object_service_fn_t *os, lio_creds_
 }
 
 //***********************************************************************
-// osf_move_object - Actually Moves an object
+// osf_attr_fname - Makes the attribute directory name for the file like namespace entry fname
 //***********************************************************************
 
-gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, int id, int dolock)
+void osf_attr_fname(const char *fname, char *attr_fname)
+{
+    char *dir, *base;
+
+    lio_os_path_split(fname, &dir, &base);
+    snprintf(attr_fname, OS_PATH_MAX, "%s/%s/%s%s", dir, FILE_ATTR_PREFIX, FILE_ATTR_PREFIX, base);
+    tbx_free(dir);
+    tbx_free(base);
+}
+
+#define OSF_ATTR_DIR_TYPES (OS_OBJECT_FILE_FLAG|OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_FIFO_FLAG|OS_OBJECT_SOCKET_FLAG)
+#define OSF_IS_REAL_DIR(ftype) (((ftype) & OS_OBJECT_DIR_FLAG) && (((ftype) & OS_OBJECT_SYMLINK_FLAG) == 0))
+
+//***********************************************************************
+// osf_replace_entry - Puts the source namespace entry in place of the dest one and keeps what was at the
+//     dest at tfname.  The attribute dirs go along with them.  Neither can be a directory.  The dest name
+//     is replaced in one step so anyone looking it up always finds something.
+//     Returns 0 on success.  Otherwise everything is put back and the errno is returned.
+//     NOTE: The caller should hold the locks for the objects.
+//***********************************************************************
+
+int osf_replace_entry(lio_object_service_fn_t *os, lio_creds_t *creds, const char *sfname, const char *dfname, const char *tfname, int ftype, int dtype)
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
-    osfile_mk_mv_rm_t rm;
-    int ftype, dtype, rename_errno;
+    struct stat ss, ds, ts;
+    char sattr[OS_PATH_MAX], dattr[OS_PATH_MAX], tattr[OS_PATH_MAX];
+    int err, linked, same, sattr_moved, dattr_moved;
+
+    if (lstat(sfname, &ss) != 0) return(errno);
+    if (lstat(dfname, &ds) != 0) return(errno);
+    if (lstat(tfname, &ts) == 0) return(EEXIST);  //** Never write over anything at the stash
+
+    //** If they're both names for the same LStore hardlink then they share an inode and rename() does nothing
+    same = ((ss.st_dev == ds.st_dev) && (ss.st_ino == ds.st_ino));
+
+    //** Hard link the dest at the stash so the dest name stays until the source replaces it.
+    //** If we can't, rename it instead which leaves the dest missing for a moment.
+    linked = 0;
+    if (tbx_io_link(dfname, tfname) == 0) {
+        linked = 1;
+    } else {
+        err = errno;
+        if (err == EEXIST) return(err);
+        if (tbx_io_rename(dfname, tfname) != 0) {
+            err = errno;
+            notify_printf(osf->olog, 1, creds, "ERROR: OSF_REPLACE_ENTRY error stashing the dest dfname=%s tfname=%s errno=%d\n", dfname, tfname, err);
+            return(err);
+        }
+    }
+
+    //** Now swap the attribute directories.  They're only used under the object locks we hold.
+    dattr_moved = 0;
+    sattr_moved = 0;
+    osf_attr_fname(sfname, sattr);
+    osf_attr_fname(dfname, dattr);
+    osf_attr_fname(tfname, tattr);
+    if (dtype & OSF_ATTR_DIR_TYPES) {
+        if (tbx_io_rename(dattr, tattr) == 0) {
+            dattr_moved = 1;
+        } else if (errno != ENOENT) {
+            err = errno;
+            notify_printf(osf->olog, 1, creds, "ERROR: OSF_REPLACE_ENTRY error stashing the dest attribute dir dattr=%s tattr=%s errno=%d\n", dattr, tattr, err);
+            goto undo_main;
+        }
+    }
+    if (ftype & OSF_ATTR_DIR_TYPES) {
+        if (tbx_io_rename(sattr, dattr) == 0) {
+            sattr_moved = 1;
+        } else if (errno != ENOENT) {
+            err = errno;
+            notify_printf(osf->olog, 1, creds, "ERROR: OSF_REPLACE_ENTRY error moving the source attribute dir sattr=%s dattr=%s errno=%d\n", sattr, dattr, err);
+            goto undo_dattr;
+        }
+    }
+
+    //** And finally the namespace entry itself
+    if (same && linked) {  //** The dest already is the source's object so just drop the source name
+        err = (tbx_io_unlink(sfname) == 0) ? 0 : errno;
+    } else {
+        err = (tbx_io_rename(sfname, dfname) == 0) ? 0 : errno;
+    }
+    if (err == 0) return(0);
+    notify_printf(osf->olog, 1, creds, "ERROR: OSF_REPLACE_ENTRY error moving the namespace entry sfname=%s dfname=%s same=%d errno=%d\n", sfname, dfname, same, err);
+
+    //** Got an error so put everything back
+    if (sattr_moved) tbx_io_rename(dattr, sattr);
+undo_dattr:
+    if (dattr_moved) tbx_io_rename(tattr, dattr);
+undo_main:
+    if (linked) {
+        tbx_io_unlink(tfname);
+    } else {
+        tbx_io_rename(tfname, dfname);
+    }
+
+    return(err);
+}
+
+//***********************************************************************
+// osf_move_object - Actually Moves an object.  If something is already at the dest it's kept at
+//     stash_path and *stashed is set to 1.  If stash_path is NULL the move fails with EEXIST instead.
+//     Anything but a directory is replaced in one step so the dest name never goes missing.
+//***********************************************************************
+
+gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *stash_path, int *stashed, int id, int dolock)
+{
+    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
+    int ftype, dtype, rename_errno, swapped, sub_stashed;
     int n_locks = 0;
     int max_locks = 1024;
     int ilock_table[max_locks];
     int *ilock;
-    unsigned int ui;
     char sfname[OS_PATH_MAX];
     char dfname[OS_PATH_MAX];
-    char dfname2[OS_PATH_MAX];
+    char tfname[OS_PATH_MAX];
     char srpath[OS_PATH_MAX];
     char drpath[OS_PATH_MAX];
-    char *dir, *base;
+    char trpath[OS_PATH_MAX];
     int err, did_lock;
     gop_op_status_t status;
 
     did_lock = 0;
     rename_errno = 0;
+    *stashed = 0;
+    swapped = 0;
+    dtype = 0;
+    err = 0;
 
     //** If it's a symlink then we're moving the symlink itself.  If we used what it points to then any
     //** open files there would be changed to use the symlink's new name.
@@ -5275,23 +5383,47 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
 
     snprintf(dfname, OS_PATH_MAX, "%s%s", osf->file_path, dest_path);
 
-    // ** check if the dest already exists. If so we need to preserve it in case of an error
+    //** Figure out what we are trying to move now that we have the locks
+    ftype = lio_os_local_filetype(sfname);
+
+    // ** check if the dest already exists. If so we keep it at the stash
     dtype = lio_os_local_filetype(dfname);
-    if (dtype != 0) {  //** Recursively call our selves and move the dest out of the way
-       tbx_random_get_bytes(&ui, sizeof(ui));  //** Make the random name
-       snprintf(dfname2, OS_PATH_MAX, "%s_mv_%u", dest_path, ui);
-       status = osf_move_object(os, creds, dest_path, dfname2, id, 0);
-       err = status.op_status;
-       if (status.op_status != OP_STATE_SUCCESS) {
-           rename_errno = status.error_code;  //** Keep why, like EACCES if we can't remove what's there
-           goto fail;
-       }
+    if (dtype != 0) {
+        if (stash_path == NULL) {
+            err = 1; rename_errno = EEXIST;
+            goto fail;
+        }
+        if (_osf_realpath(os, stash_path, trpath, 0) == NULL) {
+            err = 1; rename_errno = ENOENT;
+            goto fail;
+        }
+        if ((osaz_object_remove(osf->osaz, creds, NULL, drpath) == 0) || (osaz_object_create(osf->osaz, creds, NULL, trpath) == 0)) {
+            err = 1; rename_errno = EACCES;  //** Can't remove what's there
+            goto fail;
+        }
+
+        if (OSF_IS_REAL_DIR(ftype) || OSF_IS_REAL_DIR(dtype)) {  //** A directory can't be swapped in one step so just move the dest out of the way
+            status = osf_move_object(os, creds, dest_path, stash_path, NULL, &sub_stashed, id, 0);
+            if (status.op_status != OP_STATE_SUCCESS) {
+                err = 1; rename_errno = status.error_code;
+                goto fail;
+            }
+            *stashed = 1;
+        } else {
+            snprintf(tfname, OS_PATH_MAX, "%s%s", osf->file_path, stash_path);
+            err = osf_replace_entry(os, creds, sfname, dfname, tfname, ftype, dtype);
+            if (err) {
+                rename_errno = err;
+                notify_printf(osf->olog, 1, creds, "ERROR: OSF_MOVE_OBJECT error replacing the dest sfname=%s dfname=%s tfname=%s errno=%d ftype=%d dtype=%d\n", sfname, dfname, tfname, rename_errno, ftype, dtype);
+            } else {
+                *stashed = 1;
+                swapped = 1;
+            }
+            goto fail;
+        }
     }
 
     //** If we made it here we know the DEST does NOT exist
-    //** Figure out what we are trying to move.
-    ftype = lio_os_local_filetype(sfname);
-
     //** Attempt to move the main file entry
     err = rename_object(os, sfname, dfname);  //** Move the file/dir
     if (err) {
@@ -5303,14 +5435,8 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
 
     if ((ftype & (OS_OBJECT_FILE_FLAG|OS_OBJECT_SYMLINK_FLAG)) && (err==0)) { //** File move
         //** Also need to move the attributes entry
-        lio_os_path_split(sfname, &dir, &base);
-        snprintf(sfname, OS_PATH_MAX, "%s/%s/%s%s", dir, FILE_ATTR_PREFIX, FILE_ATTR_PREFIX, base);
-        tbx_free(dir);
-        tbx_free(base);
-        lio_os_path_split(dfname, &dir, &base);
-        snprintf(dfname, OS_PATH_MAX, "%s/%s/%s%s", dir, FILE_ATTR_PREFIX, FILE_ATTR_PREFIX, base);
-        tbx_free(dir);
-        tbx_free(base);
+        osf_attr_fname(sfname, sfname);
+        osf_attr_fname(dfname, dfname);
 
         log_printf(15, "ATTR sfname=%s dfname=%s\n", sfname, dfname);
         err = rename_object(os, sfname, dfname);  //** Move the attribute directory
@@ -5323,20 +5449,21 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
         }
     }
 
-   if (dtype != 0) {  //** There was already something in the dest so need to clean up
-        if (err == 0) {  //** No errors so just remove the old entry
-            rm.os = os;
-            rm.creds = creds;
-            rm.src_path = dfname2;
-            osfile_remove_object_fn(&rm, id);
-        } else {  //** Move failed so undo things
-            osf_move_object(os, creds, dfname2, dest_path, id, 0);
-        }
+    if ((*stashed == 1) && (err != 0)) {  //** Move failed so put back what was in the dest
+        osf_move_object(os, creds, stash_path, dest_path, NULL, &sub_stashed, id, 0);
+        *stashed = 0;
     }
 
 fail:
     if (dolock == 1) {
         if (err == 0) {
+            if (*stashed) {  //** What was in the dest is now at the stash so its open FDs and locks go with it
+                _osf_update_fobj_path(os, osf->os_lock, drpath, trpath);
+                _osf_update_fobj_path(os, osf->os_lock_user, drpath, trpath);
+                _osf_update_open_fd_path(os, drpath, trpath);
+                _osf_update_open_fd_path(os, dest_path, stash_path);
+            }
+
             //** This just updates the table index which uses the RP
             _osf_update_fobj_path(os, osf->os_lock, srpath, drpath);
             _osf_update_fobj_path(os, osf->os_lock_user, srpath, drpath);
@@ -5351,8 +5478,16 @@ fail:
     }
 
     if (err == 0) {
-        char *etext1 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', srpath);
-        char *etext2 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', drpath);
+        char *etext1, *etext2;
+        if (swapped) {  //** The directory version logs its own stash move
+            etext1 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', drpath);
+            etext2 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', trpath);
+            notify_printf(osf->olog, 1, creds, "MOVE(%d, %s, %s)\n", dtype, etext1, etext2);
+            if (etext1) tbx_free(etext1);
+            if (etext2) tbx_free(etext2);
+        }
+        etext1 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', srpath);
+        etext2 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', drpath);
         notify_printf(osf->olog, 1, creds, "MOVE(%d, %s, %s)\n", ftype, etext1, etext2);
         if (etext1) tbx_free(etext1);
         if (etext2) tbx_free(etext2);
@@ -5360,7 +5495,10 @@ fail:
 
     if (!err) {
         status = gop_success_status;
-        if (osf->inode_ctx) osf_inode_ctx_move(os, creds, srpath, drpath, ftype);
+        if (osf->inode_ctx) {
+            if (swapped) osf_inode_ctx_move(os, creds, drpath, trpath, dtype);
+            osf_inode_ctx_move(os, creds, srpath, drpath, ftype);
+        }
     } else {
         status = gop_failure_status;
         status.error_code = rename_errno;
@@ -5376,8 +5514,67 @@ fail:
 gop_op_status_t osfile_move_object_fn(void *arg, int id)
 {
     osfile_mk_mv_rm_t *op = (osfile_mk_mv_rm_t *)arg;
+    osfile_mk_mv_rm_t rm;
+    gop_op_status_t status;
+    char stash[OS_PATH_MAX];
+    unsigned int ui;
+    int stashed;
 
-    return(osf_move_object(op->os, op->creds, op->src_path, op->dest_path, id, 1));
+    tbx_random_get_bytes(&ui, sizeof(ui));  //** Make the random name for what's in the dest if needed
+    snprintf(stash, OS_PATH_MAX, "%s_mv_%u", op->dest_path, ui);
+    status = osf_move_object(op->os, op->creds, op->src_path, op->dest_path, stash, &stashed, id, 1);
+
+    //** Remove what was replaced.  This has to wait until the move has released its locks since the remove takes them too.
+    if ((status.op_status == OP_STATE_SUCCESS) && (stashed == 1)) {
+        memset(&rm, 0, sizeof(rm));
+        rm.os = op->os;
+        rm.creds = op->creds;
+        rm.src_path = stash;
+        osfile_remove_object_fn(&rm, id);
+    }
+
+    return(status);
+}
+
+//***********************************************************************
+// osfile_replace_object_fn - Moves an object over another keeping the original at the stash
+//***********************************************************************
+
+gop_op_status_t osfile_replace_object_fn(void *arg, int id)
+{
+    osfile_mk_mv_rm_t *op = (osfile_mk_mv_rm_t *)arg;
+    gop_op_status_t status;
+    int stashed;
+
+    status = osf_move_object(op->os, op->creds, op->src_path, op->dest_path, op->stash_path, &stashed, id, 1);
+    if (status.op_status == OP_STATE_SUCCESS) status.error_code = stashed;
+
+    return(status);
+}
+
+//***********************************************************************
+// osfile_replace_object - Generates a replace object operation
+//***********************************************************************
+
+gop_op_generic_t *osfile_replace_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *stash_path)
+{
+    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
+    osfile_mk_mv_rm_t *op;
+
+    //** The stash has to be a different name than both
+    if ((strcmp(src_path, dest_path) == 0) || (strcmp(stash_path, dest_path) == 0) || (strcmp(stash_path, src_path) == 0)) {
+        return(gop_dummy(gop_failure_status));
+    }
+
+    tbx_type_malloc_clear(op, osfile_mk_mv_rm_t, 1);
+
+    op->os = os;
+    op->creds = creds;
+    op->src_path = tbx_stk_strdup(src_path);
+    op->dest_path = tbx_stk_strdup(dest_path);
+    op->stash_path = tbx_stk_strdup(stash_path);
+
+    return(gop_tp_op_new(osf->tpc, NULL, osfile_replace_object_fn, (void *)op, osfile_free_mk_mv_rm, 1));
 }
 
 //***********************************************************************
@@ -9068,6 +9265,7 @@ next:
     os->remove_regex_object = osfile_remove_regex_object;
     os->abort_remove_regex_object = osfile_abort_remove_regex_object;
     os->move_object = osfile_move_object;
+    os->replace_object = osfile_replace_object;
     os->symlink_object = osfile_symlink_object;
     os->hardlink_object = osfile_hardlink_object;
     os->create_object_iter = osfile_create_object_iter;

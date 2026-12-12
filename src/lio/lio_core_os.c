@@ -982,12 +982,45 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
             return(status);
         }
 
-        //** Now move it out of the way in case we fail
+        //** Make the name to keep what's in the dest at until we can remove it's data
         n = strlen(op->dest_path);
         tbx_type_malloc(dtmp, char, n + 100);
         dtmp[n+99] = '\0';
         tbx_random_get_bytes(&ui, sizeof(ui));  //** Make the random name
         snprintf(dtmp, n+100, "%s.mv-%u", op->dest_path, ui);
+
+        //** If the OS can do it then the source replaces the dest in one step so the dest name never goes missing
+        if (op->lc->os->replace_object) {
+            status = gop_sync_exec_status(os_replace_object(op->lc->os, op->creds, op->src_path, op->dest_path, dtmp));
+            if ((status.op_status == OP_STATE_FAILURE) && (status.error_code == EOPNOTSUPP)) {
+                //** It's not supported.  But if the answer was just lost it might have happened anyway
+                if ((lio_exists(op->lc, op->creds, op->src_path) == 0) && (lio_exists(op->lc, op->creds, dtmp) != 0)) {
+                    status.op_status = OP_STATE_SUCCESS; status.error_code = 1;
+                }
+            }
+            notify_printf(op->lc->notify, 1, op->creds, "LIO_MOVE_OBJECT_FN: replace -- old=%s new=%s stash=%s status=%d error_code=%d\n", op->src_path, op->dest_path, dtmp, status.op_status, status.error_code);
+            if ((status.op_status != OP_STATE_FAILURE) || (status.error_code != EOPNOTSUPP)) {
+                if (status.op_status == OP_STATE_SUCCESS) {
+                    if (op->lc->update_parent) {
+                        lio_update_parent(op->lc, op->creds, op->id, op->src_path);
+                        lio_update_parent(op->lc, op->creds, op->id, op->dest_path);
+                    }
+                    if (status.error_code == 1) {  //** Remove what was replaced along with it's data
+                        rm = *op; rm.src_path = dtmp;
+                        s2 = lio_remove_object_fn(&rm, id);
+                        if (s2.op_status != OP_STATE_SUCCESS) {  //** The rename worked so just report it
+                            log_printf(0, "ERROR: Failed to remove the replaced object! dtmp=%s dest_path=%s\n", dtmp, op->dest_path);
+                            notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_move_object_fn - Failed to remove the replaced object! dtmp=%s dest_path=%s\n", dtmp, op->dest_path);
+                        }
+                    }
+                    status.error_code = 0;
+                }
+                tbx_free(dtmp);
+                return(status);
+            }
+        }
+
+        //** Otherwise move it out of the way first in case we fail
         status = gop_sync_exec_status(os_move_object(op->lc->os, op->creds, op->dest_path, dtmp));
         notify_printf(op->lc->notify, 1, op->creds, "LIO_MOVE_OBJECT_FN: temp move -- interim=%s interim_new=%s  status=%d error_code=%d\n", op->dest_path, dtmp, status.op_status, status.error_code);
 
