@@ -163,14 +163,12 @@ it `lio_rw_test`.
 
 ## Known failures
 
-As of commit `594533ff` plus the uncommitted wrapper and `liblio` fixes through 2026-12-11 (stdio streams, `freopen`,
-`dup3`, `..` resolution, open error codes, modify times), with full `run_io.sh` and `run_links.sh` runs, on the dev2
-test setup.
+As of commit `dc1b68c2`, with full `run_io.sh` and `run_links.sh` runs, on the dev2 test setup. The `lkwx` `stress`
+failure (bug 26, a lock left held after a client gave up on an open) was fixed after that commit.
 
 | Where | What | Why |
 |---|---|---|
 | `run_links.sh open`: `fdops` on high-level FUSE | 28 wrong, all `unlink, rmdir` with `Stale file handle`: `fstat`, `fchmod`, times, xattrs and reopening through `/proc/self/fd` (14 for each size) | Stock libfuse: once the removed file's directory is removed too, the high-level API can't make a path for it, so a call the kernel sends without the file handle gets `ESTALE` before `lio_fuse` sees it. Reads, writes and `ftruncate` carry the handle and pass. Low-level FUSE passes |
-| `run_links.sh locks`: `lkwx` `stress` | Usually 1 wrong: a lock is still held at the end | Bug 26: the client gives up on an open after the same `max_wait` the server waits, so a lock granted at the deadline is never closed (`remote_client.c`, `osrc_open_object`) |
 | `run_io.sh append`: `appends 2` with `cache-direct` | `rc=124`, timed out, in both areas | Only slow: about 20 appends a second, since each one rereads and rewrites data on the depots. It passes with a longer limit |
 | `run_io.sh cache`: `trunc_test` | Old data reads back after a shrink and regrow | The deferred LUN regrow issue |
 | `lkwx.sh caseflock` (not in the regression runs) | 4 or 5 wrong, all in case 8: `readers behind the one that's closed` | By design over the network: the server's close waits for requests still in progress on the same handle (`os/remote_server.c:1428`), so the closed file's lock request runs to its timeout and the readers behind it time out. In-process (`osl.sh lkw caseflock`) it passes |
