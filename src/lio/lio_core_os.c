@@ -991,13 +991,9 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
 
         //** If the OS can do it then the source replaces the dest in one step so the dest name never goes missing
         if (op->lc->os->replace_object) {
+            //** EOPNOTSUPP means nothing was done so we can fall back to moves below.  Any other failure, like a
+            //** timeout, might still happen on the server, so moving things around now could undo it halfway.
             status = gop_sync_exec_status(os_replace_object(op->lc->os, op->creds, op->src_path, op->dest_path, dtmp));
-            if ((status.op_status == OP_STATE_FAILURE) && (status.error_code == EOPNOTSUPP)) {
-                //** It's not supported.  But if the answer was just lost it might have happened anyway
-                if ((lio_exists(op->lc, op->creds, op->src_path) == 0) && (lio_exists(op->lc, op->creds, dtmp) != 0)) {
-                    status.op_status = OP_STATE_SUCCESS; status.error_code = 1;
-                }
-            }
             notify_printf(op->lc->notify, 1, op->creds, "LIO_MOVE_OBJECT_FN: replace -- old=%s new=%s stash=%s status=%d error_code=%d\n", op->src_path, op->dest_path, dtmp, status.op_status, status.error_code);
             if ((status.op_status != OP_STATE_FAILURE) || (status.error_code != EOPNOTSUPP)) {
                 if (status.op_status == OP_STATE_SUCCESS) {

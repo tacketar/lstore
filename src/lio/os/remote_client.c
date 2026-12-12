@@ -1110,8 +1110,11 @@ gop_op_generic_t *osrc_move_object(lio_object_service_fn_t *os, lio_creds_t *cre
 
 //***********************************************************************
 // osrc_replace_object - Moves an object over another keeping the original at the stash.
-//    Servers without the command don't answer at all.  If that happens we stop
-//    using it for the life of the process and the caller falls back to moves.
+//    Servers without the command don't answer at all, so the first time we send a
+//    probe that changes nothing.  If it isn't answered we stop using replace for the
+//    life of the process and the caller falls back to moves.  We can't tell from the
+//    real request: when it times out we don't know if it happened, and falling back
+//    to moves while it might still happen on the server would make a mess of both.
 //***********************************************************************
 
 typedef struct {
@@ -1147,41 +1150,66 @@ gop_op_status_t osrc_response_replace(void *task_arg, int tid)
 }
 
 //***********************************************************************
+// osrc_replace_send - Sends a replace request and waits for the answer.
+//    op->got_response is set if the server answered at all.  Empty paths make it the probe.
+//***********************************************************************
 
-gop_op_status_t osrc_replace_object_fn(void *arg, int id)
+gop_op_status_t osrc_replace_send(osrc_replace_op_t *op, char *src_path, char *dest_path, char *stash_path)
 {
-    osrc_replace_op_t *op = (osrc_replace_op_t *)arg;
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)op->os->priv;
     mq_msg_t *msg;
     gop_op_generic_t *gop;
-    gop_op_status_t status;
+
+    tbx_atomic_set(op->got_response, 0);
 
     //** Form the message
     msg = gop_mq_make_exec_core_msg(osrc->remote_host, 1);
     gop_mq_msg_append_mem(msg, OSR_REPLACE_OBJECT_KEY, OSR_REPLACE_OBJECT_SIZE, MQF_MSG_KEEP_DATA);
     osrc_add_creds(op->os, op->creds, msg);
-    gop_mq_msg_append_mem(msg, op->src_path, strlen(op->src_path)+1, MQF_MSG_KEEP_DATA);
-    gop_mq_msg_append_mem(msg, op->dest_path, strlen(op->dest_path)+1, MQF_MSG_KEEP_DATA);
-    gop_mq_msg_append_mem(msg, op->stash_path, strlen(op->stash_path)+1, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, src_path, strlen(src_path)+1, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, dest_path, strlen(dest_path)+1, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, stash_path, strlen(stash_path)+1, MQF_MSG_KEEP_DATA);
     gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
 
-    OSRC_DEBUG_MQ_PRINTF(msg, "src=%s dest=%s stash=%s\n", op->src_path, op->dest_path, op->stash_path);
+    OSRC_DEBUG_MQ_PRINTF(msg, "src=%s dest=%s stash=%s\n", src_path, dest_path, stash_path);
 
     gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_replace, op, NULL, osrc->timeout);
-    tbx_monitor_obj_label(gop_mo(gop), "OS:REPLACE src_path=%s dest_path=%s stash_path=%s", op->src_path, op->dest_path, op->stash_path);
-    status = gop_sync_exec_status(gop);
+    tbx_monitor_obj_label(gop_mo(gop), "OS:REPLACE src_path=%s dest_path=%s stash_path=%s", src_path, dest_path, stash_path);
+    return(gop_sync_exec_status(gop));
+}
 
-    if (tbx_atomic_get(op->got_response) == 0) {  //** No answer.  Older servers just drop commands they don't know.
-        if (tbx_atomic_get(osrc->replace_object) == 1) {
-            tbx_atomic_set(osrc->replace_object, 0);
-            log_printf(0, "WARNING: No response to OS:REPLACE.  The server probably doesn't support it so we won't use it again. src=%s dest=%s\n", op->src_path, op->dest_path);
-            notify_printf(osrc->notify, 1, op->creds, "WARNING: osrc_replace_object -- No response from the server.  It probably doesn't support replace_object so we won't use it again. src=%s dest=%s\n", op->src_path, op->dest_path);
+//***********************************************************************
+
+gop_op_status_t osrc_replace_object_fn(void *arg, int id)
+{
+    osrc_replace_op_t *op = (osrc_replace_op_t *)arg;
+    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)op->os->priv;
+    gop_op_status_t status;
+    int answered;
+
+    if (tbx_atomic_get(osrc->replace_probed) == 0) {  //** Find out if the server supports it first
+        status = osrc_replace_send(op, "", "", "");
+        answered = tbx_atomic_get(op->got_response);
+        if ((answered == 0) || ((status.op_status == OP_STATE_FAILURE) && (status.error_code == EOPNOTSUPP))) {
+            if (tbx_atomic_get(osrc->replace_object) == 1) {
+                tbx_atomic_set(osrc->replace_object, 0);
+                if (answered == 0) {  //** Older servers just drop commands they don't know
+                    log_printf(0, "WARNING: No response to the OS:REPLACE probe.  The server probably doesn't support it so we won't use it again.\n");
+                    notify_printf(osrc->notify, 1, op->creds, "WARNING: osrc_replace_object -- No response to the probe.  The server probably doesn't support replace_object so we won't use it again.\n");
+                } else {
+                    log_printf(0, "WARNING: The server's object service doesn't support OS:REPLACE so we won't use it again.\n");
+                    notify_printf(osrc->notify, 1, op->creds, "WARNING: osrc_replace_object -- The server's object service doesn't support replace_object so we won't use it again.\n");
+                }
+            }
+            _op_set_status(status, OP_STATE_FAILURE, EOPNOTSUPP);  //** Nothing was done so the caller can use moves
+            return(status);
         }
-        status.op_status = OP_STATE_FAILURE;
-        status.error_code = EOPNOTSUPP;
+        tbx_atomic_set(osrc->replace_probed, 1);
     }
 
-    return(status);
+    //** The server supports it.  If this isn't answered we don't know if it happened, so like any other request
+    //** it's just a failure.  It's never EOPNOTSUPP, which tells the caller nothing was done.
+    return(osrc_replace_send(op, op->src_path, op->dest_path, op->stash_path));
 }
 
 //***********************************************************************

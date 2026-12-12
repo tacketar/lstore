@@ -1317,6 +1317,8 @@ void osrs_replace_object_cb(void *arg, gop_mq_task_t *task)
         status = bad_creds_status;
     } else if (osrs->os_child->replace_object == NULL) {
         _op_set_status(status, OP_STATE_FAILURE, EOPNOTSUPP);
+    } else if ((src_name == NULL) || (src_name[0] == 0)) {  //** It's the client's probe to see if we support it
+        status = gop_success_status;
     } else {
         gop = os_replace_object(osrs->os_child, creds, src_name, dest_name, stash_name);
         gop_waitall(gop);

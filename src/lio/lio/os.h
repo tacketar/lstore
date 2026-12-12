@@ -105,7 +105,8 @@ typedef gop_op_generic_t *(*lio_os_move_object_fn_t)(lio_object_service_fn_t *os
 //** Moves src_path to dest_path, replacing what's there.  What was at dest_path is kept at stash_path instead of being
 //** removed.  Anything but a directory is replaced in one step, so dest_path never goes missing for anyone looking it up.
 //** On success error_code is 1 if something was kept at stash_path and 0 if dest_path was empty.  A failure with
-//** EOPNOTSUPP means it can't be done here, so do it with move_object.
+//** EOPNOTSUPP means it can't be done here and nothing was changed, so do it with move_object.  Any other failure,
+//** like a timeout, may or may not have happened, so it shouldn't be redone with move_object.
 typedef gop_op_generic_t *(*lio_os_replace_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *stash_path);
 typedef gop_op_generic_t *(*lio_os_symlink_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *id);
 typedef gop_op_generic_t *(*lio_os_hardlink_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *id);
