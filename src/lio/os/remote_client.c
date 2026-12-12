@@ -2456,8 +2456,9 @@ gop_op_generic_t *osrc_open_object(lio_object_service_fn_t *os, lio_creds_t *cre
 
     OSRC_DEBUG_MQ_PRINTF(msg, "fname=%s\n", path);
 
-    //** Make the gop
-    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_open, arg, tbx_free, max_wait);
+    //** Make the gop.  The server gives up on the lock after max_wait, so we wait the normal timeout past that for its
+    //** answer.  If we gave up first, a lock the server grants at the deadline would stay held until this process exits.
+    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_open, arg, tbx_free, max_wait + osrc->timeout);
     gop_set_private(gop, arg);
 
     tbx_monitor_obj_label(gop_mo(gop), "OS:OPEN path=%s", path);
