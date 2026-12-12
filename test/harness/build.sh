@@ -17,8 +17,8 @@ RPATH="$HT_LIO_BIN:$HT_BUILD/src/ibp:$HT_BUILD/src/gop:$HT_BUILD/src/toolbox"
 CFLAGS="-O0 -g -std=c11 -D_REENTRANT -D_GNU_SOURCE -Wall -Wno-unused-parameter -Wno-misleading-indentation -Wno-unused-variable -Wno-unused-but-set-variable $SAN"
 
 #** Programs for the LD_PRELOAD wrapper that are built without -D_FILE_OFFSET_BITS=64, as they always have been.  With
-#** it they call lseek64(), preadv64() and pwritev64(), which the wrapper doesn't have yet, so those calls skip it and
-#** the tests fail.  To test those calls:  EXTRA=-D_FILE_OFFSET_BITS=64 ./build.sh posix_test wrap_test rdt
+#** it they call lseek64(), preadv64() and pwritev64() instead, which the wrapper also handles.  To test those calls:
+#** EXTRA=-D_FILE_OFFSET_BITS=64 ./build.sh posix_test wrap_test rdt
 PLAIN=" posix_test wrap_test rdt "
 
 names=("$@"); [ ${#names[@]} -eq 0 ] && names=($(cd "$HT_HOME/c" && ls *.c | sed 's/\.c$//'))

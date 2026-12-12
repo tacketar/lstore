@@ -2,8 +2,8 @@
 #** Files opened through symlinked directories, using the LD_PRELOAD wrapper.  Makes <area>/sdw_<tag> with
 #** p/d, pl -> p, dl -> p/d and ll -> dl, runs sdw_test on it through the wrapper, and removes it.
 #** usage: sdw.sh normal|encrypted      WRAP_HINT is passed to the wrapper.  LINES_MAX=n limits the lines shown
-#** The rename cases fail with the default wrapper prefix (bug 8: the wrapper's rename() doesn't strip it).  Add a
-#** mount entry for the top directory to avoid it, as run_links.sh does:  WRAP_HINT="--fs /lio/lfs/alan:/alan"
+#** It passes with the default wrapper prefix or with a mount entry for the top directory, which is what run_links.sh
+#** uses:  WRAP_HINT="--fs /lio/lfs/alan:/alan"
 . "$(dirname "$0")/env.sh"
 
 [ $# -ge 1 ] || { echo "usage: sdw.sh normal|encrypted"; exit 1; }

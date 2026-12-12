@@ -94,9 +94,8 @@ built with it. `EXTRA=flags` adds compiler flags. Build LStore first. Rebuild th
 you don't need to after rebuilding LStore, since they use the build's shared libraries.
 
 `posix_test`, `wrap_test` and `rdt` are built without `-D_FILE_OFFSET_BITS=64`, the way they were when their
-results were first recorded. With it they call `lseek64()`, `preadv64()` and `pwritev64()`, which the wrapper doesn't
-have yet, so those calls skip the wrapper and the tests fail. To test those calls, rebuild them with
-`EXTRA=-D_FILE_OFFSET_BITS=64`.
+results were first recorded. With it they call `lseek64()`, `preadv64()` and `pwritev64()` instead, which the wrapper
+also handles, and they pass both ways. To test those calls, rebuild them with `EXTRA=-D_FILE_OFFSET_BITS=64`.
 
 Some programs include LIO's internal headers (`lio.h`, `os/file.h`, `cache.h`) to look at internal state, so they
 may need updating when those structures change.
@@ -164,7 +163,9 @@ it `lio_rw_test`.
 
 ## Known failures
 
-As of commit `d8306260` plus the fixes for bugs 3, 18, 20, 21, 22, 25, 27 and 31 (2026-12-10), on the dev2 test setup.
+As of commit `594533ff` plus the uncommitted wrapper and `liblio` fixes through 2026-12-11 (stdio streams, `freopen`,
+`dup3`, `..` resolution, open error codes, modify times), with full `run_io.sh` and `run_links.sh` runs, on the dev2
+test setup.
 
 | Where | What | Why |
 |---|---|---|
@@ -174,7 +175,6 @@ As of commit `d8306260` plus the fixes for bugs 3, 18, 20, 21, 22, 25, 27 and 31
 | `run_io.sh cache`: `trunc_test` | Old data reads back after a shrink and regrow | The deferred LUN regrow issue |
 | `lkwx.sh caseflock` (not in the regression runs) | 4 or 5 wrong, all in case 8: `readers behind the one that's closed` | By design over the network: the server's close waits for requests still in progress on the same handle (`os/remote_server.c:1428`), so the closed file's lock request runs to its timeout and the readers behind it time out. In-process (`osl.sh lkw caseflock`) it passes |
 | `fuse_posix.sh other` (not in the regression runs) | 2 wrong: `link, unlink` gives `ENOENT` | Bug 23: the server's inode lookup fails for a hard-linked file once its first name is removed |
-| `sdw.sh` without an extra wrapper mount entry (not in the regression runs) | The rename cases fail (`rename/unlink`, then `WRITES LOST`) | Bug 8: the wrapper's `rename()` doesn't strip the prefix (`lio_stdio_wrapper.c:669`). `run_links.sh` adds the entry |
 
 ## Comparing libraries
 
