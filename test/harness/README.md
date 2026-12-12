@@ -237,8 +237,8 @@ Each script's header has its usage. These are the programs.
 | `sd`, `sd0`, `sd1` | Files opened through symlinked directories (all, even, odd cases) |
 | `so` | Opening, writing and closing through a link while the directory it points to is renamed back and forth |
 | `sv` | Switching what a link points to while other threads use it. An open should never fail |
-| `sx` | One process switches what a link points to while another opens it. `hl_test.sh` runs the two halves, `sx1` (the switcher) and `sx0` (the opener), at the same time; either alone tests nothing. About 7% of the opens fail while the link is being replaced. That's counted, not treated as wrong, and isn't explained yet |
-| `sxl` | `sx` with an opener that uses the LIO API (`sx2`) instead of the FS layer. The API follows the link itself, so this is the one that can end up opening the link instead of what it points to, which shares the segment with the real file's handle and crashes. Both openers check for that. About 5% of the opens fail, as in `sx` |
+| `sx` | One process switches what a link points to while another opens it. `hl_test.sh` runs the two halves, `sx1` (the switcher) and `sx0` (the opener), at the same time; either alone tests nothing. Every open has to work: the server replaces the link in one step, so its name never goes missing |
+| `sxl` | `sx` with an opener that uses the LIO API (`sx2`) instead of the FS layer. The API follows the link itself, so this is the one that can end up opening the link instead of what it points to, which shares the segment with the real file's handle and crashes. Both openers check for that. Every open has to work, as in `sx` |
 | `rl` | Links moved, replaced and removed while the file they lead to is open |
 | `rx` | Every kind of object renamed over every other kind |
 | `tm` | How long things take (no pass or fail) |

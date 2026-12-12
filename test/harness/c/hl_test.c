@@ -601,6 +601,7 @@ static void sxtest(int who)
     if (!sw) for (i=0; i<8; i++) pthread_create(&th[i], NULL, (who == 2) ? lworker : uworker, (void *)i);
     for (end = apr_time_now() + apr_time_from_sec(sw ? 30 : 25); apr_time_now() < end; ) { if (!sw) { usleep(100000); continue; } usleep(10000); ln(1, zp(ZP, c ? "/d/f" : "/e/f"), NL); r = lio_fs_rename(fs, NULL, NL, FL); check(r == 0, "switch=%d", r); c = !c; zc[2]++; }
     zstop = 1; if (!sw) for (i=0; i<8; i++) pthread_join(th[i], NULL); printf("  opens=%ld failed opens=%ld switches=%ld\n", zc[0], zc[1], zc[2]); if (sw) zclean();
+    if (!sw) check(zc[1] == 0, "%ld opens failed while the link was replaced.  The name should never go missing", zc[1]);
 }
 #include <sys/file.h>
 //** --- Links moved, replaced, and removed while the file they lead to is open     P/d/f is the file   DL->P/d   FL->P/d/f   NL,DM are extra links
