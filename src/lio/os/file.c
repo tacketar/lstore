@@ -4628,7 +4628,6 @@ gop_op_status_t osfile_create_object_fn(void *arg, int id)
                 notify_printf(osf->olog, 1, op->creds, "ERROR: CREATE(%d, %s, %s) -- mknod failed fname=%s\n", op->type, etext1, etext2, fname);
                 goto failure;
             }
-            tbx_io_close(err);
         } else {
             fd = tbx_io_open(fname, O_EXCL|O_CREAT|O_WRONLY|O_TRUNC, S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH);
             if (fd == -1) {
@@ -5442,7 +5441,7 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
 
     log_printf(15, "sfname=%s dfname=%s err=%d\n", sfname, dfname, err);
 
-    if ((ftype & (OS_OBJECT_FILE_FLAG|OS_OBJECT_SYMLINK_FLAG)) && (err==0)) { //** File move
+    if ((ftype & OSF_ATTR_DIR_TYPES) && (err==0)) { //** File, symlink, FIFO or socket move
         //** Also need to move the attributes entry
         osf_attr_fname(sfname, sfname);
         osf_attr_fname(dfname, dfname);
@@ -7618,7 +7617,7 @@ int osfile_fsck_object_check(lio_object_service_fn_t *os, lio_creds_t *creds, ch
     int err;
 
     log_printf(15, "mode=%d ftype=%d fname=%s\n", resolution, ftype, fname);
-    if (ftype & (OS_OBJECT_FILE_FLAG|OS_OBJECT_SYMLINK_FLAG)) {
+    if (ftype & (OS_OBJECT_ANYFILE_FLAG|OS_OBJECT_SYMLINK_FLAG)) {
         err = osf_fsck_check_file(os, creds, fname, resolution);
     } else {
         err = osf_fsck_check_dir(os, creds, fname, resolution);
@@ -7675,7 +7674,7 @@ int osfile_next_fsck(lio_object_service_fn_t *os, os_fsck_iter_t *oit, char **ba
     int err;
 
     while ((atype = osf_next_fsck(oit, &fname)) != 0) {
-        if (atype & (OS_OBJECT_FILE_FLAG|OS_OBJECT_SYMLINK_FLAG)) {   //** File object
+        if (atype & (OS_OBJECT_ANYFILE_FLAG|OS_OBJECT_SYMLINK_FLAG)) {   //** File, FIFO, socket or symlink object
             err = osf_fsck_check_file(it->os, it->creds, fname, OS_FSCK_MANUAL);
             it->n_objects_processed_file++;
             if (err) it->n_objects_bad_file++;
