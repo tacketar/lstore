@@ -5,8 +5,8 @@
 #**   cache     hl_test rx and rl with the attribute cache
 #**   wrapper   symlinked directories through the LD_PRELOAD wrapper, with an extra --fs mount entry
 #**   symdirs   hl_test's symlinked directory modes, plain, with the attribute cache, and with lock mode 2
-#**   hl        every other hl_test mode in both areas (fifo with FIFOs turned on), then with the attribute cache, then
-#**             with lock mode 2
+#**   hl        every other hl_test mode in both areas (fifo with FIFOs and sockets turned on), then with the attribute
+#**             cache, then with lock mode 2
 #**   symlinks  sym_test share and fs in both areas, psym.sh, cpself.sh, osrm.sh
 #**   open      open files after they're renamed or removed (fdops on both APIs, fdrace on low-level)
 #**   locks     lock waits and timeouts against the server (lkwx), and copying attributes between open files (oscopy.sh)
@@ -17,7 +17,7 @@ H=$HT_HOME
 
 TC="--ini-hint-replace lio/os=os_timecache --ini-hint-add os_timecache/type=os_timecache --ini-hint-add os_timecache/os_child=os_remote_client --ini-hint-add os_timecache/entry_timeout=60 --ini-hint-add os_timecache/cleanup_interval=120"
 L2="--ini-hint-add lfs/enable_internal_lock_mode=2 --ini-hint-add lfs/internal_locks_max_wait=15"
-FIFO="--ini-hint-add lfs/enable_fifo=1"   #** FIFOs are off by default in the FS layer
+FIFO="--ini-hint-add lfs/enable_fifo=1 --ini-hint-add lfs/enable_socket=1"   #** FIFOs and sockets are off by default in the FS layer
 TOP=/$(echo "$HT_NORMAL" | cut -d/ -f2)
 export LINES_MAX=6
 

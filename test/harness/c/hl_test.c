@@ -230,6 +230,32 @@ static void fifotest()
     cleanup();
 }
 
+//** --- FIFOs and sockets renamed to an unused name keep their attributes and free the old name, and both fscks find
+//** nothing wrong with them.  Needs lfs/enable_fifo and lfs/enable_socket
+static int tagof(const char *p, char *v, int n) { memset(v, 0, n); return(lio_fs_getxattr(fs, NULL, p, "user.tag", v, n-1)); }
+static void spectest()
+{
+    const char *kind[] = { "fifo", "socket", "file" }; mode_t mode[] = { S_IFIFO|0600, S_IFSOCK|0600, S_IFREG|0600 }; int otype[] = { OS_OBJECT_FIFO_FLAG, OS_OBJECT_SOCKET_FLAG, OS_OBJECT_FILE_FLAG };
+    int k, n, err; char v[64], a[4200], x[4200], p[3][4200], *fname; os_fsck_iter_t *oit; lio_fsck_iter_t *lit; ex_off_t seen;
+    rm(SD); err = lio_fs_object_create(fs, NULL, SD, S_IFDIR|0700, 0); check(err == 0, "mkdir %s err=%d", SD, err);   //** Its own directory so what fifotest left can't get in the way
+    for (k=0; k<2; k++) {
+        snprintf(a, sizeof(a), "%s/%s_a", SD, kind[k]); snprintf(x, sizeof(x), "%s/%s_x", SD, kind[k]);
+        err = lio_fs_object_create(fs, NULL, a, mode[k], 0); check(err == 0, "%s: create err=%d", kind[k], err); check(ex(a) & otype[k], "%s: type is %d", kind[k], ex(a));
+        err = lio_fs_setxattr(fs, NULL, a, "user.tag", kind[k], strlen(kind[k]), 0); check(err == 0, "%s: setxattr err=%d", kind[k], err);
+        err = lio_fs_rename(fs, NULL, a, x); check(err == 0, "%s: rename to an unused name err=%d", kind[k], err);
+        n = tagof(x, v, sizeof(v)); check((n == (int)strlen(kind[k])) && !strcmp(v, kind[k]), "%s renamed: attribute lost (n=%d '%s')", kind[k], n, v);
+        err = lio_fs_object_create(fs, NULL, a, S_IFREG|0600, 0); check(err == 0, "%s renamed: new file at the old name err=%d", kind[k], err);
+        n = tagof(a, v, sizeof(v)); check(n <= 0, "%s renamed: new file at the old name has the old attribute (n=%d '%s')", kind[k], n, v);
+        rm(a); rm(x); check(!ex(a) && !ex(x), "%s: removing both names", kind[k]);
+    }
+    for (k=0; k<3; k++) { snprintf(p[k], sizeof(p[k]), "%s/%s", SD, kind[k]); err = lio_fs_object_create(fs, NULL, p[k], mode[k], 0); check(err == 0, "fsck: %s create err=%d", kind[k], err); lio_fs_setxattr(fs, NULL, p[k], "user.tag", kind[k], strlen(kind[k]), 0); }
+    oit = os_create_fsck_iter(lc->os, t.creds, SD, OS_FSCK_MANUAL); check(oit != NULL, "os fsck: no iterator");
+    if (oit) { while ((err = os_next_fsck(lc->os, oit, &fname, &n)) != OS_FSCK_FINISHED) { check(0, "os fsck: err=%d type=%d %s", err, n, fname ? fname : "?"); if (fname) tbx_free(fname); if (err == OS_FSCK_ERROR) break; } os_destroy_fsck_iter(lc->os, oit); }
+    lit = lio_create_fsck_iter(lc, t.creds, SD, LIO_FSCK_MANUAL, NULL, LIO_FSCK_MANUAL); check(lit != NULL, "lio fsck: no iterator");
+    if (lit) { while ((err = lio_next_fsck(lc, lit, &fname, &n)) != LIO_FSCK_FINISHED) { check(0, "lio fsck: err=%d type=%d %s", err, n, fname ? fname : "?"); if (fname) tbx_free(fname); } seen = lio_fsck_visited_count(lc, lit); check(seen == 4, "lio fsck: looked at " XOT " objects instead of 4", seen); lio_destroy_fsck_iter(lc, lit); }
+    for (k=0; k<3; k++) rm(p[k]); rm(SD); check(!ex(SD), "%s is still there", SD);
+}
+
 //** --- Renames with the files open
 static void rntest()
 {
@@ -665,7 +691,7 @@ int main(int argc, char **argv)
     sprintf(A, "%s.a", t.path); sprintf(H, "%s.h", t.path); sprintf(H2, "%s.h2", t.path); sprintf(L, "%s.l", t.path); sprintf(C, "%s.c", t.path); sprintf(X, "%s.x", t.path); sprintf(SD, "%s.sd", t.path); sprintf(SL, "%s.sd/l", t.path); sprintf(SG, "%s.sd/*", t.path);
     setvbuf(stdout, NULL, _IOLBF, 0); signal(SIGALRM, hung); alarm(550);
     fs = lio_fs_create(lio_gc->ifd, "lfs", lio_gc, getuid(), getgid());
-    if (!strcmp(m, "rx")) rxtest(); else if (!strcmp(m, "rl")) rltest(); else if (!strcmp(m, "sx0")) sxtest(0); else if (!strcmp(m, "sx1")) sxtest(1); else if (!strcmp(m, "sx2")) sxtest(2); else if (!strcmp(m, "sd")) sdtest(-1); else if (!strcmp(m, "sd0")) sdtest(0); else if (!strcmp(m, "sd1")) sdtest(1); else if (!strcmp(m, "so")) sotest(40); else if (!strcmp(m, "sv")) svtest(30); else if (!strcmp(m, "tm")) tmtest(); else if (!strcmp(m, "rm")) { rmtest(5000); rmtest(3*MI+12345); } else if (!strcmp(m, "free")) freetest(); else if (!strcmp(m, "open")) opentest(0); else if (!strcmp(m, "open2")) opentest(1); else if (!strcmp(m, "stat")) statest(); else if (!strcmp(m, "dbg")) dbg(); else if (!strcmp(m, "names")) nametest(); else if (!strcmp(m, "alias")) aliastest(); else if (!strcmp(m, "fifo")) fifotest(); else if (!strcmp(m, "rename")) rntest(); else if (!strcmp(m, "ro")) rotest(); else if (!strcmp(m, "rf")) rftest(); else if (!strcmp(m, "rd")) rdtest(); else if (!strcmp(m, "dd")) { dntest(); ddtest(); } else if (!strcmp(m, "cr")) crtest(); else if (!strcmp(m, "busy")) btest(); else if (!strcmp(m, "hc")) hctest(); else if (!strcmp(m, "hot")) hottest(); else if (!strcmp(m, "sl")) sltest(); else if (!strcmp(m, "dstress")) dstress(40); else if (!strcmp(m, "rstress")) rstress((argc > 3) ? atoi(argv[3]) : 25); else if (!strcmp(m, "rone")) { rone = 1; rstress(25); } else if (!strcmp(m, "ostress")) ostress(40); else if (!strcmp(m, "nstress")) { nstress((argc > 3) ? atoi(argv[3]) : 20, 600*1024); nstress((argc > 3) ? atoi(argv[3]) : 20, 4*MI); }
+    if (!strcmp(m, "rx")) rxtest(); else if (!strcmp(m, "rl")) rltest(); else if (!strcmp(m, "sx0")) sxtest(0); else if (!strcmp(m, "sx1")) sxtest(1); else if (!strcmp(m, "sx2")) sxtest(2); else if (!strcmp(m, "sd")) sdtest(-1); else if (!strcmp(m, "sd0")) sdtest(0); else if (!strcmp(m, "sd1")) sdtest(1); else if (!strcmp(m, "so")) sotest(40); else if (!strcmp(m, "sv")) svtest(30); else if (!strcmp(m, "tm")) tmtest(); else if (!strcmp(m, "rm")) { rmtest(5000); rmtest(3*MI+12345); } else if (!strcmp(m, "free")) freetest(); else if (!strcmp(m, "open")) opentest(0); else if (!strcmp(m, "open2")) opentest(1); else if (!strcmp(m, "stat")) statest(); else if (!strcmp(m, "dbg")) dbg(); else if (!strcmp(m, "names")) nametest(); else if (!strcmp(m, "alias")) aliastest(); else if (!strcmp(m, "fifo")) { fifotest(); spectest(); } else if (!strcmp(m, "rename")) rntest(); else if (!strcmp(m, "ro")) rotest(); else if (!strcmp(m, "rf")) rftest(); else if (!strcmp(m, "rd")) rdtest(); else if (!strcmp(m, "dd")) { dntest(); ddtest(); } else if (!strcmp(m, "cr")) crtest(); else if (!strcmp(m, "busy")) btest(); else if (!strcmp(m, "hc")) hctest(); else if (!strcmp(m, "hot")) hottest(); else if (!strcmp(m, "sl")) sltest(); else if (!strcmp(m, "dstress")) dstress(40); else if (!strcmp(m, "rstress")) rstress((argc > 3) ? atoi(argv[3]) : 25); else if (!strcmp(m, "rone")) { rone = 1; rstress(25); } else if (!strcmp(m, "ostress")) ostress(40); else if (!strcmp(m, "nstress")) { nstress((argc > 3) ? atoi(argv[3]) : 20, 600*1024); nstress((argc > 3) ? atoi(argv[3]) : 20, 4*MI); }
     { int l = lfsleft(); if (l) check(0, "%d left in /.lfs", l); } printf("RESULT %s: %s (%d wrong of %d)\n", m, nfail ? "FAIL" : "PASS", nfail, nchecks); fflush(stdout);
     if (fs) lio_fs_destroy(fs);
     lio_path_release(&t); lio_shutdown(); return(0);
