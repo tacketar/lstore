@@ -23,8 +23,8 @@ AddressSanitizer error, since LStore is normally built with `ENABLE_ASAN` for te
 cd test/harness
 ./build.sh                  # Builds the C programs into build/harness/bin
 ./server.sh start           # Only if you're testing server changes and the port is free.  See "The server"
-HT_SERVER_LOG=$PWD/../../build/harness/out/lio_server.out ./run_links.sh    # About 1 hour 50 minutes
-./run_io.sh                 # About 1 hour 5 minutes
+HT_SERVER_LOG=$PWD/../../build/harness/out/lio_server.out ./run_links.sh    # About 1 hour 40 minutes
+./run_io.sh                 # About 1 hour
 ./clean.sh                  # Only needed if something crashed or was interrupted
 ./server.sh stop
 ```
@@ -133,7 +133,7 @@ overwrites `fuse_<name>.out`.
 Both take sections as arguments (`./run_links.sh hl locks`) and run all of them by default. Each section prints a
 `===` heading and then one line per test. Look for `FAIL`, `WRONG`, a non-zero `rc=`, `Sanitizer` and `left behind`.
 
-**`run_links.sh`**: links, symlinks, renames, open files and locks, about 1 hour 50 minutes.
+**`run_links.sh`**: links, symlinks, renames, open files and locks, about 1 hour 40 minutes.
 
 | Section | What runs |
 |---|---|
@@ -146,8 +146,8 @@ Both take sections as arguments (`./run_links.sh hl locks`) and run all of them 
 | `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level |
 | `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server, `oscopy.sh` in-process and in both areas |
 
-**`run_io.sh`**: reads, writes, truncates, appends, copies, the cache and the wrapper, about 1 hour 5 minutes, half of
-it `lio_rw_test`.
+**`run_io.sh`**: reads, writes, truncates, appends, copies, the cache and the wrapper, about 1 hour, 11
+minutes of it `lio_rw_test`.
 
 | Section | What runs |
 |---|---|
@@ -163,8 +163,8 @@ it `lio_rw_test`.
 
 ## Known failures
 
-As of commit `dc1b68c2`, with full `run_io.sh` and `run_links.sh` runs, on the dev2 test setup. The `lkwx` `stress`
-failure (bug 26, a lock left held after a client gave up on an open) was fixed after that commit.
+As of commit `0a9d8b7f`, with full `run_io.sh` and `run_links.sh` runs, on the dev2 test setup. Neither the server
+nor any client printed a sanitizer error.
 
 | Where | What | Why |
 |---|---|---|
