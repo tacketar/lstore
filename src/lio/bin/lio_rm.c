@@ -98,7 +98,10 @@ int main(int argc, char **argv)
 
     if (rg_mode == 1) {  //** Got an explicit R/G path set
         err = gop_sync_exec(lio_remove_regex_gop(tuple.lc, tuple.creds, rp_single, ro_single, obj_types, recurse_depth, lio_parallel_task_count));
-        if (err != OP_STATE_SUCCESS) info_printf(lio_ifd, 0, "Error occured with remove\n");
+        if (err != OP_STATE_SUCCESS) {
+            info_printf(lio_ifd, 0, "Error occured with remove\n");
+            return_code = EIO;
+        }
 
         if (rp_single != NULL) lio_os_regex_table_destroy(rp_single);
         if (ro_single != NULL) lio_os_regex_table_destroy(ro_single);
@@ -138,6 +141,8 @@ int main(int argc, char **argv)
         rpath[i] = lio_os_path_glob2regex(flist[i].path);
         if (!rpath[i]) {  //** Got a bad path
            info_printf(lio_ifd, 0, "ERROR: processing path=%s\n", flist[i].path);
+           return_code = EINVAL;
+           tbx_free(path);
            lio_path_release(&(flist[i]));
            continue;
         }
@@ -166,7 +171,10 @@ int main(int argc, char **argv)
     while ((gop = opque_waitany(q)) != NULL) {
         i = gop_get_myid(gop);
         status = gop_get_status(gop);
-        if (status.op_status != OP_STATE_SUCCESS) info_printf(lio_ifd, 0, "ERROR with %s\n", path_list[i]);
+        if (status.op_status != OP_STATE_SUCCESS) {
+            info_printf(lio_ifd, 0, "ERROR with %s\n", path_list[i]);
+            return_code = EIO;
+        }
         lio_path_release(&(flist[i]));
         lio_os_regex_table_destroy(rpath[i]);
         tbx_free(path_list[i]);
