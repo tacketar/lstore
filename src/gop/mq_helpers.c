@@ -48,10 +48,7 @@ int mq_id_bytes(char *host, int len)
     if (host == NULL) return(0);
 
     i = 0;
-    do {
-        if (host[i] == '|') break;
-        i++;
-    } while (i<len);
+    while ((i < len) && (host[i] != '|')) i++;
 
    return(i);
 }

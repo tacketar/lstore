@@ -524,13 +524,20 @@ void *mqt_exec(apr_thread_t *th, void *arg)
     gop_mq_msg_next(task->msg);     //** Version
     gop_mq_msg_next(task->msg);     //** MQ command
     f = gop_mq_msg_next(task->msg);     //** Skip the ID
-    gop_mq_get_frame(f, &key, &n);
-    log_printf(3, "execing sid=%s\n", gop_mq_id2str(key, n, b64, sizeof(b64)));
-    f = gop_mq_msg_next(task->msg); //** and get the user command
-    gop_mq_get_frame(f, &key, &n);
+    if (f) {
+        gop_mq_get_frame(f, &key, &n);
+        log_printf(3, "execing sid=%s\n", gop_mq_id2str(key, n, b64, sizeof(b64)));
+        f = gop_mq_msg_next(task->msg); //** and get the user command
+    }
 
-    //** Lookup and see if the envelope command is supported.
-    gop_mq_command_exec(p->command_table, task, key, n);
+    if (f) {
+        //** Lookup and see if the envelope command is supported.
+        gop_mq_get_frame(f, &key, &n);
+        gop_mq_command_exec(p->command_table, task, key, n);
+    } else {  //** Missing the ID or command so nothing to run
+        log_printf(0, "ERROR: EXEC message is too short! frames=%d\n", tbx_stack_count(task->msg));
+        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQT_EXEC: ERROR: EXEC message is too short! frames=%d\n", tbx_stack_count(task->msg));
+    }
 
     mq_task_destroy(task);
 
@@ -563,6 +570,11 @@ void *mqtp_success(apr_thread_t *th, void *arg)
 void *mqtp_failure(apr_thread_t *th, void *arg)
 {
     gop_mq_task_t *task = (gop_mq_task_t *)arg;
+
+    if (task->gop == NULL) {  //** No GOP, like a server response, so nothing to mark.  Just free it.
+        mq_task_destroy(task);
+        return(NULL);
+    }
 
     gop_mark_completed(task->gop, gop_failure_status);
 
@@ -834,7 +846,7 @@ int mqc_ping(gop_mq_conn_t *c, mq_msg_t *msg)
             char host[1024];
             int size;
             gop_mq_get_frame(flast, (void **)&hptr, &size);
-            if (size >= (long int)sizeof(host)) size = sizeof(host);
+            if (size >= (long int)sizeof(host)) size = sizeof(host) - 1;
             memcpy(host, hptr, size);
             host[size] = '\0';
             tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_CONN_HEARTBEAT: mq_count=" LU " PING-PONG-RESPONSE host=%s\n", c->counter, host);
@@ -874,6 +886,12 @@ void mqc_pong(gop_mq_conn_t *c, mq_msg_t *msg)
 
     f = gop_mq_msg_next(msg);  //** This should be the ID which is actually the entry
     gop_mq_get_frame(f, &ptr, &size);
+    if (size != sizeof(uint64_t)) {  //** Can't be one of ours
+        log_printf(0, "ERROR: PONG ID is the wrong size! size=%d\n", size);
+        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_CONN_HEARTBEAT: mq_count=" LU " ERROR PONG ID is the wrong size! size=%d\n", c->counter, size);
+        gop_mq_msg_destroy(msg);
+        return;
+    }
 
     //** Validate the entry
     entry = apr_hash_get(c->heartbeat_lut, ptr, sizeof(uint64_t));
@@ -1147,6 +1165,25 @@ next:
 }
 
 //**************************************************************
+// mq_msg_too_short - Drops an incoming message with fewer than need
+//    frames so the handlers never read past its end.
+//    Returns 1 if it was dropped and 0 otherwise.
+//**************************************************************
+
+static int mq_msg_too_short(mq_msg_t *msg, int need, const char *what)
+{
+    char mbuf[4096];
+    int mlen;
+
+    if (tbx_stack_count(msg) >= need) return(0);
+
+    log_printf(0, "ERROR: %s message is too short! frames=%d need=%d\n", what, tbx_stack_count(msg), need);
+    if (tbx_notify_handle) { mlen = sizeof(mbuf); tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQC_INCOMING: ERROR: %s message is too short! need=%d %s\n", what, need, gop_mq_msg_dump(msg, mbuf, &mlen)); }
+    gop_mq_msg_destroy(msg);
+    return(1);
+}
+
+//**************************************************************
 // mqc_process_incoming - Processes an incoming task
 //**************************************************************
 
@@ -1180,16 +1217,16 @@ int mqc_process_incoming(gop_mq_conn_t *c, int *nproc)
         count++;
         log_printf(5, "Got a message count=%d\n", count);
 
+        //** Every message has at least the empty, version, and command frames
+        if (mq_msg_too_short(msg, 3, "Incoming")) goto skip;
+
         //** verify we have an empty frame
         f = gop_mq_msg_first(msg);
         gop_mq_get_frame(f, (void **)&data, &size);
-        if (size != 0) {
-            log_printf(0, "ERROR: Missing empty frame!\n");
-            if (tbx_notify_handle) { mlen = sizeof(mbuf); tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQC_INCOMING: ERROR: Missing empty frame! %s\n", gop_mq_msg_dump(msg, mbuf, &mlen)); }
-
-            task = gop_mq_task_new(c->pc->mqc, msg, NULL, c->pc, -1);
-            tbx_atomic_inc(c->pc->running);
-            mqt_exec(NULL, task);
+        if (size != 0) {  //** Every frame after this is off by one so running it would use the wrong ID and command.  Drop it.
+            log_printf(0, "ERROR: Missing empty frame!  Dropping\n");
+            if (tbx_notify_handle) { mlen = sizeof(mbuf); tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQC_INCOMING: ERROR: Missing empty frame! Dropping! %s\n", gop_mq_msg_dump(msg, mbuf, &mlen)); }
+            gop_mq_msg_destroy(msg);
             goto skip;
         }
 
@@ -1207,6 +1244,7 @@ int mqc_process_incoming(gop_mq_conn_t *c, int *nproc)
         f = gop_mq_msg_next(msg);
         gop_mq_get_frame(f, (void **)&data, &size);
         if (mq_data_compare(MQF_PING_KEY, MQF_PING_SIZE, data, size) == 0) {
+            if (mq_msg_too_short(msg, 4, "PING")) goto skip;
             log_printf(15, "Processing MQF_PING_KEY\n");
             tbx_log_flush();
             c->stats.incoming[MQS_PING_INDEX]++;
@@ -1215,6 +1253,7 @@ int mqc_process_incoming(gop_mq_conn_t *c, int *nproc)
             mqc_ping(c, msg);
             MQ_DEBUG(dt_ping += (apr_time_now() - dts); nping++;)
         } else if (mq_data_compare(MQF_PONG_KEY, MQF_PONG_SIZE, data, size) == 0) {
+            if (mq_msg_too_short(msg, 4, "PONG")) goto skip;
             log_printf(15, "Processing MQF_PONG_KEY\n");
             tbx_log_flush();
             c->stats.incoming[MQS_PONG_INDEX]++;
@@ -1223,6 +1262,7 @@ int mqc_process_incoming(gop_mq_conn_t *c, int *nproc)
             mqc_pong(c, msg);
             MQ_DEBUG(dt_pong += (apr_time_now() - dts); npong++;)
         } else if (mq_data_compare(MQF_TRACKADDRESS_KEY, MQF_TRACKADDRESS_SIZE, data, size) == 0) {
+            if (mq_msg_too_short(msg, 4, "TRACKADDRESS")) goto skip;
             log_printf(15, "Processing MQF_TRACKADDRESS_KEY\n");
             tbx_log_flush();
             c->stats.incoming[MQS_TRACKADDRESS_INDEX]++;
@@ -1232,6 +1272,7 @@ if (tbx_notify_handle) { tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQC_INCO
             mqc_trackaddress(c, msg);
             MQ_DEBUG(dt_track += (apr_time_now() - dts); ntrack++;)
         } else if (mq_data_compare(MQF_RESPONSE_KEY, MQF_RESPONSE_SIZE, data, size) == 0) {
+            if (mq_msg_too_short(msg, 4, "RESPONSE")) goto skip;
             log_printf(15, "Processing MQF_RESPONSE_KEY\n");
             tbx_log_flush();
             c->stats.incoming[MQS_RESPONSE_INDEX]++;
@@ -1241,6 +1282,7 @@ if (tbx_notify_handle) { tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQC_INCO
             MQ_DEBUG(dt_response += apr_time_now() - dts; nresponse++;)
         } else if ((mq_data_compare(MQF_EXEC_KEY, MQF_EXEC_SIZE, data, size) == 0) ||
                    (mq_data_compare(MQF_TRACKEXEC_KEY, MQF_TRACKEXEC_SIZE, data, size) == 0)) {
+            if (mq_msg_too_short(msg, 5, "EXEC")) goto skip;  //** Needs the ID and the user command
             if (mq_data_compare(MQF_TRACKEXEC_KEY, MQF_TRACKEXEC_SIZE, data, size) == 0) {
                 log_printf(15, "Processing MQF_TRACKEXEC_KEY\n");
                 tbx_log_flush();
@@ -1272,7 +1314,7 @@ if (tbx_notify_handle) { tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQC_INCO
         }
 skip:
         msg = gop_mq_msg_new(); //**  The old one is destroyed after it's consumed
-        if (count > max_count) break;  //** Kick out for other processing
+        if (count >= max_count) break;  //** Kick out for other processing
     }
 
     MQ_DEBUG(dtotal = apr_time_now() - dtotal;)
@@ -1303,7 +1345,7 @@ int mqc_process_task(gop_mq_conn_t *c, int *npoll, int *nproc)
     gop_mq_task_monitor_t *tn;
     char b64[1024], mbuf[4096];
     char *data, v;
-    int i, j, mlen, size, tracking, ntask, return_code;
+    int i, j, n, mlen, size, tracking, ntask, return_code;
 
     mlen = sizeof(mbuf);
     return_code = 0;
@@ -1329,7 +1371,10 @@ int mqc_process_task(gop_mq_conn_t *c, int *npoll, int *nproc)
     //** Slurp in the events we're going to process
     i = 0;
     for (j=0; j<size; j++) {
-        i += gop_mq_pipe_read(c->pc->efd[0], &v);
+        do {  //** A signal can interrupt the read.  Retry it or its byte is left in the pipe and the poll never goes idle.
+            n = gop_mq_pipe_read(c->pc->efd[0], &v);
+        } while ((n == -1) && (errno == EINTR));
+        i += n;
     }
 
     if (i < 0) {
@@ -1453,8 +1498,8 @@ int mqc_process_task(gop_mq_conn_t *c, int *npoll, int *nproc)
             MQ_DEBUG_NOTIFY( "MQ_PROCCESS_TASK: MQF_PONG_KEY mq_count=" LU "\n", c->counter);
         } else {
             c->stats.outgoing[MQS_UNKNOWN_INDEX]++;
-            log_printf(10, "Unknown key found! key = %s\n", data);
-            if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQC_PROCESS_TASK: mq_count=" LU " ERROR: Unknown key found! key=%s\n", c->counter, data);
+            log_printf(10, "Unknown key found! key = %.*s\n", size, data);
+            if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQC_PROCESS_TASK: mq_count=" LU " ERROR: Unknown key found! key=%.*s\n", c->counter, size, data);
         }
 
         //** Send it on
@@ -1506,6 +1551,108 @@ char *fd2address(int fd, char *address)
 }
 
 //**************************************************************
+// mq_monitor_report - Reads all the queued monitoring events and
+//    sends them to tbx_notify_handle, which must be set.
+//    NOTE: This directly uses some 0mq definitions!!!
+//**************************************************************
+
+static void mq_monitor_report(gop_mq_socket_t *sock)
+{
+    mq_msg_t *msg;
+    gop_mq_frame_t *f;
+    int event, value;
+    char *data;
+    char addr[256];
+    char fdaddr[256];
+    int len;
+
+    msg = gop_mq_msg_new();
+    while (gop_mq_recv(sock, msg, MQ_DONTWAIT) == 0) {
+        //** The event type and value
+        f = gop_mq_msg_first(msg);
+        gop_mq_get_frame(f, (void **)&data, &len);
+        event = *(uint16_t *)data;
+        value = *(uint32_t *)(data + 2);
+
+        //** This is the address if applicable
+        f = gop_mq_msg_next(msg);
+        if (f) {
+            gop_mq_get_frame(f, (void **)&data, &len);
+            if (len > ((int)sizeof(addr)-1)) {
+                len = sizeof(addr)-1;
+            }
+            memcpy(addr, data, len);
+            addr[len] = '\0';
+        } else {
+            memcpy(addr, "(NULL)", 7);
+        }
+
+        switch (event) {
+        case (ZMQ_EVENT_CONNECTED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CONNECTED  sockfd=%d fdaddr=%s addr=%s\n", value, fd2address(value, fdaddr), addr);
+            break;
+        case (ZMQ_EVENT_CONNECT_DELAYED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CONNECT_DELAYED addr=%s\n", addr);
+            break;
+        case (ZMQ_EVENT_CONNECT_RETRIED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CONNECT_RETRIED retry_ms=%d addr=%s\n", value, addr);
+            break;
+        case (ZMQ_EVENT_LISTENING):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_LISTENING sockfd=%d fdaddr=%s addr=%s\n", value, fd2address(value, fdaddr), addr);
+            break;
+        case (ZMQ_EVENT_BIND_FAILED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_BIND_FAILED errno=%d addr=%s\n", value, addr);
+            break;
+        case (ZMQ_EVENT_ACCEPTED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_ACCEPTED sockfd=%d fdaddr=%s addr=%s\n", value, fd2address(value, fdaddr), addr);
+            break;
+        case (ZMQ_EVENT_ACCEPT_FAILED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_ACCEPT_FAILED errno=%d addr=%s\n", value, addr);
+            break;
+        case (ZMQ_EVENT_CLOSED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CLOSED sockfd=%d addr=%s\n", value, addr);
+            break;
+        case (ZMQ_EVENT_CLOSE_FAILED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CLOSE_FAILED errno=%d addr=%s\n", value, addr);
+            break;
+        case (ZMQ_EVENT_DISCONNECTED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_DISCONNECTED sockfd=%d addr=%s\n", value, addr);
+            break;
+        case (ZMQ_EVENT_MONITOR_STOPPED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_MONITOR_STOPPED addr=%s\n", addr);
+            break;
+#ifdef ZMQ_EVENT_HANDSHAKE_FAILED_NO_DETAIL
+        case (ZMQ_EVENT_HANDSHAKE_FAILED_NO_DETAIL):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_HANDSHAKE_FAILED_NO_DETAIL errno=%d addr=%s\n", value, addr);
+            break;
+#endif
+#ifdef ZMQ_EVENT_HANDSHAKE_SUCCEEDED
+        case (ZMQ_EVENT_HANDSHAKE_SUCCEEDED):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_HANDSHAKE_SUCCEEDED addr=%s\n", addr);
+            break;
+#endif
+#ifdef ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL
+        case (ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL zmq_protocol_error=%d addr=%s\n", value, addr);
+            break;
+#endif
+#ifdef ZMQ_EVENT_HANDSHAKE_FAILED_AUTH
+        case (ZMQ_EVENT_HANDSHAKE_FAILED_AUTH):
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_HANDSHAKE_FAILED_AUTH zap_error=%d addr=%s\n", value, addr);
+            break;
+#endif
+        default:
+            tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: UNKNOWN  event=%d  value=%d addr=%s\n", event, value, addr);
+            break;
+        }
+
+        gop_mq_msg_destroy(msg);
+        msg = gop_mq_msg_new();
+    }
+    gop_mq_msg_destroy(msg);
+}
+
+//**************************************************************
 // mq_monitoring_thread - Monitoring thread
 //    NOTE: This directly uses some 0mq definitions!!!
 //**************************************************************
@@ -1516,13 +1663,6 @@ void *mq_monitoring_thread(apr_thread_t *th, void *arg)
     gop_mq_pollitem_t pfd;
     gop_mq_socket_t *sock;
     int err, n;
-    mq_msg_t *msg;
-    gop_mq_frame_t *f;
-    int event, value;
-    char *data;
-    char addr[256];
-    char fdaddr[256];
-    int len;
 
     log_printf(0, "host=%s inproc=%s\n", c->pc->host, c->inproc);
 
@@ -1538,93 +1678,15 @@ void *mq_monitoring_thread(apr_thread_t *th, void *arg)
 
     do {
         n = gop_mq_poll(&pfd, 1, 1000);
-        if (n && tbx_notify_handle) {
-            msg = gop_mq_msg_new();
-            while (gop_mq_recv(sock, msg, MQ_DONTWAIT) == 0) {
-                //** The event type and value
-                f = gop_mq_msg_first(msg);
-                gop_mq_get_frame(f, (void **)&data, &len);
-                event = *(uint16_t *)data;
-                value = *(uint32_t *)(data + 2);
-
-                //** This is the address if applicable
-                f = gop_mq_msg_next(msg);
-                if (f) {
-                    gop_mq_get_frame(f, (void **)&data, &len);
-                    if (len > ((int)sizeof(addr)-1)) {
-                        len = sizeof(addr)-1;
-                    }
-                    memcpy(addr, data, len);
-                    addr[len] = '\0';
-                } else {
-                    memcpy(addr, "(NULL)", 7);
-                }
-
-                switch (event) {
-                case (ZMQ_EVENT_CONNECTED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CONNECTED  sockfd=%d fdaddr=%s addr=%s\n", value, fd2address(value, fdaddr), addr);
-                    break;
-                case (ZMQ_EVENT_CONNECT_DELAYED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CONNECT_DELAYED addr=%s\n", addr);
-                    break;
-                case (ZMQ_EVENT_CONNECT_RETRIED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CONNECT_RETRIED retry_ms=%d addr=%s\n", value, addr);
-                    break;
-                case (ZMQ_EVENT_LISTENING):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_LISTENING sockfd=%d fdaddr=%s addr=%s\n", value, fd2address(value, fdaddr), addr);
-                    break;
-                case (ZMQ_EVENT_BIND_FAILED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_BIND_FAILED errno=%d addr=%s\n", value, addr);
-                    break;
-                case (ZMQ_EVENT_ACCEPTED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_ACCEPTED sockfd=%d fdaddr=%s addr=%s\n", value, fd2address(value, fdaddr), addr);
-                    break;
-                case (ZMQ_EVENT_ACCEPT_FAILED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_ACCEPT_FAILED errno=%d addr=%s\n", value, addr);
-                    break;
-                case (ZMQ_EVENT_CLOSED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CLOSED sockfd=%d addr=%s\n", value, addr);
-                    break;
-                case (ZMQ_EVENT_CLOSE_FAILED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_CLOSE_FAILED errno=%d addr=%s\n", value, addr);
-                    break;
-                case (ZMQ_EVENT_DISCONNECTED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_DISCONNECTED sockfd=%d addr=%s\n", value, addr);
-                    break;
-                case (ZMQ_EVENT_MONITOR_STOPPED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_MONITOR_STOPPED addr=%s\n", value, addr);
-                    break;
-#ifdef ZMQ_EVENT_HANDSHAKE_FAILED_NO_DETAIL
-                case (ZMQ_EVENT_HANDSHAKE_FAILED_NO_DETAIL):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_HANDSHAKE_FAILED_NO_DETAIL errno=%d addr=%s\n", value, addr);
-                    break;
-#endif
-#ifdef ZMQ_EVENT_HANDSHAKE_SUCCEEDED
-                case (ZMQ_EVENT_HANDSHAKE_SUCCEEDED):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_HANDSHAKE_SUCCEEDED addr=%s\n", addr);
-                    break;
-#endif
-#ifdef ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL
-                case (ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL zmq_protocol_error=%d addr=%s\n", value, addr);
-                    break;
-#endif
-#ifdef ZMQ_EVENT_HANDSHAKE_FAILED_AUTH
-                case (ZMQ_EVENT_HANDSHAKE_FAILED_AUTH):
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: event=ZMQ_EVENT_HANDSHAKE_FAILED_AUTH zap_error=%d addr=%s\n", value, addr);
-                    break;
-#endif
-                default:
-                    tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_MONITOR: UNKNOWN  event=%d  value=%d addr=%s\n", event, value, addr);
-                    break;
-                }
-
-                gop_mq_msg_destroy(msg);
-                msg = gop_mq_msg_new();
-            }
-            gop_mq_msg_destroy(msg);
+        if (n && !tbx_notify_handle) {  //** Nowhere to report them yet.  Leave them queued for when there is
+            apr_sleep(apr_time_from_msec(100));  //** but wait so the poll doesn't spin on them
+        } else if (n) {
+            mq_monitor_report(sock);
         }
     } while (tbx_atomic_get(c->shutdown) == 0);
+
+    //** A short lived program can finish before the handle is set and we wake up so report anything still queued
+    if (tbx_notify_handle) mq_monitor_report(sock);
 
     gop_mq_socket_destroy(c->pc->ctx, sock);
 
@@ -1735,6 +1797,8 @@ int mq_conn_make(gop_mq_conn_t *c)
     while (dt < 10) {
         gop_mq_poll(&pfd, 1, 1000);
         if (gop_mq_recv(c->sock, msg, MQ_DONTWAIT) == 0) {
+            if (tbx_stack_count(msg) < 4) goto fail;  //** Too short to be our pong
+
             f = gop_mq_msg_first(msg);
             frame = 1;
             gop_mq_get_frame(f, (void **)&data, &n);
@@ -1997,9 +2061,9 @@ cleanup:
     //** Update the conn_count, stats and place mysealf on the reaper stack
     apr_thread_mutex_lock(c->pc->lock);
     gop_mq_stats_add(&(c->pc->stats), &(c->stats));
-    //** We only update the connection counts if we actually made a connection.  The original thread that created us was already notified
-    //** if we made a valid connection and it increments the connection counts.
-    if (oops == 0) {
+    //** Only undo the connection counts if the thread that created us added us to them.  If it waited for the
+    //** handshake (cefd[0] != -1) it only did that when we connected.  If it didn't wait it always did.
+    if ((oops == 0) || (c->cefd[0] == -1)) {
         if (slow_exit == 0) c->pc->active_conn--;
         c->pc->total_conn--;
     }
@@ -2102,7 +2166,8 @@ void gop_mq_conn_teardown(gop_mq_conn_t *c)
     apr_hash_clear(c->heartbeat_lut);
     tbx_apr_pool_destroy(c->mpool);
     if (c->cefd[0] != -1) {
-        tbx_io_close(c->cefd[0]), tbx_io_close(c->cefd[0]);
+        tbx_io_close(c->cefd[0]);
+        tbx_io_close(c->cefd[1]);
     }
     if (c->sock != NULL) gop_mq_socket_destroy(c->pc->ctx, c->sock);
 }
@@ -2131,6 +2196,7 @@ void gop_mq_portal_destroy(gop_mq_portal_t *p)
 {
     int i, j, n;
     char c;
+    gop_mq_task_t *t;
 
     //** Tell how many connections to close
     apr_thread_mutex_lock(p->lock);
@@ -2163,6 +2229,16 @@ void gop_mq_portal_destroy(gop_mq_portal_t *p)
 
 
     _mq_reap_closed(p);
+
+    //** Fail anything that was never sent.  There's no connection left to send it and anyone waiting on its GOP
+    //** would hang.  Done here instead of with the thread pool so they're finished before we return.
+    n = 0;
+    while ((t = tbx_stack_pop(p->tasks)) != NULL) {
+        mqtp_failure(NULL, t);
+        n++;
+    }
+    if (n > 0) log_printf(1, "host=%s failed %d unsent tasks\n", p->host, n);
+
     //** Destroy the command table
     gop_mq_command_table_destroy(p->command_table);
 

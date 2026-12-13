@@ -43,6 +43,7 @@ typedef struct hportal_t hportal_t;
 #define HPC_CMD_GOP       0    //** Normal GOP command to process
 #define HPC_CMD_SHUTDOWN  1    //** Shutdown command
 #define HPC_CMD_STATS     2    //** Dump the stats
+#define HPC_CMD_HISTORY  11    //** Remake the histories if their sizes changed.  Shares the numbering with CONN_*
 
 //** Responses from a connection
 #define CONN_EMPTY         3   //** NULL op
@@ -117,6 +118,8 @@ struct hconn_t {     //** Host connection structure
     gop_op_status_t last_status;  //** Last commands status
     int state;              //** Connection state 0=startup, 1=ready, 2=closing
     int reason;             //** Reason for closing
+    int close_unsent;       //** 1=Marked closing but the CONN_CLOSE didn't fit on the incoming que yet
+    hportal_t *close_hp;    //** HP that asked for the close, returned with CONN_CLOSED.  Kept for resending.
 };
 
 struct hportal_t {   //** Host portal container
@@ -175,6 +178,7 @@ struct gop_portal_context_t {             //** Handle for maintaining all the ec
     hc_history_t *hc_history;  //** Connection history
     int retry_history_size;       //** Size of the retry history
     retry_history_t *retry_history;  //** Retry history
+    int n_close_unsent;        //** Number of connections whose CONN_CLOSE still has to be sent
     void *arg;
     gop_portal_fn_t *fn;       //** Actual implementaion for application
 };
@@ -227,40 +231,84 @@ void hportal_siginfo_handler(void *arg, FILE *fd)
     tbx_que_put(hpc->que, &cmd, TBX_QUE_BLOCK);
 
     //** Wait for it to finish
-    apr_sleep(apr_time_as_msec(10));
+    apr_sleep(apr_time_from_msec(10));
     while (tbx_atomic_get(hpc->dump_running) != 0) {
-        apr_sleep(apr_time_as_msec(100));
+        apr_sleep(apr_time_from_msec(100));
     }
 }
 
 //************************************************************************
-//  submit_shutdown - Tell all the connections to close
+// hconn_send_close - Tells a connection to close.  It's marked closing so
+//     no new tasks go to it.  The CONN_CLOSE is put on its que without
+//     waiting.  If the que is full, which a stalled connection with a lot
+//     of tasks queued can cause, resend_closes() tries again later.  Waiting
+//     here instead would stall every other host and a failed put used to
+//     lose the close.  hp is the host asking to shed a connection, or NULL.
 //************************************************************************
 
-int submit_shutdown(gop_portal_context_t *hpc)
+void hconn_send_close(gop_portal_context_t *hpc, hconn_t *hc, hportal_t *hp)
+{
+    hpc_cmd_t cmd;
+
+    hc->state = 2;
+    hc->close_hp = hp;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd = CONN_CLOSE;
+    cmd.ptr = hp;
+    if (tbx_que_put(hc->incoming, &cmd, 0) == 0) return;
+
+    //** No room so try again later
+    hc->close_unsent = 1;
+    hpc->n_close_unsent++;
+}
+
+//************************************************************************
+// resend_closes - Retries the CONN_CLOSEs that didn't fit on their que
+//************************************************************************
+
+void resend_closes(gop_portal_context_t *hpc)
+{
+    apr_hash_index_t *hi;
+    hportal_t *hp;
+    hconn_t *hc;
+    hpc_cmd_t cmd;
+
+    if (hpc->n_close_unsent == 0) return;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd = CONN_CLOSE;
+    for (hi=apr_hash_first(NULL, hpc->hp); hi != NULL; hi = apr_hash_next(hi)) {
+        apr_hash_this(hi, NULL, NULL, (void **)&hp);
+        for (hc = tbx_stack_top_first(hp->conn_list); hc != NULL; hc = tbx_stack_next_down(hp->conn_list)) {
+            if (hc->close_unsent == 0) continue;
+            cmd.ptr = hc->close_hp;
+            if (tbx_que_put(hc->incoming, &cmd, 0) == 0) {
+                hc->close_unsent = 0;
+                hpc->n_close_unsent--;
+            }
+        }
+    }
+}
+
+//************************************************************************
+// submit_shutdown - Tells every connection that isn't already closing to close
+//************************************************************************
+
+void submit_shutdown(gop_portal_context_t *hpc)
 {
     hportal_t *hp;
     hconn_t *hc;
     apr_hash_index_t *hi;
-    int n;
-    apr_time_t dt;
-    hpc_cmd_t cmd;
 
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.cmd = CONN_CLOSE;
-    dt = apr_time_from_sec(10);
-    n = 0;
     for (hi=apr_hash_first(NULL, hpc->hp); hi != NULL; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, NULL, NULL, (void **)&hp);
-	    for (hc = tbx_stack_top_first(hp->conn_list); hc != NULL; hc = tbx_stack_next_down(hp->conn_list)) {
+        for (hc = tbx_stack_top_first(hp->conn_list); hc != NULL; hc = tbx_stack_next_down(hp->conn_list)) {
             if ((hc->state == 1) || (hc->state == 0)) {  //**1=Up, 0=trying to come up
-                n++;
-                hc->state = 2;
-                tbx_que_put(hc->incoming, &cmd, dt);
+                hconn_send_close(hpc, hc, NULL);
             }
         }
     }
-    return(n);
 }
 
 
@@ -305,21 +353,13 @@ int hpc_close_connections(gop_portal_context_t *hpc, hportal_t *hp, int n_close)
 {
     int i, n;
     hconn_t * hc;
-    apr_time_t dt;
-    hpc_cmd_t cmd;
 
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.cmd = CONN_CLOSE;
-    cmd.ptr = hp;
-
-    dt = apr_time_from_sec(10);
     n = 0;
     for (i=0; i<n_close; i++) {
         hc = find_conn_to_close(hpc);
         if (!hc) break;
-        hc->state = 2;
         n++;
-        tbx_que_put(hc->incoming, &cmd, dt);
+        hconn_send_close(hpc, hc, hp);
     }
 
     return(n);
@@ -329,16 +369,25 @@ int hpc_close_connections(gop_portal_context_t *hpc, hportal_t *hp, int n_close)
 // wair_for_shutdown - Shuts down all the connections
 //************************************************************************
 
-void wait_for_shutdown(gop_portal_context_t *hpc, int n)
+void wait_for_shutdown(gop_portal_context_t *hpc)
 {
-    int nclosed;
+    apr_hash_index_t *hi;
+    hportal_t *hp;
+    int n;
 
-    if (n == 0) return;
+    //** Wait until every connection is gone.  Counting CONN_CLOSEDs isn't enough since connections that were
+    //** already closing send one too and the hportals are destroyed as soon as this returns.
+    do {
+        n = 0;
+        for (hi=apr_hash_first(NULL, hpc->hp); hi != NULL; hi = apr_hash_next(hi)) {
+            apr_hash_this(hi, NULL, NULL, (void **)&hp);
+            n += tbx_stack_count(hp->conn_list);
+        }
+        if (n == 0) break;
 
-    nclosed = process_incoming(hpc);
-    while (nclosed < n) {
-        nclosed += process_incoming(hpc);
-    }
+        resend_closes(hpc);
+        process_incoming(hpc);
+    } while (1);
 }
 
 // *************************************************************************
@@ -353,11 +402,10 @@ static int hp_compare(const void *p1, const void *p2)
     hp1 = *(hportal_t **)p1;
     hp2 = *(hportal_t **)p2;
 
-    bw1 = hp1->avg_dt;
-    bw1 = (1.0*hp1->avg_workload * apr_time_from_sec(1)) / bw1;
-    bw2 = hp2->avg_dt;
-    bw2 = (1.0*hp2->avg_workload * apr_time_from_sec(1)) / bw2;
-
+    //** determine_bandwidths() sets avg_bw for everything it sorts.  Dividing by avg_dt here could give NaN
+    //** when it's 0 and a NaN breaks qsort's ordering.
+    bw1 = hp1->avg_bw;
+    bw2 = hp2->avg_bw;
 
     if (bw1 < bw2) {
         return(-1);
@@ -377,7 +425,7 @@ hc_history_t *hc_history_create(int n)
     hc_history_t *h;
 
     tbx_type_malloc_clear(h, hc_history_t, 1);
-    h->max_size = n;
+    h->max_size = (n > 0) ? n : 0;  //** 0 turns the history off
     tbx_type_malloc_clear(h->hc, hc_history_ele_t, h->max_size);
 
     return(h);
@@ -408,6 +456,7 @@ void hc_history_add(hc_history_t *h, hconn_t *hc)
     hc_history_ele_t *c;
     char ppbuf1[100];
 
+    if (h->max_size == 0) return;  //** History is turned off
     c = &(h->hc[h->slot % h->max_size]);
     if (c->skey) tbx_free(c->skey);
 
@@ -462,7 +511,7 @@ retry_history_t *retry_history_create(int n)
     retry_history_t *h;
 
     tbx_type_malloc_clear(h, retry_history_t, 1);
-    h->max_size = n;
+    h->max_size = (n > 0) ? n : 0;  //** 0 turns the history off
     tbx_type_malloc_clear(h->rh, retry_history_ele_t, h->max_size);
 
     return(h);
@@ -493,6 +542,7 @@ void retry_history_add(retry_history_t *h, gop_op_generic_t *gop, hconn_t *hc)
 {
     retry_history_ele_t *r;
 
+    if (h->max_size == 0) return;  //** History is turned off
     r = &(h->rh[h->slot % h->max_size]);
     if (r->skey) tbx_free(r->skey);
 
@@ -527,6 +577,29 @@ void retry_history_print(retry_history_t *h, apr_time_t dt_start, FILE *fd)
     }
 }
 
+
+//************************************************************************
+// history_resize - Remakes the connection and retry histories if their
+//     configured sizes changed.  Entries already in a remade history are
+//     dropped.  Only the hportal_thread calls this since it owns the histories.
+//************************************************************************
+
+static void history_resize(gop_portal_context_t *hpc)
+{
+    int n;
+
+    n = (hpc->hc_history_size > 0) ? hpc->hc_history_size : 0;
+    if (hpc->hc_history->max_size != n) {
+        hc_history_destroy(hpc->hc_history);
+        hpc->hc_history = hc_history_create(n);
+    }
+
+    n = (hpc->retry_history_size > 0) ? hpc->retry_history_size : 0;
+    if (hpc->retry_history->max_size != n) {
+        retry_history_destroy(hpc->retry_history);
+        hpc->retry_history = retry_history_create(n);
+    }
+}
 
 //************************************************************************
 // determine_bandwidths - Determine the various HP bandwidths and optionally
@@ -987,6 +1060,7 @@ log_printf(15, "CONN_CLOSED hp=%s\n", hp->skey);
         hpc->pending_conn--;
     }
     hpc->running_conn--;
+    if (conn->close_unsent) hpc->n_close_unsent--;  //** Closed before its CONN_CLOSE was resent
 
     tbx_stack_move_to_ptr(hp->conn_list, conn->ele);
     tbx_stack_delete_current(hp->conn_list, 1, 0);
@@ -1033,6 +1107,9 @@ log_printf(15, "hpc=%s HPC_CMD_SHUTDOWN\n", hpc->name);
             case HPC_CMD_STATS:
                 dump_stats(hpc, (FILE *)cmd.ptr);
                 break;
+            case HPC_CMD_HISTORY:
+                history_resize(hpc);
+                break;
             case HPC_CMD_GOP:
                 route_gop(hpc, (gop_op_generic_t *)cmd.ptr);
                 break;
@@ -1043,11 +1120,8 @@ log_printf(15, "CONN_READY hp=%s\n", cmd.hc->hp->skey);
                 break;
             case CONN_CLOSE_REQUEST:
                 if (cmd.hc->state == 1) {  //** 1st time so send an offical CLOSE
-                    cmd.hc->state = 2;
-                    cmd.cmd = CONN_CLOSE;
-                    cmd.ptr = NULL;
 log_printf(15, "Got a CONN_CLOSE_REQUEST from hp=%s.  Sending official CONN_CLOSE\n", cmd.hc->hp->skey);
-                    tbx_que_put(cmd.hc->incoming, &cmd, apr_time_from_sec(100));
+                    hconn_send_close(hpc, cmd.hc, NULL);
                 }
                 break;
             case CONN_CLOSED:
@@ -1058,7 +1132,7 @@ log_printf(15, "Got a CONN_CLOSE_REQUEST from hp=%s.  Sending official CONN_CLOS
                 break;
             case CONN_GOP_RETRY:
                 cmd.hc->ntasks--;
-                cmd.hc->workload -= cmd.hc->workload;
+                cmd.hc->workload -= cmd.gop_workload;
                 cmd.hc->hp->workload_executing -= cmd.gop_workload;
                 cmd.hc->hp->cmds_retried++;
                 cmd.hc->hp->cmds_submitted--;  //** Retrying the submit
@@ -1170,8 +1244,6 @@ void *hportal_thread(apr_thread_t *th, void *arg)
     int done, ntodo;
     apr_time_t dead_next_check;
 
-    hpc->hc_history = hc_history_create(hpc->hc_history_size);
-    hpc->retry_history = retry_history_create(hpc->retry_history_size);
     hpc->dt_start = apr_time_now();
 
     dead_next_check = apr_time_now() + apr_time_from_sec(60);
@@ -1182,13 +1254,14 @@ void *hportal_thread(apr_thread_t *th, void *arg)
             dead_next_check = apr_time_now() + hpc->dt_dead_check;
         }
 
+        resend_closes(hpc);     //** Retry any closes that didn't fit on their que
         process_incoming(hpc);  //** Get tasks
         ntodo = hpc_submit_tasks(hpc);
         if ((hpc->finished == 1) && (ntodo == 0)) done = 1;
     } while (!done);
 
-    ntodo = submit_shutdown(hpc);
-    wait_for_shutdown(hpc, ntodo);
+    submit_shutdown(hpc);
+    wait_for_shutdown(hpc);
 
     //** Now destroy all the hportals
     for (hi=apr_hash_first(NULL, hpc->hp); hi != NULL; hi = apr_hash_next(hi)) {
@@ -1197,10 +1270,6 @@ void *hportal_thread(apr_thread_t *th, void *arg)
         apr_hash_set(hpc->hp, hp->skey, APR_HASH_KEY_STRING, NULL);
         hp_destroy(hp);
     }
-
-    //** Clean up the histories
-    hc_history_destroy(hpc->hc_history);
-    retry_history_destroy(hpc->retry_history);
 
     return(NULL);
 }
@@ -1224,6 +1293,7 @@ void *hc_send_thread(apr_thread_t *th, void *data)
     apr_status_t dummy;
     tbx_mon_object_t mo;
     tbx_mon_object_t ns_mo;
+    int mo_made = 0;
 
     //** Attempt to connect
     err = hpc->fn->connect(ns, hp->connect_context, hp->host, hp->port, hp->hpc->dt_connect);
@@ -1247,6 +1317,7 @@ log_printf(15, "internal hp=%s SEND CONN_READY\n", hp->skey);
     tbx_monitor_object_fill(&ns_mo, MON_INDEX_NSSEND, tbx_ns_getid(ns));
     tbx_monitor_obj_create(&mo, "HP: %s:%d", hp->host, hp->port);
     tbx_monitor_thread_group(&mo, MON_MY_THREAD);
+    mo_made = 1;
 
     //** Now enter the main loop
     finished = gop_success_status;
@@ -1334,8 +1405,10 @@ failed:
     tbx_que_put(hc->internal, &cmd, TBX_QUE_BLOCK);
     apr_thread_join(&dummy, hc->recv_thread);
 
-    tbx_monitor_thread_ungroup(&mo, MON_MY_THREAD);
-    tbx_monitor_obj_destroy(&mo);
+    if (mo_made) {  //** Not made if the connect failed
+        tbx_monitor_thread_ungroup(&mo, MON_MY_THREAD);
+        tbx_monitor_obj_destroy(&mo);
+    }
 
     apr_thread_exit(th, 0);
     return(NULL);
@@ -1358,6 +1431,7 @@ void *hc_recv_thread(apr_thread_t *th, void *data)
     gop_op_status_t status;
     tbx_mon_object_t mo;
     tbx_mon_object_t ns_mo;
+    int mo_made = 0;
 
     //** Wait to make sure the send_thread connected
     memset(&cmd, 0, sizeof(cmd));
@@ -1377,7 +1451,7 @@ log_printf(15, "hp=%s CONN_READY\n", hc->hp->skey);
     tbx_monitor_object_fill(&ns_mo, MON_INDEX_NSRECV, tbx_ns_getid(ns));
     tbx_monitor_obj_create(&mo, "HP: %s:%d", hp->host, hp->port);
     tbx_monitor_thread_group(&mo, MON_MY_THREAD);
-
+    mo_made = 1;
 
     //** Now enter the main loop
     status = gop_success_status;
@@ -1469,8 +1543,10 @@ log_printf(15, "hp=%s sending a CONN_CLOSE_REQUEST\n", hp->skey);
 failed:
     log_printf(15, "hp=%s Got a CONN_CLOSE\n", hp->skey);
 
-    tbx_monitor_thread_ungroup(&mo, MON_MY_THREAD);
-    tbx_monitor_obj_destroy(&mo);
+    if (mo_made) {  //** Not made if the connect failed
+        tbx_monitor_thread_ungroup(&mo, MON_MY_THREAD);
+        tbx_monitor_obj_destroy(&mo);
+    }
 
     //** Update the router
     cmd.cmd = CONN_CLOSED;
@@ -1746,6 +1822,10 @@ gop_portal_context_t *gop_hp_context_create(gop_portal_fn_t *imp, char *name)
     hpc->mix_latest_fraction = hpc_default_options.mix_latest_fraction;
     tbx_ns_timeout_set(&(hpc->dt_connect), 1, 0);
 
+    //** Made before the thread starts.  After that only the hportal_thread touches them.
+    hpc->hc_history = hc_history_create(hpc->hc_history_size);
+    hpc->retry_history = retry_history_create(hpc->retry_history_size);
+
     tbx_thread_create_warn(err, &(hpc->main_thread), NULL, hportal_thread, (void *)hpc, hpc->pool);
 
     tbx_siginfo_handler_add(SIGUSR1, hportal_siginfo_handler, hpc);
@@ -1760,6 +1840,7 @@ gop_portal_context_t *gop_hp_context_create(gop_portal_fn_t *imp, char *name)
 void gop_hpc_load(gop_portal_context_t *hpc, tbx_inip_file_t *fd, char *section)
 {
     char text[1024];
+    hpc_cmd_t cmd;
 
     hpc->encrypt_conn = tbx_inip_get_integer(fd, section, "encrypt_conn", hpc_default_options.encrypt_conn);
     hpc->dead_disable = tbx_inip_get_integer(fd, section, "dead_disable", hpc_default_options.dead_disable);
@@ -1777,6 +1858,14 @@ void gop_hpc_load(gop_portal_context_t *hpc, tbx_inip_file_t *fd, char *section)
     hpc->hc_history_size = tbx_inip_get_integer(fd, section, "hc_history_size", hpc_default_options.hc_history_size);
     hpc->retry_history_size = tbx_inip_get_integer(fd, section, "retry_history_size", hpc_default_options.retry_history_size);
     tbx_ns_timeout_set(&(hpc->dt_connect), 1, 0);
+
+    //** The histories were made with the old sizes when the context was created so have the hportal_thread,
+    //** which owns them, remake them.  A context with no thread (no que) has no histories.
+    if (hpc->que) {
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.cmd = HPC_CMD_HISTORY;
+        tbx_que_put(hpc->que, &cmd, TBX_QUE_BLOCK);
+    }
 }
 
 //************************************************************************
@@ -1798,6 +1887,8 @@ void gop_hp_context_destroy(gop_portal_context_t *hpc)
     apr_thread_join(&val, hpc->main_thread);
 
     //** Cleanup
+    hc_history_destroy(hpc->hc_history);
+    retry_history_destroy(hpc->retry_history);
     tbx_que_destroy(hpc->que);
     tbx_apr_pool_destroy(hpc->pool);
 
