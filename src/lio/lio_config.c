@@ -184,19 +184,26 @@ void print_misc_stats(FILE *fd)
 void memory_usage_dump(FILE *fd)
 {
     int stderr_old;
-    fpos_t stderr_pos, fd_pos;
+    fpos_t fd_pos;
 
     fprintf(fd, "-----------Memory usage-------------\n");
     fflush(stderr);  fflush(fd);
-    fgetpos(stderr, &stderr_pos);
     stderr_old = dup(fileno(stderr));
+    if (stderr_old == -1) {  //** Can't put stderr back afterwards so skip it
+        fprintf(fd, "Unable to dup stderr for malloc_stats() errno=%d\n", errno);
+        return;
+    }
+
+    //** malloc_stats() only writes to stderr so point stderr at fd while it runs
     fgetpos(fd, &fd_pos);
     dup2(fileno(fd), fileno(stderr));
     fsetpos(stderr, &fd_pos);
     malloc_stats();
+
+    //** dup2() puts the original stderr back as it was.  Don't restore its old position.  Anything sharing its
+    //** offset, like stdout with 2>&1, has written since then and seeking back would overwrite it.
     dup2(stderr_old, fileno(stderr));
     close(stderr_old);
-    fsetpos(stderr, &stderr_pos);
     fprintf(fd, "\n");
 }
 
