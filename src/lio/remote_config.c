@@ -141,7 +141,12 @@ gop_op_status_t rcc_response_get_config(void *task_arg, int tid)
 
     status = gop_success_status;
 
-    //** Parse the response
+    //** Parse the response.  The header (empty, version, RESPONSE) then the ID, timestamp, and config frames.
+    if (tbx_stack_count(task->response) < 6) {
+        log_printf(0, " ERROR: Response is too short! frames=%d\n", tbx_stack_count(task->response));
+        status = gop_failure_status;
+        goto fail;
+    }
     gop_mq_remove_header(task->response, 0);
 
     //** Timestamp frame

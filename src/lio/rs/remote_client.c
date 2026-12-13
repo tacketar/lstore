@@ -188,6 +188,13 @@ gop_op_status_t rsrc_response_get_config(void *task_arg, int tid)
     //** Parse the response
     msg = task->response;
 
+    //** Empty, version, RESPONSE, ID, version, config, and the final empty frame
+    if (tbx_stack_count(msg) < 7) {
+        log_printf(0, " ERROR: Response is too short! frames=%d\n", tbx_stack_count(msg));
+        status = gop_failure_status;
+        goto fail;
+    }
+
     f = gop_mq_msg_first(msg);
     gop_mq_get_frame(f, (void **)&data, &n);
     if (n != 0) {  //** SHould be an empty frame
