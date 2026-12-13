@@ -98,13 +98,6 @@ struct gop_mq_stream_t {
 };
 
 
-int gop_mq_stream_read_string(gop_mq_stream_t *mqs, char *str, int bufsize);
-
-int gop_mq_stream_write_string(gop_mq_stream_t *mqs, char *str);
-
-void mq_stream_release_frame(gop_mq_stream_t *mqs);
-
-
 #ifdef __cplusplus
 }
 #endif

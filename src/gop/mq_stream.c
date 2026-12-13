@@ -41,6 +41,11 @@
 #include "mq_stream.h"
 
 #define QOS_WAIT apr_time_from_sec(1)   //** How long to let data sit in the buffer before sending
+#define MQS_VARINT_MAX 10               //** Longest varint a 64 bit value needs
+
+//** What a read stream uses in place of a reply that's too short to hold the header.  Reads from it
+//** see an aborted stream with no data so they fail instead of running off the end of the reply.
+static unsigned char mqs_bad_reply[MQS_HEADER] = { MQS_ABORT, MQS_PACK_RAW, 0 };
 
 //***********************************************************************
 // gop_mqs_id - Returns the Stream ID
@@ -76,11 +81,23 @@ gop_op_status_t mqs_response_client_more(void *task_arg, int tid)
     gop_mq_task_t *task = (gop_mq_task_t *)task_arg;
     gop_mq_stream_t *mqs = (gop_mq_stream_t *)task->arg;
     gop_op_status_t status = gop_success_status;
+    gop_mq_frame_t *f;
+    unsigned char *data;
+    int len;
 
     log_printf(5, "START msid=%d\n", mqs->msid);
 
     //** Parse the response
     gop_mq_remove_header(task->response, 1);
+
+    //** Make sure the data frame is there and holds the header.  Failing the GOP tells the reader.
+    f = gop_mq_msg_first(task->response);
+    len = -1;
+    if (f) gop_mq_get_frame(f, (void **)&data, &len);
+    if (len < (int)MQS_HEADER) {
+        log_printf(0, "ERROR: Bad stream reply! msid=%d len=%d\n", mqs->msid, len);
+        return(gop_failure_status);
+    }
 
     //** Wait for a notification that the data can be processed
     apr_thread_mutex_lock(mqs->lock);
@@ -95,7 +112,8 @@ gop_op_status_t mqs_response_client_more(void *task_arg, int tid)
     }
 
     //** Can accept the data
-    gop_mq_get_frame(gop_mq_msg_first(task->response), (void **)&(mqs->data), &(mqs->len));
+    mqs->data = data;
+    mqs->len = len;
     tbx_pack_read_new_data(mqs->pack, &(mqs->data[MQS_HEADER]), mqs->len-MQS_HEADER);
 
     //** Notify the consumer it's available
@@ -303,10 +321,15 @@ int64_t gop_mq_stream_read_varint(gop_mq_stream_t *mqs, int *error)
     int64_t value;
     int i, err;
 
-    for (i=0; i<16; i++) {
+    err = 0;
+    for (i=0; i<MQS_VARINT_MAX; i++) {
         err = gop_mq_stream_read(mqs, &(buffer[i]), 1);
         if (err != 0) break;
         if (tbx_varint_need_more(buffer[i]) == 0) break;
+    }
+    if ((err == 0) && (i == MQS_VARINT_MAX)) {  //** Never found the last byte so it's garbage
+        log_printf(0, "ERROR: varint is longer than %d bytes! msid=%d\n", MQS_VARINT_MAX, mqs->msid);
+        err = -1;
     }
 
     if (err == 0) {
@@ -403,7 +426,16 @@ gop_mq_stream_t *gop_mq_stream_read_create(gop_mq_context_t *mqc, gop_mq_ongoing
         if (str) tbx_free(str);
     }
 
-    gop_mq_get_frame(fdata, (void **)&(mqs->data), &(mqs->len));
+    //** The reply has to hold the header, and the handle has to fit in the header's slot for it
+    mqs->len = -1;
+    if (fdata) gop_mq_get_frame(fdata, (void **)&(mqs->data), &(mqs->len));
+    if ((mqs->len < (int)MQS_HEADER) || (mqs->data[MQS_HANDLE_SIZE_INDEX] > sizeof(intptr_t))) {
+        log_printf(0, "ERROR: Bad stream reply! msid=%d len=%d\n", mqs->msid, mqs->len);
+        mqs->data = mqs_bad_reply;
+        mqs->len = MQS_HEADER;
+        mqs->pack = tbx_pack_create(PACK_NONE, PACK_READ, &(mqs->data[MQS_HEADER]), 0);
+        return(mqs);
+    }
 
     mqs->sid_len = mqs->data[MQS_HANDLE_SIZE_INDEX];
     tbx_type_malloc(mqs->stream_id, char, mqs->sid_len);
@@ -447,7 +479,36 @@ gop_mq_stream_t *gop_mq_stream_read_create(gop_mq_context_t *mqc, gop_mq_ongoing
 //***********************************************************************
 
 //***********************************************************************
-// mqs_write_send - Forms and sends a write response
+// mqs_send_abort - Answers a request for more data that can't be served
+//   with an aborted stream so the client fails now instead of waiting
+//   out its timeout.  Takes ownership of fid and uses the address frames.
+//***********************************************************************
+
+static void mqs_send_abort(gop_mq_context_t *mqc, gop_mq_portal_t *server_portal, mq_msg_t *address, gop_mq_frame_t *fid, intptr_t key)
+{
+    unsigned char *data;
+    mq_msg_t *response;
+
+    if (server_portal == NULL) {  //** No way to answer
+        gop_mq_frame_destroy(fid);
+        return;
+    }
+
+    tbx_type_malloc_clear(data, unsigned char, MQS_HEADER);
+    data[MQS_STATE_INDEX] = MQS_ABORT;
+    data[MQS_PACK_INDEX] = MQS_PACK_RAW;
+    data[MQS_HANDLE_SIZE_INDEX] = sizeof(intptr_t);
+    memcpy(&(data[MQS_HANDLE_INDEX]), &key, sizeof(key));
+
+    response = gop_mq_make_response_core_msg(address, fid);
+    gop_mq_msg_append_mem(response, data, MQS_HEADER, MQF_MSG_AUTO_FREE);
+    gop_mq_msg_append_mem(response, NULL, 0, MQF_MSG_KEEP_DATA);  //** Empty frame
+    gop_mq_submit(server_portal, gop_mq_task_new(mqc, response, NULL, NULL, 30));
+}
+
+//***********************************************************************
+// mqs_write_send - Forms and sends a write response.  Always takes
+//   ownership of fid.
 //  **NOTE: Assumes mqs is locked!!!! ***
 //***********************************************************************
 
@@ -459,7 +520,10 @@ int mqs_write_send(gop_mq_stream_t *mqs, mq_msg_t *address, gop_mq_frame_t *fid)
 
     mqs->sent_data = 1;
 
-    if (mqs->data == NULL) return(-1);
+    if (mqs->data == NULL) {  //** Already sent the last of it so tell the client there's nothing more
+        mqs_send_abort(mqs->mqc, mqs->server_portal, address, fid, mqs->okey);
+        return(-1);
+    }
 
     log_printf(5, "msid=%d address frame count=%d state_index=%c\n", mqs->msid, tbx_stack_count(address), mqs->data[MQS_STATE_INDEX]);
     response = gop_mq_make_response_core_msg(address, fid);
@@ -522,7 +586,7 @@ void *mqs_flusher_thread(apr_thread_t *th, void *arg)
     mqs->waiting = 1;
     if (mqs->ready == 0) apr_thread_cond_timedwait(mqs->cond, mqs->lock, wakeup);
 
-    log_printf(5, "msid=%d want_more=%c state_index=%c data=%p\n", mqs->msid, mqs->want_more, mqs->data[MQS_STATE_INDEX], mqs->data);
+    log_printf(5, "msid=%d want_more=%c state_index=%c data=%p\n", mqs->msid, mqs->want_more, (mqs->data) ? mqs->data[MQS_STATE_INDEX] : '-', mqs->data);
     //** Form the message. NOTE that the rest of the message is the address
     if (mqs->want_more == MQS_ABORT) {
         if (mqs->data != NULL) mqs->data[MQS_STATE_INDEX] = mqs->want_more;
@@ -573,6 +637,12 @@ void gop_mqs_server_more_cb(void *arg, gop_mq_task_t *task)
     msg = task->msg;  //** Don't have to worry about msg cleanup.  It's handled at a higher level
     err = -1;
 
+    //** The header (empty, version, command), ID, application command, host/user ID, MQS handle, and mode
+    if (tbx_stack_count(msg) < 8) {
+        log_printf(0, "ERROR: MQS more data request is too short! frames=%d\n", tbx_stack_count(msg));
+        return;
+    }
+
     //** Parse the response
     gop_mq_remove_header(msg, 0);
 
@@ -585,7 +655,15 @@ void gop_mqs_server_more_cb(void *arg, gop_mq_task_t *task)
     fmqs = mq_msg_pop(msg);  //** This is the MQS handle
     gop_mq_get_frame(fmqs, (void **)&data, &len);
     log_printf(5, "id_size=%d handle_len=%d\n", id_size, len);
-    key = *(intptr_t *)data;
+
+    f = mq_msg_pop(msg);     //** This is the mode MQS_MORE or MQS_ABORT along with the timeout.  What's left is the address.
+
+    key = 0;
+    if (len != sizeof(intptr_t)) {
+        log_printf(0, "ERROR: Bad MQS handle size! len=%d\n", len);
+        goto fail;
+    }
+    memcpy(&key, data, sizeof(key));
     if ((mqs = gop_mq_ongoing_get(ongoing, (char *)id, id_size, key, &ohandle)) == NULL) {
         log_printf(5, "Invalid handle!\n");
         goto fail;
@@ -593,7 +671,6 @@ void gop_mqs_server_more_cb(void *arg, gop_mq_task_t *task)
 
     log_printf(5, "msid=%d\n", mqs->msid);
 
-    f = mq_msg_pop(msg);     //** This is the mode MQS_MORE or MQS_ABORT along with the timeout
     gop_mq_get_frame(f, (void **)&data, &len);
     if (len == 1) {
         if (data[0] == MQS_MORE) {
@@ -613,6 +690,7 @@ void gop_mqs_server_more_cb(void *arg, gop_mq_task_t *task)
     timeout = mqs->timeout;
 
     gop_mq_frame_destroy(f);
+    f = NULL;
 
     //** Notify the streamer that we can move data
     apr_thread_mutex_lock(mqs->lock);
@@ -652,6 +730,7 @@ void gop_mqs_server_more_cb(void *arg, gop_mq_task_t *task)
     }
 
     err = mqs_write_send(mqs, msg, fid);
+    fid = NULL;  //** mqs_write_send() took it
 
     if (err != 0) {
         log_printf(5, "ERROR during send! Triggering an abort.\n");
@@ -672,6 +751,8 @@ void gop_mqs_server_more_cb(void *arg, gop_mq_task_t *task)
 fail:
     log_printf(5, "END msid=%d\n", err);
 
+    if (fid) mqs_send_abort(ongoing->mqc, ongoing->server_portal, msg, fid, key);  //** Couldn't serve it
+    if (f) gop_mq_frame_destroy(f);
     gop_mq_frame_destroy(fuid);
     gop_mq_frame_destroy(fmqs);
 
@@ -791,6 +872,7 @@ int gop_mq_stream_write(gop_mq_stream_t *mqs, void *vdata, int len)
 
                 if (nleft > 0) mqs->data[MQS_STATE_INDEX] = MQS_MORE;
                 mqs_write_send(mqs, mqs->address, mqs->fid);
+                mqs->fid = NULL;  //** mqs_write_send() took it
                 mqs->expire = 0;  //** The new stream request will set this
                 mqs->waiting = 0;
                 //apr_thread_mutex_unlock(mqs->lock);
@@ -802,7 +884,7 @@ int gop_mq_stream_write(gop_mq_stream_t *mqs, void *vdata, int len)
 
             mqs->last_write = apr_time_now();
         } else if (mqs->shutdown == 1) {  //** Last write so signal it
-            log_printf(5, "Doing final flush sent_data=%d msid=%d\n", mqs->msid, mqs->sent_data);
+            log_printf(5, "Doing final flush sent_data=%d msid=%d\n", mqs->sent_data, mqs->msid);
             err = 0;
             do {
                 //** Last set of writes so flush everything
@@ -825,6 +907,7 @@ int gop_mq_stream_write(gop_mq_stream_t *mqs, void *vdata, int len)
 
                 if (mqs->sent_data == 0) { //** 1st send
                     mqs_write_send(mqs, mqs->address, mqs->fid);
+                    mqs->fid = NULL;  //** mqs_write_send() took it
                     mqs->sent_data = 1;
                     tbx_pack_consumed(mqs->pack);
                 } else {  //** Got a pending request so just do a flush
