@@ -15,6 +15,7 @@
 */
 
 //#include "mq_portal.h"
+#include <signal.h>
 #include <unistd.h>
 #include <apr_thread_cond.h>
 #include <gop/gop.h>
@@ -25,9 +26,13 @@
 #include <tbx/fmttypes.h>
 #include <tbx/iniparse.h>
 #include <tbx/log.h>
+#include <tbx/random.h>
+#include <tbx/siginfo.h>
 #include <tbx/stack.h>
 #include <tbx/type_malloc.h>
 #include <tbx/atomic_counter.h>
+
+#include "mq_test_keys.h"
 
 #define CMD_PING 1
 #define CMD_PONG 2
@@ -62,6 +67,7 @@ char *client_host = "SERVER|tcp://localhost:6714";
 mq_pipe_t control_efd[2];
 mq_pipe_t server_efd[2];
 int shutdown_everything = 0;
+int test_failures = 0;   //** Set by the client thread and used for the exit code
 tbx_atomic_int_t ping_count = 0;
 
 //***************************************************************************
@@ -321,7 +327,7 @@ int client_exec_ping_test(gop_mq_context_t *mqc)
         goto fail;
     }
 
-    free(handle);
+    tbx_free(handle);
 
 fail:
     if (status == 0) {
@@ -446,7 +452,7 @@ void generate_tasks(gop_mq_context_t *mqc, gop_opque_t *q, int count, test_data_
         *td = *td_base;
 
         msg = pack_msg(1, td, client_host);
-        gop = gop_mq_op_new(mqc, msg, client_response_pong, td, free, td->dt);
+        gop = gop_mq_op_new(mqc, msg, client_response_pong, td, tbx_free, td->dt);
         td->id = gop_id(gop);
         gop_set_private(gop, td);
         gop_opque_add(q, gop);
@@ -660,7 +666,8 @@ void *client_test_thread(apr_thread_t *th, void *arg)
 
     log_printf(0, "END\n");
 
-    printf("Total Tasks failed: %d\n", nfail);
+    printf("Total Tasks failed: %d\n", nfail_total);
+    test_failures = nfail_total;
 
     return(NULL);
 }
@@ -806,7 +813,7 @@ int server_handle_deferred(gop_mq_socket_t *sock)
             log_printf(0, "ERROR:  Failed sending deferred message to host=%s error=%d\n", client_host, err);
         }
 
-        free(defer);
+        tbx_free(defer);
     }
 
     return(err);
@@ -1220,7 +1227,7 @@ int main(int argc, char **argv)
     int i;
     int volatile start_option;  //** This disables optimizing the arg loop and getting a warning. 
     char v;
-    char *logfile;
+    char *logfile, *keydir;
     int dlevel;
 
     if (argc < 2) {
@@ -1265,6 +1272,12 @@ int main(int argc, char **argv)
     printf("server_host=%s client_host=%s\n", server_host, client_host);
 
     gop_init_opque_system();
+    tbx_random_startup();
+
+    //** The thread pools and portals register SIGUSR1 info handlers, which need this set up first
+    tbx_siginfo_install(NULL, SIGUSR1);
+
+    keydir = mq_test_keys_create(server_host, client_host);
 
     apr_pool_create(&mpool, NULL);
     assert_result(apr_thread_mutex_create(&lock, APR_THREAD_MUTEX_DEFAULT, mpool), APR_SUCCESS);
@@ -1309,6 +1322,10 @@ int main(int argc, char **argv)
 
     gop_shutdown();
 
-    return(0);
+    mq_test_keys_destroy(keydir);
+    tbx_siginfo_shutdown();
+    tbx_random_shutdown();
+
+    return((test_failures == 0) ? 0 : 1);
 }
 

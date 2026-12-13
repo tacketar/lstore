@@ -19,12 +19,16 @@
 #include <gop/mq_stream.h>
 #include <gop/opque.h>
 #include <gop/portal.h>
+#include <signal.h>
 #include <tbx/apr_wrapper.h>
 #include <tbx/log.h>
 #include <tbx/random.h>
+#include <tbx/siginfo.h>
 #include <tbx/string_token.h>
 #include <tbx/type_malloc.h>
 #include <unistd.h>
+
+#include "mq_test_keys.h"
 
 #define MQS_TEST_KEY  "mqs_test"
 #define MQS_TEST_SIZE 8
@@ -75,6 +79,7 @@ int host_id_len = 13;
 
 mq_pipe_t control_efd[2];
 int shutdown_everything = 0;
+int test_failures = 0;   //** Set by the client thread and used for the exit code
 gop_thread_pool_context_t *tp = NULL;
 
 //***********************************************************************
@@ -185,7 +190,7 @@ gop_op_status_t client_read_stream(void *task_arg, int tid)
 fail:
     err = gop_mqs_id(mqs);
     gop_mq_stream_destroy(mqs);
-    free(buffer);
+    tbx_free(buffer);
 
     log_printf(5, "END msid=%d status=%d %d\n", err, status.op_status, status.error_code);
 
@@ -350,7 +355,7 @@ int client_consume_result(gop_op_generic_t *gop)
     tbx_log_flush();
 
     gop_free(gop, OP_DESTROY);
-    free(op);
+    tbx_free(op);
 
     return(n);
 }
@@ -416,6 +421,7 @@ void *client_test_thread(apr_thread_t *th, void *arg)
     gop_waitall(gop);
     n += client_consume_result(gop);
 
+    test_failures += n;
     if (n != 0) {
         log_printf(0, "END:  ERROR with %d basic tests\n", n);
     } else {
@@ -444,6 +450,7 @@ void *client_test_thread(apr_thread_t *th, void *arg)
         n += client_consume_result(gop);
     }
 
+    test_failures += n;
     if (n != 0) {
         log_printf(0, "END:  ERROR with %d bulk tests\n", n);
     } else {
@@ -654,7 +661,7 @@ int main(int argc, char **argv)
     int64_t lsize = 0;
     char buf1[256], buf2[256], c;
     char *logfile = NULL;
-    char *host_string_converted;
+    char *host_string_converted, *keydir;
     gop_mq_socket_context_t *ctx;
 
     ll = 0;
@@ -734,6 +741,11 @@ int main(int argc, char **argv)
     if (logfile != NULL) tbx_log_open(logfile, 0);
     if (lsize != 0) tbx_set_log_maxsize(lsize);
 
+    //** The thread pool and portals register SIGUSR1 info handlers, which need this set up first
+    tbx_siginfo_install(NULL, SIGUSR1);
+
+    keydir = mq_test_keys_create(server_host_string, client_host_string);
+
     tp = gop_tp_context_create("TP", 1, 100, 10);
 
     tbx_set_log_level(ll);
@@ -779,7 +791,13 @@ int main(int argc, char **argv)
 
     gop_shutdown();
 
-    free(test_data);
-    return(0);
+    mq_test_keys_destroy(keydir);
+    tbx_siginfo_shutdown();
+    tbx_random_shutdown();
+
+    tbx_free(test_data);
+
+    printf("Total tests failed: %d\n", test_failures);
+    return((test_failures == 0) ? 0 : 1);
 }
 
