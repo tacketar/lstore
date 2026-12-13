@@ -848,7 +848,6 @@ gop_op_status_t lio_remove_regex_object_fn(void *arg, int id)
             if (status2.op_status != OP_STATE_SUCCESS) {
                 log_printf(1, "ERROR: Failed with gid=%d\n", gop_id(gop));
                 notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_remove_regex_fn - Failed with gid=%d\n", gop_id(gop));
-                nfailed++;
             }
             gop_free(gop, OP_DESTROY);
         }
@@ -859,6 +858,7 @@ gop_op_status_t lio_remove_regex_object_fn(void *arg, int id)
     os_destroy_object_iter(op->lc->os, it);
 
     opque_waitall(q);
+    nfailed = gop_opque_tasks_failed(q);  //** Counts every failed remove, including the ones collected above
     gop_opque_free(q, OP_DESTROY);
 
     status.op_status = (nfailed > 0) ? OP_STATE_FAILURE : OP_STATE_SUCCESS;
