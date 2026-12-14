@@ -9,6 +9,10 @@
 #**             checks a missing start directory and a missing DB exit 1.  Then merges changelog entries for objects
 #**             that moved, were renamed or removed, looks up through the in-memory LUT, and checks 0 shards is refused.
 #**             Merging entries again, ones the DB already has and ones with paths from before a move, can't change the DB
+#**   inode_race  inode_race: a merge racing the server's own DB updates, made deterministic.  A rename is made at the
+#**             racy moment, with the DB update the server makes for it landing before the merge writes and after.  The
+#**             merge used to remove the renamed directory's entries, store an object with parent 0, or store an
+#**             object's old name over the server's new one
 #**   create    create_test: lio_mkpath_gop() with an id, one level and several, and a create with an exnode given.  Then
 #**             lio_touch -ex and lio_mkdir -ex.  The exnode used to be freed twice, or before it was used
 #**   inode_live  The live server's inode DB.  First system.inode is set to shorter values than it had, which used to
@@ -202,6 +206,19 @@ inode() {
     echo "RESULT inode DB: $([ -z "$bad" ] && echo "PASS ($n checks)" || echo "FAIL ($(printf "$bad" | wc -l) of $n wrong)")"
 }
 
+inode_race() {
+    echo "=== inode DB merge racing the server's own updates"
+    local C D=$HT_NORMAL/inode_race_$HT_TAG DB=$HT_WORK/inode_race_db o=$HT_OUT/inode_race.out e x rc
+    C=$(ht_prog inode_race) || return 1
+    ht_lio lio_rm -rd 10 "@:$D" > /dev/null 2>&1; rm -rf "${DB:?}"; mkdir -p "$DB"
+    "$C" -c "$HT_CFG" -log "$HT_OUT/inode_race.log" "@:$D" "$DB" > "$o" 2>&1; rc=$?
+    e=$(ht_asan "$o"); x=$(grep -a '^RESULT: ' "$o" | sed 's/^RESULT: [A-Z]* //')
+    grep -a '  WRONG ' "$o" | head -${LINES_MAX:-10}
+    [ -n "$e" ] && echo "  WRONG  Sanitizer: $e"
+    echo "RESULT inode race: $([ $rc -eq 0 ] && [ -z "$e" ] && grep -aq '^RESULT: PASS' "$o" && echo PASS || echo FAIL) ${x:-"(inode_race did not finish)"}"
+    ht_lio lio_rm -rd 10 "@:$D" > /dev/null 2>&1; rm -rf "${DB:?}"
+}
+
 create() {
     echo "=== creates: lio_mkpath_gop(), and with an exnode given"
     local C D=$HT_NORMAL/create_test_$HT_TAG o=$HT_OUT/create_test.out e x t rc n=0 bad=""
@@ -381,7 +398,7 @@ inode_live() {
     fi
 }
 
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode create inode_live)
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode inode_race create inode_live)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }
