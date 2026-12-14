@@ -1550,20 +1550,23 @@ gop_op_generic_t *osrc_move_attr(lio_object_service_fn_t *os, lio_creds_t *creds
 
 //*************************************************************
 //  osf_store_val - Stores the return attribute value
+//     Returns -1 if the value couldn't be read from the stream
 //*************************************************************
 
 int osrc_store_val(gop_mq_stream_t *mqs, int src_size, void **dest, int *v_size)
 {
     char *buf;
+    int err, allocated;
 
+    allocated = 0;
     if (*v_size >= 0) {
         if (src_size < 0) {    //** Buffer to small so just return the size
             *v_size = src_size;
             return(0);
         } else if (*v_size < src_size) {
             *v_size = -src_size;
-            gop_mq_stream_read(mqs, NULL, src_size);  //** This drops the values
-            return(1);
+            err = gop_mq_stream_read(mqs, NULL, src_size);  //** This drops the values
+            return((err == 0) ? 1 : -1);
         } else if (dest && (*v_size > src_size)) {
             buf = *dest;
             buf[src_size] = 0;  //** IF have the space NULL terminate
@@ -1573,19 +1576,28 @@ int osrc_store_val(gop_mq_stream_t *mqs, int src_size, void **dest, int *v_size)
             tbx_type_malloc(*dest, char, src_size+1);
             buf = *dest;
             buf[src_size] = 0;  //** IF have the space NULL terminate
+            allocated = 1;
         } else {
             *v_size = src_size;
             if (dest) *dest = NULL;
-            if (src_size > 0) gop_mq_stream_read(mqs, NULL, src_size);  //** Just drop it
-            return(0);
+            err = (src_size > 0) ? gop_mq_stream_read(mqs, NULL, src_size) : 0;  //** Just drop it
+            return((err == 0) ? 0 : -1);
         }
     }
 
     *v_size = src_size;
     if (dest) {
-        gop_mq_stream_read(mqs, *dest, src_size);
+        err = gop_mq_stream_read(mqs, *dest, src_size);
     } else {
-        gop_mq_stream_read(mqs, NULL, src_size);  //** Just drop it
+        err = gop_mq_stream_read(mqs, NULL, src_size);  //** Just drop it
+    }
+
+    if (err != 0) {
+        if (allocated) {  //** Don't hand back a partial value
+            tbx_free(*dest);
+            *dest = NULL;
+        }
+        return(-1);
     }
 
     return(0);
@@ -1632,7 +1644,10 @@ gop_op_status_t osrc_response_get_multiple_attrs(void *task_arg, int tid)
             goto fail;
         }
 
-        osrc_store_val(mqs, len, &(ma->val[i]), &(ma->v_size[i]));
+        if (osrc_store_val(mqs, len, &(ma->val[i]), &(ma->v_size[i])) < 0) {
+            status = gop_failure_status;
+            goto fail;
+        }
         log_printf(15, "val[%d]=%s\n", i, (char *)ma->val[i]);
     }
 
@@ -1978,7 +1993,16 @@ int osrc_next_attr(os_attr_iter_t *oit, char **key, void **val, int *v_size)
     }
 
     *v_size = it->v_max;
-    osrc_store_val(it->mqs, n, val, v_size);
+    if (osrc_store_val(it->mqs, n, val, v_size) < 0) {
+        log_printf(5, "ERROR reading value!");
+        if (key != NULL) {
+            tbx_free(*key);
+            *key = NULL;
+        }
+        *v_size = -1;
+        it->no_more_attr = 1;
+        return(-2);
+    }
 
     //** Do some key/val ptr manging for reporting
     char *k, *v;
@@ -2159,16 +2183,19 @@ int osrc_next_object(os_object_iter_t *oit, char **fname, int *prefix_len)
 
     //** Read the object type
     ftype = gop_mq_stream_read_varint(it->mqs, &err);
-    if (err != 0) {
+    if (err != 0) {  //** The server always ends the list with a 0, so this is an error and not the end
         log_printf(5, "ERROR reading object type!\n");
-        return(0);
+        *fname = NULL;
+        *prefix_len = -1;
+        return(-1);
     }
 
-    //** Last object so return
+    //** Last object so return.  A negative type means the server's iterator failed so pass it on as an error
     if (ftype <= 0) {
         *fname = NULL;
         *prefix_len = -1;
         it->finished = 1;
+        if (ftype < 0) log_printf(1, "ERROR the server failed listing the objects! ftype=%d\n", ftype);
         log_printf(5, "No more objects\n");
         return(ftype);
     }
@@ -2207,11 +2234,18 @@ int osrc_next_object(os_object_iter_t *oit, char **fname, int *prefix_len)
             n = gop_mq_stream_read_varint(it->mqs, &err);
             if (err != 0) {
                 log_printf(5, "ERROR reading attribute #%d!", i);
+                tbx_free(*fname);
+                *fname = NULL;
                 return(-1);
             }
 
             it->v_size[i] = it->v_size_initial[i];
-            osrc_store_val(it->mqs, n, &(it->val[i]), &(it->v_size[i]));
+            if (osrc_store_val(it->mqs, n, &(it->val[i]), &(it->v_size[i])) < 0) {
+                log_printf(5, "ERROR reading attribute #%d value!", i);
+                tbx_free(*fname);
+                *fname = NULL;
+                return(-1);
+            }
             log_printf(15, "val[%d]=%s\n", i, (char *)it->val[i]);
         }
     } else if (it->ait != NULL) {  //It's a regex for the attributes so reset the attr iter
@@ -2808,10 +2842,14 @@ int osrc_next_fsck(lio_object_service_fn_t *os, os_fsck_iter_t *oit, char **bad_
         return(OS_FSCK_ERROR);
     }
 
-    //** Check if Last bad object. If so return
+    //** Check if Last bad object. If so return.  A negative length means the server's scan failed.
     if (n <= 0) {
-        log_printf(5, "Finished No more bad objects found\n");
         it->finished = 1;
+        if (n < 0) {
+            log_printf(1, "ERROR the server's fsck scan failed!\n");
+            return(OS_FSCK_ERROR);
+        }
+        log_printf(5, "Finished No more bad objects found\n");
         return(OS_FSCK_FINISHED);
     }
 

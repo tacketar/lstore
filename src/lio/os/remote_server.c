@@ -3095,8 +3095,10 @@ fail:
         if (err != 0) break;  //** Got a write error so break;
     }
 
-    //** Flag this as the last object
-    n = tbx_zigzag_encode(0, tbuf);
+    //** Flag this as the last object.  If the iterator failed send its error instead so the client doesn't
+    //** take a partial list as the whole thing.  Clients return a negative type as an error.
+    if (ftype < 0) log_printf(1, "ERROR iterating objects! ftype=%d\n", ftype);
+    n = tbx_zigzag_encode(((ftype < 0) ? ftype : 0), tbuf);
     gop_mq_stream_write(mqs, tbuf, n);
 
     //** Destroy the object iterator
@@ -3280,10 +3282,19 @@ fail:
 
 
         tbx_free(fname);
+
+        if (err != 0) break;  //** Got a write error so stop before the iterator hands us another name
     }
 
-    //** Flag this as the last object
-    gop_mq_stream_write(mqs, null, null_len);
+    //** Flag this as the last object.  If the iterator failed send its error instead so the client doesn't
+    //** take a partial list as the whole thing.  Clients return a negative type as an error.
+    if (ftype < 0) {
+        log_printf(1, "ERROR iterating objects! ftype=%d\n", ftype);
+        n = tbx_zigzag_encode(ftype, tbuf);
+        gop_mq_stream_write(mqs, tbuf, n);
+    } else {
+        gop_mq_stream_write(mqs, null, null_len);
+    }
 
     //** Destroy the object iterator
     os_destroy_object_iter(osrs->os_child, it);
@@ -3564,6 +3575,12 @@ fail:
     while (((fsck_err = os_next_fsck(osrs->os_child, it, &bad_fname, &bad_atype)) != OS_FSCK_FINISHED) && (err == 0)) {
         osrs_update_active_table(os, fhid);  //** Update the active log
 
+        if (fsck_err == OS_FSCK_ERROR) {  //** The scan itself failed.  There's no object to send
+            log_printf(1, "ERROR the fsck scan failed!\n");
+            if (bad_fname) tbx_free(bad_fname);
+            break;
+        }
+
         log_printf(5, "err=%d bad_fname=%s bad_atype=%d\n", err, bad_fname, bad_atype);
         len = strlen(bad_fname);
         n = tbx_zigzag_encode(len, tbuf);
@@ -3574,10 +3591,13 @@ fail:
         n = tbx_zigzag_encode(bad_atype, tbuf);
         n += tbx_zigzag_encode(fsck_err, &(tbuf[n]));
         err += gop_mq_stream_write(mqs, tbuf, n);
+
+        if (err != 0) break;  //** Got a write error so stop before the iterator hands us another name
     }
 
-    //** Flag this as the last object
-    n = tbx_zigzag_encode(0, tbuf);
+    //** Flag this as the last object.  A negative length tells the client the scan failed.  Older clients
+    //** take any length <= 0 as the end.
+    n = tbx_zigzag_encode(((fsck_err == OS_FSCK_ERROR) ? -1 : 0), tbuf);
     gop_mq_stream_write(mqs, tbuf, n);
 
     //** Destroy the object iterator
