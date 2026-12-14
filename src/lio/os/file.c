@@ -644,6 +644,10 @@ int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
     simple_change = 0;
     if (fd->object_name == NULL) { *atype = OS_OBJECT_VIRTUAL_FLAG; return(1); }
     if (v_size <= 0) return(1);  //** We don't support wiping it
+    if (v_size >= (int)sizeof(inode)) {  //** Too long to be an inode and its parent, and it wouldn't fit below
+        notify_printf(osf->olog, 1, creds, "ERROR: OSF_SET_ATTR system.inode value too long fname=%s v_size=%d\n", fd->opath, v_size);
+        return(1);
+    }
 
     //** Fetch the current inode value if available and remove it from the InodeDB and LUT
     at2 = 0;
@@ -661,7 +665,10 @@ int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
     }
 
     //** Loop until we get a unique value
+    //** The value isn't NULL terminated, and the buffer still has the current inode and whatever earlier calls left past
+    //** it.  So terminate it, or sscanf() keeps going into those digits and stores the entry under the wrong inode or parent
     memcpy(inode, val, v_size);
+    inode[v_size] = '\0';
     ilen = v_size;
     ino = OS_INODE_MISSING;
     got_parent = sscanf(inode, XIDT " " XIDT, &ino, &parent);
@@ -864,7 +871,8 @@ int va_inode_lookup_get_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t 
         return(0);
     }
 
-    //** Now look it up
+    //** Now look it up.  n is the number of entries found and is 0 if it isn't there
+    n = 0;
     if (osf->ilut) {
         os_inode_lookup_path_with_lut(osf->inode_ctx, osf->ilut, ino, inode, ftype, dentry, &n);
     } else if (osf->inode_ctx) {
