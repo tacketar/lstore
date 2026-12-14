@@ -6573,6 +6573,10 @@ int osfile_next_attr(os_attr_iter_t *oit, char **key, void **val, int *v_size)
     }
 
     while ((entry = readdir(it->d)) != NULL) {
+        //** A stored file with a virtual attribute's name, like system.inode, is read through the virtual attribute,
+        //** so the loop above already returned it if it matched.  The table doesn't change once the service is up.
+        if (apr_hash_get(osf->vattr_hash, entry->d_name, APR_HASH_KEY_STRING) != NULL) continue;
+
         for (i=0; i<rex->n; i++) {
             n = (rex->regex_entry[i].fixed == 1) ? strcmp(rex->regex_entry[i].expression, entry->d_name) : regexec(&(rex->regex_entry[i].compiled), entry->d_name, 0, NULL, 0);
             log_printf(15, "key=%s match=%d\n", entry->d_name, n);
@@ -7596,6 +7600,11 @@ int osf_next_fsck(os_fsck_iter_t *oit, char **fname)
 
     //** Use the object iterator
     atype = os_next_object(it->os, it->it, fname, &prefix_len);
+    if (atype < 0) {  //** The iterator failed.  Don't test the type bits since every bit is set
+        log_printf(1, "ERROR iterating objects! atype=%d\n", atype);
+        *fname = NULL;
+        return(atype);
+    }
 
     if (atype & OS_OBJECT_DIR_FLAG) {  //** Got a directory so prep scanning it for next round
         faname = object_attr_dir(it->os, osf->file_path, *fname, OS_OBJECT_DIR_FLAG);
@@ -7674,6 +7683,12 @@ int osfile_next_fsck(lio_object_service_fn_t *os, os_fsck_iter_t *oit, char **ba
     int err;
 
     while ((atype = osf_next_fsck(oit, &fname)) != 0) {
+        if (atype < 0) {  //** The scan failed so we can't say the rest is clean
+            *bad_atype = 0;
+            *bad_fname = NULL;
+            return(OS_FSCK_ERROR);
+        }
+
         if (atype & (OS_OBJECT_ANYFILE_FLAG|OS_OBJECT_SYMLINK_FLAG)) {   //** File, FIFO, socket or symlink object
             err = osf_fsck_check_file(it->os, it->creds, fname, OS_FSCK_MANUAL);
             it->n_objects_processed_file++;
