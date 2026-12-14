@@ -6,7 +6,19 @@
 #**             each suite makes in turn.  Each run has to finish without a hang, a leak, a sanitizer error, or
 #**             leaving anything behind.  About 7 minutes
 #**   inode     lio_inode_mgmt: builds an inode DB of a small tree in $HT_WORK, looks every object up, deletes one, and
-#**             checks a missing start directory and a missing DB exit 1
+#**             checks a missing start directory and a missing DB exit 1.  Then merges changelog entries for objects
+#**             that moved, were renamed or removed, looks up through the in-memory LUT, and checks 0 shards is refused.
+#**             Merging entries again, ones the DB already has and ones with paths from before a move, can't change the DB
+#**   create    create_test: lio_mkpath_gop() with an id, one level and several, and a create with an exnode given.  Then
+#**             lio_touch -ex and lio_mkdir -ex.  The exnode used to be freed twice, or before it was used
+#**   inode_live  The live server's inode DB.  First system.inode is set to shorter values than it had, which used to
+#**             put the entry under the wrong inode or parent.  Then the live DB under load.  4 processes make file and directory changes through FUSE while
+#**             the server merges changelogs made the normal way (lio_inode_mgmt --generate, then --missing against the
+#**             live DB), plus an entry for every object and stale ones.  Then the live DB has to match the tree, removed
+#**             objects have to be gone from it, and the files have to hold what was written.  Needs your own lio_server
+#**             on this host with inode_path set, and skips otherwise.  INODE_LIVE_SECS sets how long the load runs
+#**             (180).  The merge reads the changelog_name and writes the mergelog_name in the server's config, so start
+#**             it with those in $HT_WORK (see the README).  About 4 minutes
 . "$(dirname "$0")/env.sh"
 
 P=$(ht_prog os_test) || exit 1
@@ -73,8 +85,8 @@ inode() {
     im() { ht_lio lio_inode_mgmt "$@" > "$o" 2>&1; rc=$?; local e; e=$(ht_asan "$o"); [ -n "$e" ] && bad="$bad  WRONG  lio_inode_mgmt $*: Sanitizer: $e\n"; return $rc; }
 
     ht_lio lio_rm -rd 5 "@:$T" > /dev/null 2>&1; rm -rf "${DB:?}"
-    for x in "" /sub /sub/s2; do ht_lio lio_mkdir "@:$T$x" > /dev/null 2>&1; done
-    ht_lio lio_touch "@:$T/f1" "@:$T/sub/f2" "@:$T/sub/s2/f3" > /dev/null 2>&1
+    for x in "" /sub /sub/s2 /ma /mb /ma/md; do ht_lio lio_mkdir "@:$T$x" > /dev/null 2>&1; done
+    ht_lio lio_touch "@:$T/f1" "@:$T/sub/f2" "@:$T/sub/s2/f3" "@:$T/ma/mf" "@:$T/ma/md/mg" > /dev/null 2>&1
     objs="$T $T/f1 $T/sub $T/sub/f2 $T/sub/s2 $T/sub/s2/f3"
 
     im --generate 2 "$DB" 5 "$T"
@@ -103,12 +115,273 @@ inode() {
     im --dest "$HT_WORK/no_such_inode_db" --lookup 12345
     check "$([ $rc -eq 1 ] && echo ok)" "lookup in a DB that doesn't exist: rc=$rc, should be 1"
 
-    rm -rf "${DB:?}" "${DB:?}.missing"; ht_lio lio_rm -rd 5 "@:$T" > /dev/null 2>&1
+    #** Merging changelog entries, which the server's merge thread does too.  Something that moved has to end up at its
+    #** new path.  The repair used to add the new entries and then remove the old ones by inode, which took it out again.
+    #** An entry for a directory whose path is gone used to crash
+    local CL=$HT_WORK/inode_test_changelog mf md mg ma mb r list
+    rm -f "${CL:?}.all"
+    mf=$(ino_of "$T/ma/mf"); md=$(ino_of "$T/ma/md"); mg=$(ino_of "$T/ma/md/mg"); ma=$(ino_of "$T/ma"); mb=$(ino_of "$T/mb")
+    #** Each entry merged is also kept in $CL.all so they can all be merged again below
+    merge() { printf "MISSING-INODE %s %s %s\n" "$1" "$2" "$3" | tee -a "$CL.all" > "$CL"; im --merge "$CL" --dest "$DB"; check "$([ $rc -eq 0 ] && echo ok)" "merge for $4: rc=$rc"; }
+    path_is() {   #** path_is inode expected_path what
+        im --dest "$DB" --lookup "$1"; p=$(sed -n 's/^0: PATH //p' "$o"); [ -z "$p" ] && grep -aq '^0: ERROR' "$o" && p=ERROR
+        check "$([ "$p" = "$2" ] && echo ok)" "$3: the DB has \"$p\" instead of $2"
+    }
+    merge "$mb" 2 "$T/gone" "a directory with a path that's gone"
+    path_is "$mb" "$T/mb" "a directory with a path that's gone"
+    ht_lio lio_mv "@:$T/ma/mf" "@:$T/mb/mf" > /dev/null 2>&1
+    merge "$mf" 1 "$T/mb/mf" "a file moved to another directory"
+    path_is "$mf" "$T/mb/mf" "a file moved to another directory"
+    ht_lio lio_mv "@:$T/ma/md" "@:$T/mb/md" > /dev/null 2>&1
+    merge "$md" 2 "$T/mb/md" "a directory moved"
+    path_is "$md" "$T/mb/md" "a directory moved"
+    path_is "$mg" "$T/mb/md/mg" "the file in a moved directory"
+    ht_lio lio_mv "@:$T/ma" "@:$T/ma2" > /dev/null 2>&1
+    merge "$ma" 2 "$T/ma2" "a directory renamed"
+    path_is "$ma" "$T/ma2" "a directory renamed"
+    ht_lio lio_rm "@:$T/mb/mf" > /dev/null 2>&1
+    merge "$mf" 1 "$T/mb/mf" "a removed file"
+    path_is "$mf" ERROR "a removed file"
+
+    #** Merging entries the DB already has must leave it alone.  --fsck compares 2 DBs both ways, inode and dir DBs, and
+    #** lists every difference, so it has to find none
+    same_db() {   #** same_db reference_db db what
+        im --fsck --src "$1" --dest "$2"
+        local d; d=$(grep -aE '^(MISSING|MISMATCH|ORPHAN|ERROR)' "$o")
+        check "$([ $rc -eq 0 ] && [ -z "$d" ] && echo ok)" "$3 changed the DB: rc=$rc $(echo "$d" | head -2 | tr '\n' ' ')"
+    }
+    #** It's compared after every merge.  A merge that breaks an entry that matched, also sees it doesn't match the next
+    #** time and repairs it, so 2 merges in a row can hide it
+    #** All the entries merged above, again, twice.  The 2nd time is through the in-memory LUT, which the server can use
+    rm -rf "${DB:?}.snap"; cp -a "$DB" "$DB.snap"
+    im --merge "$CL.all" --dest "$DB"; check "$([ $rc -eq 0 ] && echo ok)" "merging all the entries above again: rc=$rc"
+    same_db "$DB.snap" "$DB" "merging the entries above again"
+    im --lut 1000 0.5 100 100 --merge "$CL.all" --dest "$DB"; check "$([ $rc -eq 0 ] && echo ok)" "merging them a 3rd time through the LUT: rc=$rc"
+    same_db "$DB.snap" "$DB" "merging the entries above a 3rd time through the LUT"
+
+    #** An entry for every object as it is now, merged twice into a copy of a DB just made of the tree
+    rm -rf "${DB:?}.ref" "${DB:?}.re"
+    im --generate 2 "$DB.ref" 5 "$T"; check "$([ $rc -eq 0 ] && echo ok)" "generating a DB of the tree as it is now: rc=$rc"
+    cp -a "$DB.ref" "$DB.re"
+    #** The listing includes $T itself
+    ht_lio lio_getattr -rd 10 -t 3 -al system.inode,os.type "@:$T" 2>/dev/null | \
+        awk '/^object=/ {p=substr($0, 8)} /^\tsystem.inode=/ {i=substr($0, 15)} /^\tos.type=/ {printf "MISSING-INODE %s %s %s\n", i, substr($0, 10), p}' > "$CL"
+    x=$(wc -l < "$CL")
+    check "$([ "$x" -eq 10 ] && echo ok)" "listing the tree for its entries found $x objects instead of 10"
+    im --merge "$CL" --dest "$DB.re"; check "$([ $rc -eq 0 ] && echo ok)" "merging an entry for every object: rc=$rc"
+    same_db "$DB.ref" "$DB.re" "merging an entry for every object as it is now"
+    im --merge "$CL" --dest "$DB.re"; check "$([ $rc -eq 0 ] && echo ok)" "merging an entry for every object again: rc=$rc"
+    same_db "$DB.ref" "$DB.re" "merging an entry for every object a 2nd time"
+
+    #** Entries from an older changelog, with the paths things had before the moves and renames above.  Those paths are
+    #** gone now, so nothing may be moved back or removed
+    printf "MISSING-INODE %s 2 %s\nMISSING-INODE %s 1 %s\nMISSING-INODE %s 2 %s\n" "$md" "$T/ma/md" "$mg" "$T/ma/md/mg" "$ma" "$T/ma" > "$CL"
+    im --merge "$CL" --dest "$DB.re"; check "$([ $rc -eq 0 ] && echo ok)" "merging entries with paths from before the moves: rc=$rc"
+    same_db "$DB.ref" "$DB.re" "merging entries with paths from before the moves"
+
+    #** Lookups through the in-memory LUT have to give what the DB does: an object, the root, an inode that isn't there,
+    #** and the root again.  The root after another lookup used to reuse that lookup's freed names
+    im --dest "$DB" --lookup "$(ino_of "$T")"; r=$(sed -n 's/^0: INODE \([0-9]*\).*/\1/p' "$o")
+    list="$(ino_of "$T/sub/f2") $r 12345 $r"
+    im --dest "$DB" --lookup $list; grep -a '^[0-9]*: ' "$o" > "$o.db"
+    im --lut 1000 0.5 100 100 --dest "$DB" --lookup $list; grep -a '^[0-9]*: ' "$o" > "$o.lut"
+    check "$([ $rc -eq 0 ] && grep -aq '^1: PATH /$' "$o.lut" && cmp -s "$o.lut" "$o.db" && echo ok)" "lookups through the LUT (rc=$rc) don't match the DB's: $(diff "$o.db" "$o.lut" | grep -a '^[<>]' | head -2 | tr '\n' ' ')"
+
+    #** The shard count has to be > 0.  0 used to divide by zero, and left the 0 behind for the next open
+    rm -rf "${DB:?}.zero" "${DB:?}.bad"
+    im --generate 0 "$DB.zero" 5 "$T"
+    check "$([ $rc -eq 1 ] && [ ! -e "$DB.zero" ] && echo ok)" "generate with 0 shards: rc=$rc, should be 1 and make nothing"
+    cp -a "$DB" "$DB.bad"; echo 0 > "$DB.bad/inode/n_shards"
+    im --dest "$DB.bad" --lookup 12345
+    check "$([ $rc -eq 1 ] && grep -aq 'Bad shard count' "$o" && echo ok)" "lookup in a DB whose n_shards is 0: rc=$rc, should be 1 with an error"
+
+    rm -rf "${DB:?}" "${DB:?}.missing" "${DB:?}.zero" "${DB:?}.bad" "${DB:?}.snap" "${DB:?}.ref" "${DB:?}.re"
+    rm -f "${CL:?}" "${CL:?}.all" "${o:?}.db" "${o:?}.lut"
+    ht_lio lio_rm -rd 5 "@:$T" > /dev/null 2>&1
     [ -n "$bad" ] && printf "$bad" | head -${LINES_MAX:-10}
     echo "RESULT inode DB: $([ -z "$bad" ] && echo "PASS ($n checks)" || echo "FAIL ($(printf "$bad" | wc -l) of $n wrong)")"
 }
 
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode)
+create() {
+    echo "=== creates: lio_mkpath_gop(), and with an exnode given"
+    local C D=$HT_NORMAL/create_test_$HT_TAG o=$HT_OUT/create_test.out e x t rc n=0 bad=""
+    check() { n=$((n+1)); [ "$1" = ok ] || bad="$bad  WRONG  $2\n"; }
+    attr() { ht_lio lio_getattr -rd 0 -t 3 -new_obj "" -end_obj "" -attr_fmt "%.0s%s" -al "$1" "@:$2" 2>/dev/null; }   #** Files or directories
+    C=$(ht_prog create_test) || return 1
+    ht_lio lio_rm -rd 5 "@:$D" > /dev/null 2>&1
+
+    #** create_test: both parts
+    "$C" -c "$HT_CFG" -log "$HT_OUT/create_test.log" "@:$D" > "$o" 2>&1; rc=$?
+    e=$(ht_asan "$o"); x=$(grep -a '^RESULT: ' "$o" | sed 's/^RESULT: [A-Z]* //')
+    check "$([ $rc -eq 0 ] && [ -z "$e" ] && grep -aq '^RESULT: PASS' "$o" && echo ok)" "create_test: rc=$rc ${x:-it did not finish} ${e:+Sanitizer: $e}"
+    bad="$bad$(grep -a '  WRONG ' "$o" | sed 's/$/\\n/' | tr -d '\n')"
+    grep -a "^NOTE" "$o"
+
+    #** lio_touch -ex and lio_mkdir -ex freed the exnode before the creates used it.  Two paths each, so two creates use it
+    attr system.exnode "$D/f0" > "$o.fex"; attr system.exnode "$D" > "$o.dex"
+    ht_lio lio_touch -ex "$o.fex" "@:$D/tx1" "@:$D/tx2" > "$o.tool" 2>&1; rc=$?; e=$(ht_asan "$o.tool")
+    check "$([ $rc -eq 0 ] && [ -z "$e" ] && echo ok)" "lio_touch -ex: rc=$rc ${e:+Sanitizer: $e}"
+    for t in tx1 tx2; do
+        x=$(attr system.inode "$D/$t")
+        check "$([ "$(attr os.type "$D/$t")" = 1 ] && [[ "$x" =~ ^[0-9]+$ ]] && echo ok)" "lio_touch -ex: $D/$t isn't a file with an inode: os.type=$(attr os.type "$D/$t") system.inode=\"$x\""
+    done
+    ht_lio lio_mkdir -ex "$o.dex" "@:$D/mx1" "@:$D/mx2" > "$o.tool" 2>&1; rc=$?; e=$(ht_asan "$o.tool")
+    check "$([ $rc -eq 0 ] && [ -z "$e" ] && echo ok)" "lio_mkdir -ex: rc=$rc ${e:+Sanitizer: $e}"
+    for t in mx1 mx2; do
+        check "$([ "$(attr os.type "$D/$t")" = 2 ] && [ "$(attr system.exnode "$D/$t")" = "$(cat "$o.dex")" ] && echo ok)" "lio_mkdir -ex: $D/$t isn't a directory with the exnode given: os.type=$(attr os.type "$D/$t")"
+    done
+
+    rm -f "$o.fex" "$o.dex" "$o.tool"; ht_lio lio_rm -rd 5 "@:$D" > /dev/null 2>&1
+    [ -n "$bad" ] && printf "$bad" | head -${LINES_MAX:-10}
+    echo "RESULT create: $([ -z "$bad" ] && echo "PASS ($n checks, create_test $(sed -n 's/^RESULT: PASS //p' "$o"))" || echo "FAIL ($(printf "$bad" | wc -l) wrong)")"
+}
+
+inode_live() {
+    echo "=== live inode DB under load"
+    local T=$HT_NORMAL/inode_live_$HT_TAG W=$HT_WORK/inode_live o=$HT_OUT/inode_live.out secs=${INODE_LIVE_SECS:-180}
+    local n=0 bad="" rc x k e d SP LIVE CL ML ns M pids="" round=0 lists="" t0
+    check() { n=$((n+1)); [ "$1" = ok ] || bad="$bad  WRONG  $2\n"; }
+    im() { ht_lio lio_inode_mgmt "$@" > "$o" 2>&1; rc=$?; local e; e=$(ht_asan "$o"); [ -n "$e" ] && bad="$bad  WRONG  lio_inode_mgmt $*: Sanitizer: $e\n"; return $rc; }
+    skip() { echo "RESULT inode live: SKIP ($1)"; }
+
+    #** It has to be our own server on this host, since the merge is started by a file next to the mergelog and a state dump
+    SP=$(pgrep -u "$(id -u)" -x lio_server)
+    if [ -z "$SP" ] || [ "$(echo $SP | wc -w)" -ne 1 ] || ! ss -ltnp 2>/dev/null | grep ":$HT_SERVER_PORT " | grep -q "pid=$SP,"; then
+        skip "needs your own lio_server on this host listening on $HT_SERVER_PORT"; return 0
+    fi
+    mkdir -p "$W"; touch "$W/ref"; kill -USR1 $SP
+    for x in $(seq 30); do [ "$HT_SERVER_INFO" -nt "$W/ref" ] && break; sleep 1; done
+    sleep 1
+    [ "$HT_SERVER_INFO" -nt "$W/ref" ] || { skip "kill -USR1 didn't update $HT_SERVER_INFO.  Set HT_SERVER_INFO to its info_fname"; return 0; }
+    LIVE=$(sed -n 's/^inode_path = \([^ ]*\)$/\1/p' "$HT_SERVER_INFO" | head -1)
+    CL=$(sed -n 's/^changelog_name = \([^ ]*\) .*/\1/p' "$HT_SERVER_INFO" | head -1)
+    ML=$(sed -n 's/^mergelog_name = \([^ ]*\) .*/\1/p' "$HT_SERVER_INFO" | head -1)
+    x=$(sed -n 's/^#running_merge = \([-0-9]*\) .*/\1/p' "$HT_SERVER_INFO" | head -1)
+    [ -n "$LIVE" ] && [ -n "$CL" ] && [ -n "$ML" ] || { skip "the server doesn't have inode tracking on"; return 0; }
+    [ "$x" = 0 ] || [ "$x" = -2 ] || { skip "the server is already running a merge: running_merge=$x"; return 0; }
+    ns=$(cat "$LIVE/inode/n_shards" 2>/dev/null)
+    [ -n "$ns" ] || { skip "can't read $LIVE/inode/n_shards"; return 0; }
+    ( : >> "$CL" ) 2>/dev/null && ( : >> "$ML" ) 2>/dev/null || { skip "can't write the server's changelog $CL or mergelog $ML"; return 0; }
+    echo "    inode DB $LIVE ($ns shards$(grep -q '^ilut_section = [^(]' "$HT_SERVER_INFO" && echo ", with the LUT")), changelog $CL"
+
+    #** Has the server merge a changelog, the normal way: the changelog in place, then touch <mergelog>.enable and dump
+    #** the state.  A dump right after a merge finishes only cleans it up, so it keeps dumping until the merge starts
+    live_merge() {   #** live_merge changelog what
+        local i e l; l=$(wc -l < "$1")
+        cp "$1" "$CL.tmp" && mv "$CL.tmp" "$CL"; rm -f "$ML"; touch "$ML.enable"
+        for i in $(seq 30); do kill -USR1 $SP; sleep 1; grep -aq "START" "$ML" 2>/dev/null && break; done
+        for i in $(seq 900); do grep -aq "FINISHED\|ABORT" "$ML" 2>/dev/null && break; sleep 1; done
+        e=$(sed -n 's/.*FINISHED. Processed \([0-9]*\) records.*/\1/p' "$ML" 2>/dev/null)
+        check "$([ "$e" = "$l" ] && echo ok)" "$2: the server's merge processed ${e:-no} records of $l: $(tail -1 "$ML" 2>/dev/null)"
+        rm -f "$ML.enable"; cat "$ML" >> "$W/mergelogs" 2>/dev/null
+    }
+    #** A changelog entry for every object in the tree as it is now
+    listing() {
+        ht_lio lio_getattr -rd 20 -t 3 -al system.inode,os.type "@:$T" 2>/dev/null | \
+            awk '/^object=/ {p=substr($0, 8)} /^\tsystem.inode=/ {i=substr($0, 15)} /^\tos.type=/ {printf "MISSING-INODE %s %s %s\n", i, substr($0, 10), p}'
+    }
+    #** The live DB has to match the tree, and the inodes of everything removed have to be gone from it.  A fresh DB of
+    #** the tree is compared with the live one, and the removed inodes are looked up in the live one.  It's only read,
+    #** which RocksDB allows while the server has it open.  Then every object is looked up through the server, the
+    #** way clients see it, which goes through its LUT if it has one
+    verify() {   #** verify what
+        local x d c
+        rm -rf "${W:?}/fresh"; im --generate "$ns" "$W/fresh" 20 "$T"
+        check "$([ $rc -eq 0 ] && ! grep -aq 'ERROR\|NO-INODE' "$o" && echo ok)" "$1: generating a DB of the tree: rc=$rc $(grep -a 'ERROR\|NO-INODE' "$o" | head -2 | tr '\n' ' ')"
+        im --missing --src "$W/fresh" --dest "$LIVE"; d=$(grep -aE '^(MISSING|MISMATCH|ORPHAN|ERROR)' "$o")
+        check "$([ $rc -eq 0 ] && [ -z "$d" ] && echo ok)" "$1: the live DB doesn't match the tree: rc=$rc $(echo "$d" | grep -c .) entries, $(echo "$d" | head -3 | tr '\n' ' ')"
+        cat "$W"/inodes.* | sort -u > "$W/all"; listing | awk '{print $2}' | sort -u > "$W/now"; comm -23 "$W/all" "$W/now" > "$W/gone"
+        rm -f "$W"/gone.[a-z][a-z]; split -l 500 "$W/gone" "$W/gone."; c=0; d=""
+        for x in "$W"/gone.[a-z][a-z]; do
+            [ -f "$x" ] || continue
+            im --dest "$LIVE" --lookup $(cat "$x"); c=$((c + $(grep -ac ': PATH' "$o"))); d="$d$(grep -a ': PATH' "$o" | head -2)"
+        done
+        check "$([ $c -eq 0 ] && echo ok)" "$1: $c of the $(wc -l < "$W/gone") removed objects are still in the live DB: $(echo "$d" | head -2 | tr '\n' ' ')"
+        ht_lio lio_getattr -rd 20 -t 3 -al os.inode.lookup "@:$T" > "$W/lookup" 2>&1
+        d=$(awk '/^object=/ {p=substr($0, 8); n++} /^PATH: / {m++; if (substr($0, 7) != p) print p " -> " substr($0, 7)} END {if (m != n) print n - m " objects with no PATH"}' "$W/lookup")
+        check "$([ -z "$d" ] && [ "$(grep -c '^object=' "$W/lookup")" -gt 4 ] && echo ok)" "$1: the server's os.inode.lookup gives the wrong path: $(echo "$d" | head -3 | tr '\n' ' ')"
+    }
+
+    ht_lio lio_rm -rd 20 "@:$T" > /dev/null 2>&1; ht_lio lio_mkdir "@:$T" > /dev/null 2>&1
+    rm -f "$W"/inodes.* "$W"/load.* "$W"/list.* "$W"/cl.* "$W/mergelogs" "$W/stop"
+
+    #** Setting system.inode, which every create does.  The value isn't NULL terminated, and the server's buffer still had
+    #** the object's current inode and what earlier sets on that thread left in it.  So a shorter value picked up their
+    #** digits, and the entry went under the wrong inode or got a parent that doesn't exist.  A FUSE create came out like
+    #** that.  Each set is checked through the server's os.inode.lookup.<inode>, the way clients see the DB
+    local P v ino old
+    iof() { ht_lio lio_getattr -rd 0 -al system.inode "@:$T/$1" 2>/dev/null | sed -n 's/^\s*system.inode=//p'; }
+    srv_path() { ht_lio lio_getattr -rd 0 -t 2 -al "os.inode.lookup.$1" "@:$T" 2>/dev/null | sed -n 's/^PATH: //p'; }
+    set_is() {   #** set_is object inode what [inode_it_went_under]: the DB has to have the object's path for the inode
+        local p; p=$(srv_path "$2")
+        check "$([ "$p" = "$T/$1" ] && echo ok)" "$3: the server's inode DB has \"$p\" for $2 instead of $T/$1"
+        #** If it went under another inode, point the object at that one so removing it takes the entry with it
+        if [ "$p" != "$T/$1" ] && [ -n "$4" ]; then
+            ht_lio lio_setattr -as "system.inode=$4" "@:$T/$1" > /dev/null 2>&1
+            [ "$(srv_path "$4")" = "$T/$1" ] || bad="$bad  WRONG  $3: couldn't point $T/$1 at the entry under $4, so it stays in the DB\n"
+        fi
+    }
+    P=$(ht_lio lio_getattr -rd 0 -t 2 -al system.inode "@:$T" 2>/dev/null | sed -n 's/^\s*system.inode=//p')
+    ht_lio lio_touch "@:$T/s1" "@:$T/s2" "@:$T/s3" > /dev/null 2>&1
+    v=$(date +%s%N)
+    old=$(iof s1); ino=5${v:0:11}; ht_lio lio_setattr -as "system.inode=$ino" "@:$T/s1" > /dev/null 2>&1
+    set_is s1 "$ino" "setting a shorter inode with no parent" "$ino${old:${#ino}}"
+    ino=6${v:3:15}; ht_lio lio_setattr -as "system.inode=7${v:1:18} $P" -as "system.inode=$ino $P" "@:$T/s2" > /dev/null 2>&1
+    set_is s2 "$ino" "setting a long then a short inode with the parent, in one request"
+    x=9${v:1:18}; ino=8${v:5:10}; ht_lio lio_setattr -as "system.inode=$x" -as "system.inode=$ino" "@:$T/s3" > /dev/null 2>&1
+    set_is s3 "$ino" "setting a long then a short inode with no parent, in one request" "$ino${x:${#ino}}"
+    ht_lio lio_rm "@:$T/s1" "@:$T/s2" "@:$T/s3" > /dev/null 2>&1
+    "$(dirname "$0")/fuse.sh" start low inode_live > "$W/fuse.out" 2>&1 < /dev/null
+    M=$(ht_mnt inode_live)
+    mountpoint -q "$M" || { check no "the FUSE mount: $(tail -1 "$W/fuse.out")"; printf "$bad"; echo "RESULT inode live: FAIL"; return; }
+    for k in 1 2 3 4; do
+        mkdir "$M$T/w$k"
+        timeout $((secs + 900)) python3 "$(dirname "$0")/posix/inode_load.py" "$M$T/w$k" $k "$W/stop" "$W/inodes.$k" > "$W/load.$k" 2>&1 &
+        pids="$pids $!"
+    done
+
+    #** Merge rounds while the load runs.  Each changelog is what --missing finds, then the last round's entries, which
+    #** are stale by now, then an entry for every object as it is now
+    t0=$SECONDS
+    while [ $((SECONDS - t0)) -lt "$secs" ]; do
+        round=$((round + 1))
+        rm -rf "${W:?}/fresh"; im --generate "$ns" "$W/fresh" 20 "$T"
+        im --missing --src "$W/fresh" --dest "$LIVE"; grep -aE '^(MISSING|MISMATCH)-[A-Z]+ [0-9]+ [0-9]+ /' "$o" > "$W/cl.$round"
+        x=$(wc -l < "$W/cl.$round")
+        [ -n "$lists" ] && cat "${lists##* }" >> "$W/cl.$round"
+        listing > "$W/list.$round"; cat "$W/list.$round" >> "$W/cl.$round"; lists="$lists $W/list.$round"
+        live_merge "$W/cl.$round" "merge $round under load"
+        echo "    merge $round: $(wc -l < "$W/cl.$round") entries, $x from --missing, $(grep -ac 'REPAIRING\|REMOVING\|ADDING' "$ML") repairs"
+        sleep 5
+    done
+    touch "$W/stop"; wait $pids
+    for k in 1 2 3 4; do
+        check "$(grep -aq '^RESULT: PASS' "$W/load.$k" && echo ok)" "load $k: $(grep -a 'WRONG\|RESULT' "$W/load.$k" | head -3 | tr '\n' ' ')"
+        echo "    load $k: $(grep -a '^RESULT' "$W/load.$k" | sed 's/^RESULT: //')"
+    done
+
+    #** Nothing has merged since the load stopped, so whatever the merges did under load is still there to find
+    verify "after the load"
+    #** Then everything again with the load stopped: every changelog's entries, stale ones included, and an entry for
+    #** every object.  The DB has to stay the same, and nothing removed may come back
+    cat $lists > "$W/cl.all"; listing >> "$W/cl.all"
+    live_merge "$W/cl.all" "merging every entry again"
+    echo "    merge of every entry again: $(wc -l < "$W/cl.all") entries, $(grep -ac 'REPAIRING\|REMOVING\|ADDING' "$ML") repairs"
+    verify "after merging every entry again"
+    check "$(kill -0 $SP 2>/dev/null && echo ok)" "the server isn't running any more"
+
+    "$(dirname "$0")/fuse.sh" stop inode_live > "$W/fuse_stop.out" 2>&1 < /dev/null
+    check "$(grep -q "^unmounted" "$W/fuse_stop.out" && ! grep -q "AddressSanitizer" "$W/fuse_stop.out" && echo ok)" "lio_fuse: $(head -2 "$W/fuse_stop.out" | tr '\n' ' ')"
+    ht_lio lio_rm -rd 20 "@:$T" > /dev/null 2>&1
+    [ -n "$bad" ] && printf "$bad" | head -${LINES_MAX:-10}
+    if [ -z "$bad" ]; then
+        rm -rf "${W:?}"; echo "RESULT inode live: PASS ($n checks)"
+    else
+        echo "RESULT inode live: FAIL ($(printf "$bad" | wc -l) of $n wrong).  The changelogs, mergelogs and load output are in $W"
+    fi
+}
+
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode create inode_live)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }

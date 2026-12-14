@@ -25,7 +25,7 @@ cd test/harness
 ./server.sh start           # Only if you're testing server changes and the port is free.  See "The server"
 HT_SERVER_LOG=$PWD/../../build/harness/out/lio_server.out ./run_links.sh    # About 1 hour 45 minutes
 ./run_io.sh                 # About 1 hour
-./run_os.sh                 # About 8 minutes
+./run_os.sh                 # About 13 minutes.  inode_live needs your own server, and skips otherwise
 ./logins.sh                 # About 6 minutes.  Needs your own server, so it isn't a regression run.  See "The server"
 ./clean.sh                  # Only needed if something crashed or was interrupted
 ./server.sh stop
@@ -59,6 +59,7 @@ environment, or put the settings in `test/harness/local.sh`, which `env.sh` read
 | `HT_SERVER_PORT` | `7711` | The port that server listens on |
 | `HT_SERVER_LOG` | empty | The server's output. If set, the regression runs count its sanitizer errors at the end |
 | `HT_SERVER_NOTIFY` | `/lio/log/dev-server.log` | The server's notify log: `fname` in its config's notify section. The date is added to the name when the config has `date_append`. `logins.sh` and `tools.sh` with `CHECK_LOGOUTS=1` read the logins, logouts and destroyed credentials it records |
+| `HT_SERVER_INFO` | `/tmp/lio_info.txt` | Where the server writes its state on `kill -USR1`: `info_fname` in its config's `[lio]` section. `run_os.sh inode_live` reads the inode settings from it |
 
 Other variables some scripts take are listed in each script's header: `LINES_MAX` (how many `WRONG` lines to show),
 `TMO` (time limit), `LIB` (see "Comparing libraries"), `FUSE_HINTS` and `FUSE_OPTS` (for `fuse.sh`), `WRAP_HINT`
@@ -124,6 +125,20 @@ running the build: `server.sh start` runs `HT_SERVER_CMD`, and `server.sh stop` 
   `kill` waits for the client's heartbeat to time out, so it takes about 4 minutes. `logins.sh` reads the server's
   output and `HT_SERVER_NOTIFY`, so it uses your server, or starts one if the port is free and stops it at the end. It
   refuses to run if someone else's server has the port.
+- `run_os.sh inode_live` needs your own server with `inode_path` set, and skips otherwise. It has the server merge
+  changelogs, which go through the server's `changelog_name` and `mergelog_name`, and it reads those from the state
+  `kill -USR1` writes to `HT_SERVER_INFO`. Their defaults are in `/tmp`, which other servers on the host share, so
+  start yours with all three in `$HT_WORK` (the section is `osfile-dev` in `/etc/lio/dev-server.cfg`):
+
+  ```
+  W=$PWD/../../build/harness
+  HT_SERVER_CMD="./src/lio/lio_server -c /etc/lio/dev-server.cfg --ini-hint-add lio/info_fname=$W/server_info.txt \
+      --ini-hint-add osfile-dev/changelog_name=$W/inode_changelog --ini-hint-add osfile-dev/mergelog_name=$W/inode_mergelog \
+      -d 1 -log server.log -f" ./server.sh start
+  HT_SERVER_INFO=$W/server_info.txt ./run_os.sh inode_live
+  ```
+
+  Add `--ini-hint-add osfile-dev/ilut_section=ilut` to test it with the server's in-memory LUT too.
 
 ## FUSE and the wrapper
 
@@ -172,13 +187,15 @@ minutes of it `lio_rw_test`.
 | `counters` | `hit_test`, `ppage_test`, `user_test` |
 | `rw` | `lio_rw_test` with the write queue and with aio, if `HT_RW_PARAMS` (default `$HT_BUILD/rw_params.cfg`) exists |
 
-**`run_os.sh`**: the object service test suites in `src/lio/os/test.c` and the inode DB tool, about 8 minutes.
+**`run_os.sh`**: the object service test suites in `src/lio/os/test.c`, the inode DB tool, and the live server's inode DB under load, about 13 minutes.
 
 | Section | What runs |
 |---|---|
 | `suites` | `os_test` runs the create/remove, attribute, locking and user locking suites, with leak checking |
 | `faults` | `os_test` again with one failure injected in the client at each listing end, lock state read, open and close each suite makes in turn, about 120 runs. Each run has to finish without a hang, a leak, a sanitizer error, or leaving anything behind. It prints a line per suite and kind of failure, with how many of the failures the suite noticed. That number is only for information: a failure can land on a call that's expected to fail |
-| `inode` | `lio_inode_mgmt` builds an inode DB of a small tree in `$HT_WORK`, looks every object up and checks the path it gives, deletes one and checks it's gone. A missing start directory and a missing DB have to exit 1 |
+| `inode` | `lio_inode_mgmt` builds an inode DB of a small tree in `$HT_WORK`, looks every object up and checks the path it gives, deletes one and checks it's gone. A missing start directory and a missing DB have to exit 1. Then it merges changelog entries the way the server's merge thread does, for a directory whose path is gone, a file and a directory moved to another directory, a directory renamed, and a file removed, and checks where each one ends up. Lookups through the in-memory LUT (`--lut`) have to match the DB's, the root included, and a shard count of 0 has to be refused, both for a new DB and in an existing DB's `n_shards`. Merging entries the DB already has can't change it: all the entries above are merged again, once directly and once through the LUT, then an entry for every object in the tree is merged twice into a DB just generated from it, then entries with the paths things had before the moves. `--fsck` compares the DB with what it should be after every merge, since a merge that breaks an entry repairs it on the next one |
+| `create` | `create_test`, then `lio_touch -ex` and `lio_mkdir -ex`. `create_test mkpath` runs `lio_mkpath_gop()` with an id and no exnode, the way `lio_fs_mkpath()` calls it: one level under a directory that's there, 3 new levels, and a file 2 levels down. It passed the id where the exnode goes, and its loop only made directories that were already there and never made the last one. Everything has to be there with the right type and the id, and each directory has to have its parent's exnode. `create_test exnode` creates a file with an exnode given, the way `-ex` does. That skipped fetching the parent's inode and sent uninitialized memory after the inode, which the server kept in `system.inode`. It has to be just the inode, and the server's inode DB has to give the file's path. Each tool gets two paths, so two creates use the exnode. The create used to free a given exnode twice, and the tools freed it before the creates ran |
+| `inode_live` | The live server's inode DB. First `system.inode` is set to values shorter than the one before: alone, and after a longer one in the same request, with the parent and without. The server didn't terminate the value, so it used to pick up digits left in its buffer and file the entry under the wrong inode or with a parent that doesn't exist; a FUSE create came out like that. Each one has to resolve through `os.inode.lookup`. Then the DB under load: 4 processes make file and directory changes through a FUSE mount (`posix/inode_load.py`): files created, appended to, renamed, moved and removed, a few kept open and written while they're moved, some past 1 MiB, and directories created, renamed, moved and removed with what's in them. Meanwhile the server merges a changelog every few seconds, made the normal way: `lio_inode_mgmt --generate` of the tree, then `--missing` against the live DB. Each changelog also has an entry for every object, and the last round's entries, which are stale by then. When the load stops, with no merge since, the live DB has to match a fresh DB of the tree, the inodes of everything removed have to be gone from it, and `os.inode.lookup` through the server has to give each object's path. Then every entry from every round is merged again and it's all checked again. Each load process checks its directory holds exactly what it made, contents included. Needs your own server: see "The server". `INODE_LIVE_SECS` sets how long the load runs (180) |
 
 ## Known failures
 

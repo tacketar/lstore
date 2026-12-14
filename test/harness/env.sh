@@ -31,8 +31,9 @@ HT_SERVER_CMD=${HT_SERVER_CMD:-$HT_BUILD/lio_server_wrapper.sh -n}
 HT_SERVER_PORT=${HT_SERVER_PORT:-7711}
 HT_SERVER_LOG=${HT_SERVER_LOG:-}                        #** Output of the server being tested, if you have it
 HT_SERVER_NOTIFY=${HT_SERVER_NOTIFY:-/lio/log/dev-server.log}  #** Its notify log: fname in its config's notify section
+HT_SERVER_INFO=${HT_SERVER_INFO:-/tmp/lio_info.txt}       #** Where its state goes on kill -USR1: info_fname in its [lio] section
 
-export HT_HOME HT_ROOT HT_BUILD HT_LIO_BIN HT_WORK HT_BIN HT_OUT HT_CFG HT_NORMAL HT_ENCRYPTED HT_TAG HT_WRAP_PREFIX HT_FUSERMOUNT HT_SERVER_CMD HT_SERVER_PORT HT_SERVER_LOG HT_SERVER_NOTIFY
+export HT_HOME HT_ROOT HT_BUILD HT_LIO_BIN HT_WORK HT_BIN HT_OUT HT_CFG HT_NORMAL HT_ENCRYPTED HT_TAG HT_WRAP_PREFIX HT_FUSERMOUNT HT_SERVER_CMD HT_SERVER_PORT HT_SERVER_LOG HT_SERVER_NOTIFY HT_SERVER_INFO
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
 mkdir -p "$HT_BIN" "$HT_OUT"
 
@@ -47,7 +48,7 @@ ht_lio() { local t=$1; shift; "$HT_LIO_BIN/$t" -c "$HT_CFG" -log "$HT_OUT/lio_to
 HT_NAMES="hl_test sym_test sdw oslx lkw cpself psym copy_bsrc copy_ssrc copy_dst fusetests own race_test append_test open_test
  posix_test wrap_test hit_test ppage_test user_test fdops fdrace other pdir phl plink prn rnl swap szl wcr size_test trunc_test
  sysstats_test clone_test fscopy_test fsrange_test conc_test leak_test stats_test range_test eof_probe amp_pattern oscopy srvstop
- nopaths os_test inode_test login_test"
+ nopaths os_test inode_test login_test inode_live create_test"
 
 #** Where fuse.sh mounts LStore for a mount name
 ht_mnt() { echo "$HT_WORK/mnt/${1:-main}"; }
