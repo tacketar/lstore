@@ -414,7 +414,7 @@ int mq_task_send(gop_mq_context_t *mqc, gop_mq_task_t *task)
 {
     gop_mq_portal_t *p;
     gop_mq_frame_t *f;
-    char *host;
+    char *host, *hstr;
     int size, n;
 
     f = gop_mq_msg_first(task->msg);
@@ -429,8 +429,15 @@ int mq_task_send(gop_mq_context_t *mqc, gop_mq_task_t *task)
     p = (gop_mq_portal_t *)(apr_hash_get(mqc->client_portals, host, n));
     if (p == NULL) {  //** New host so create the portal
         FATAL_UNLESS(host != NULL);
-        log_printf(10, "Creating MQ_CMODE_CLIENT portal for outgoing connections host = %s size = %d id_bytes=%d\n", host, size, n);
-        p = gop_mq_portal_create(mqc, host, MQ_CMODE_CLIENT);
+
+        //** The address frame isn't always NUL terminated, for example the copy gop_mq_ongoing_host_inc() keeps,
+        //** so give the portal a terminated copy
+        tbx_type_malloc(hstr, char, size+1);
+        memcpy(hstr, host, size);
+        hstr[size] = 0;
+        log_printf(10, "Creating MQ_CMODE_CLIENT portal for outgoing connections host = %s size = %d id_bytes=%d\n", hstr, size, n);
+        p = gop_mq_portal_create(mqc, hstr, MQ_CMODE_CLIENT);
+        tbx_free(hstr);
         apr_hash_set(mqc->client_portals, p->host, n, p);
     }
     apr_thread_mutex_unlock(mqc->lock);
