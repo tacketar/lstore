@@ -8,7 +8,8 @@
 #**   hl        every other hl_test mode in both areas (fifo with FIFOs and sockets turned on), then with the attribute
 #**             cache, then with lock mode 2
 #**   symlinks  sym_test share and fs in both areas, psym.sh, cpself.sh, osrm.sh
-#**   open      open files after they're renamed or removed (fdops on both APIs, fdrace on low-level)
+#**   open      open files after they're renamed or removed (fdops on both APIs, fdrace on low-level), and files
+#**             removed while they're being written (rmwrite on both APIs, and low-level in the encrypted area)
 #**   locks     lock waits and timeouts against the server (lkwx), and copying attributes between open files (oscopy.sh)
 #** Set HT_SERVER_LOG to the server's output to have it checked for sanitizer errors at the end.  See README.md for the
 #** failures that are known.
@@ -62,6 +63,8 @@ open() {
     echo "=== open files after renames and removes"
     for a in low high; do TMO=900 "$H/fuse_posix.sh" fdops $a normal; done
     TMO=200 "$H/fuse_posix.sh" fdrace low encrypted 60
+    echo "=== files removed by another process while they're being written"
+    for c in "low normal" "high normal" "low encrypted"; do TMO=300 "$H/fuse_posix.sh" rmwrite $c; done
 }
 locks() {
     echo "=== lock timeouts"

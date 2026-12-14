@@ -3,6 +3,7 @@
 #** usage: fuse.sh start [low|high] [name]    Mounts on $HT_WORK/mnt/<name> (default: main) and waits until LStore answers
 #**        fuse.sh stop [name]                 Unmounts it and shows any sanitizer errors lio_fuse printed
 #** FUSE_HINTS adds LIO options, e.g. "--ini-hint-add lfs/enable_internal_lock_mode=2".  FUSE_OPTS adds mount options, e.g. ",allow_other"
+#** "kill -USR1" on lio_fuse dumps its settings and counters to $HT_OUT/fuse_<name>.info
 . "$(dirname "$0")/env.sh"
 
 if [ "$1" == "start" ]; then api=${2:-low}; name=${3:-main}; else name=${2:-main}; fi
@@ -13,7 +14,7 @@ start)
     mountpoint -q "$M" && { echo "$M is already mounted"; exit 1; }
     mkdir -p "$M" "$I"
     INSTANCE_DIR=$I nohup "$HT_LIO_BIN/lio_fuse" -f -o fsname=lfs:harness-$HT_TAG,max_threads=200$FUSE_OPTS "$M" --lio -c "$HT_CFG" \
-        --ini-hint-replace ilut/enable_dentry=1 -d 0 --api-$api -log "$L.log" -u lfs $FUSE_HINTS > "$L.out" 2>&1 &
+        --ini-hint-replace ilut/enable_dentry=1 --ini-hint-replace lio/info_fname="$L.info" -d 0 --api-$api -log "$L.log" -u lfs $FUSE_HINTS > "$L.out" 2>&1 &
     for i in $(seq 60); do
         mountpoint -q "$M" && ls "$M$HT_NORMAL" > /dev/null 2>&1 && { echo "mounted $M ($api)"; exit 0; }
         sleep 0.5

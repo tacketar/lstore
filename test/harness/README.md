@@ -23,7 +23,7 @@ AddressSanitizer error, since LStore is normally built with `ENABLE_ASAN` for te
 cd test/harness
 ./build.sh                  # Builds the C programs into build/harness/bin
 ./server.sh start           # Only if you're testing server changes and the port is free.  See "The server"
-HT_SERVER_LOG=$PWD/../../build/harness/out/lio_server.out ./run_links.sh    # About 1 hour 40 minutes
+HT_SERVER_LOG=$PWD/../../build/harness/out/lio_server.out ./run_links.sh    # About 1 hour 45 minutes
 ./run_io.sh                 # About 1 hour
 ./run_os.sh                 # About 8 minutes
 ./logins.sh                 # About 6 minutes.  Needs your own server, so it isn't a regression run.  See "The server"
@@ -133,7 +133,8 @@ running the build: `server.sh start` runs `HT_SERVER_CMD`, and `server.sh stop` 
 `--ini-hint-add lfs/enable_internal_lock_mode=2`. `FUSE_OPTS` adds mount options. The scripts that need a mount
 make their own, with their own name, so they don't get in each other's way. If `lio_fuse` printed a sanitizer error,
 `fuse.sh stop` saves its output as `$HT_OUT/fuse_<name>.asan.<time>.out`, since the next mount with that name
-overwrites `fuse_<name>.out`.
+overwrites `fuse_<name>.out`. Each mount's `lio_fuse` writes its settings and counters to `$HT_OUT/fuse_<name>.info`
+when it gets `SIGUSR1`.
 
 `wrap.sh program args` runs a program with `liblio_stdio_wrapper.so` preloaded, so `HT_WRAP_PREFIX` is LStore.
 `WRAP_HINT` adds options for the wrapper.
@@ -143,7 +144,7 @@ overwrites `fuse_<name>.out`.
 All three take sections as arguments (`./run_links.sh hl locks`) and run all of them by default. Each section prints a
 `===` heading and then one line per test. Look for `FAIL`, `WRONG`, a non-zero `rc=`, `Sanitizer` and `left behind`.
 
-**`run_links.sh`**: links, symlinks, renames, open files and locks, about 1 hour 40 minutes.
+**`run_links.sh`**: links, symlinks, renames, open files and locks, about 1 hour 45 minutes.
 
 | Section | What runs |
 |---|---|
@@ -153,7 +154,7 @@ All three take sections as arguments (`./run_links.sh hl locks`) and run all of 
 | `symdirs` | `hl_test`'s symlinked directory modes: plain, with the attribute cache, with lock mode 2 |
 | `hl` | 22 `hl_test` modes in both areas (`fifo` with FIFOs and sockets turned on), 11 with the attribute cache, 10 with lock mode 2 |
 | `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh`, `osrm.sh` |
-| `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level |
+| `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level, `rmwrite` (a file removed by another process while it's being written) on both APIs, and on low-level in the encrypted area |
 | `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server, `oscopy.sh` in-process and in both areas |
 
 **`run_io.sh`**: reads, writes, truncates, appends, copies, the cache and the wrapper, about 1 hour, 11
@@ -286,6 +287,7 @@ Run with `fuse_posix.sh TEST low|high normal|encrypted [args]`. Each runs in its
 |---|---|
 | `fdops` | Every operation on an open file (read, write, `fstat`, `ftruncate`, `fchmod`, times, xattrs) after the file is renamed, removed, replaced, or its directory renamed or removed. Takes an optional delay in seconds |
 | `fdrace` | Open files used while other threads rename, remove and replace them. Takes the number of seconds |
+| `rmwrite` | A file being written is removed by another process while the writes keep going: by `rm` through the same mount, then by another client with `lio_rm`. Under 1 MiB, well past it, and growing past it after the remove. With `rm` everything has to work as POSIX says, and the pending delete in `/.lfs` has to be gone after the close. `lio_rm` frees the data at once, so `lio_fuse` can't store the file at the close and has to report it. The program never sees that: the kernel doesn't wait for the release, and the high-level API's libfuse throws its answer away. So it's checked in `lio_fuse`'s own counters (`kill -USR1` dumps them to `$HT_OUT/fuse_<name>.info`): one close error per file. What the program got back is printed on `NOTE` lines. Nothing may hang or crash, the name has to stay gone, nothing may be left behind, and the mount has to keep working |
 | `other` | Open files renamed, replaced, linked and unlinked by another client (the `lio_*` tools) |
 | `pdir` | Renaming a directory with open files in it |
 | `phl` | A file with two hard-linked names, both open at once |
