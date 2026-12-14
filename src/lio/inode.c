@@ -230,10 +230,12 @@ os_inode_db_t *os_inode_open_a_db(const char *db_path, rocksdb_comparator_t *cmp
     ftype = lio_os_local_filetype(db_path);
     if (! OS_INODE_IS_DIR(ftype)) {
         if (mode & OS_INODE_OPEN_EXISTS) {
-            fprintf(stderr, "ERROR: Missing base path! directory: %s mode=%d\bn", db_path, mode); fflush(stderr);
+            fprintf(stderr, "ERROR: Missing base path! directory: %s mode=%d\n", db_path, mode); fflush(stderr);
+            tbx_free(idb);
             return(NULL);
-        } else  if (mkdir(db_path, 0) != 0) {   //** Kick out if we fail
+        } else  if (mkdir(db_path, S_IRWXU|S_IRWXG|S_IRWXO) != 0) {   //** Kick out if we fail
             fprintf(stderr, "ERROR: Unable to make base path! directory: %s mode=%d\n", db_path, mode); fflush(stderr);
+            tbx_free(idb);
             return(NULL);
         }
     }
@@ -242,7 +244,8 @@ os_inode_db_t *os_inode_open_a_db(const char *db_path, rocksdb_comparator_t *cmp
     idb->n_shards = get_shards(db_path);
     if (idb->n_shards == -1) {
         if (mode & OS_INODE_OPEN_EXISTS) {
-            fprintf(stderr, "ERROR: Missing shards file! directory: %s mode=%d\bn", db_path, mode); fflush(stderr);
+            fprintf(stderr, "ERROR: Missing shards file! directory: %s mode=%d\n", db_path, mode); fflush(stderr);
+            tbx_free(idb);
             return(NULL);
         } else {
             put_shards(db_path, n_shards);
@@ -256,10 +259,12 @@ os_inode_db_t *os_inode_open_a_db(const char *db_path, rocksdb_comparator_t *cmp
         ftype = lio_os_local_filetype(path);
         if (! OS_INODE_IS_DIR(ftype)) {
             if (mode & OS_INODE_OPEN_EXISTS) {
-                fprintf(stderr, "ERROR: Missing shard path! directory: %s mode=%d\bn", path, mode); fflush(stderr);
+                fprintf(stderr, "ERROR: Missing shard path! directory: %s mode=%d\n", path, mode); fflush(stderr);
+                tbx_free(idb);
                 return(NULL);
-            } else  if (mkdir(path, 0) != 0) {   //** Kick out if we fail
-                fprintf(stderr, "ERROR: Unable to make shard directory! directory: %s mode=%d\bn", path, mode); fflush(stderr);
+            } else  if (mkdir(path, S_IRWXU|S_IRWXG|S_IRWXO) != 0) {   //** Kick out if we fail
+                fprintf(stderr, "ERROR: Unable to make shard directory! directory: %s mode=%d\n", path, mode); fflush(stderr);
+                tbx_free(idb);
                 return(NULL);
             }
         }
@@ -296,9 +301,9 @@ os_inode_ctx_t *os_inode_open_ctx(const char *prefix, int mode, int n_shards)
     ftype = lio_os_local_filetype(prefix);
     if (!OS_INODE_IS_DIR(ftype)) {
         if (mode & OS_INODE_OPEN_EXISTS) {
-            fprintf(stderr, "ERROR: Missing base path! directory: %s mode=%d\bn", prefix, mode); fflush(stderr);
+            fprintf(stderr, "ERROR: Missing base path! directory: %s mode=%d\n", prefix, mode); fflush(stderr);
             return(NULL);
-        } else  if (mkdir(prefix, 0) != 0) {   //** Kick out if we fail
+        } else  if (mkdir(prefix, S_IRWXU|S_IRWXG|S_IRWXO) != 0) {   //** Kick out if we fail
             fprintf(stderr, "ERROR: Unable to make base path! directory: %s mode=%d\n", prefix, mode); fflush(stderr);
             return(NULL);
         }
@@ -432,6 +437,7 @@ int os_inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int f
     if (errstr != NULL) {
         log_printf(0, "ERROR: inode prefix=%s shard=%d err=%s\n", ctx->prefix, n, errstr);
         free(errstr);
+        errstr = NULL;  //** The dir put below reuses it
         err = 1;
     }
 
@@ -442,6 +448,7 @@ int os_inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int f
         if (errstr != NULL) {
             log_printf(0, "ERROR: dir prefix=%s shard=%d err=%s\n", ctx->prefix, n, errstr);
             free(errstr);
+            errstr = NULL;
             err = 1;
         }
     }

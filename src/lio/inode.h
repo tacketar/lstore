@@ -106,6 +106,9 @@ LIO_API void os_inode_lookup2path(char *path, int n, ex_id_t *inode, char **dent
 //** These are routines for DB maintenance
 typedef void *(*walk_create_fn_t)(const char *prefix, int max_recurse_depth);
 typedef void (*walk_destroy_fn_t)(void *arg);
+//** walk_next returns 0 for an entry, 1 at the end, and -1 if the listing failed.  It also returns an entry with
+//**   2 if the entry's inode or its parent's is unknown and set to OS_INODE_MISSING, or
+//**   3 if the entry is a directory the walk couldn't open, so its contents are missing.
 typedef int (*walk_next_fn_t)(void *arg, char **fname, ex_id_t *inode, int *ftype, ex_id_t *parent, int *prefix_len, int *len);
 typedef int (*walk_object_info_t)(void *arg, char *fname, ex_id_t *inode, int *ftype);
 

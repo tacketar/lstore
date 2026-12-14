@@ -91,7 +91,7 @@ int walk_lio_info(void *arg, char *fname, ex_id_t *inode, int *ftype)
         *inode = 0;
     }
 
-    if (val[0] != NULL) {
+    if (val[1] != NULL) {
         sscanf(val[1], "%d", ftype);
     } else {
         err = 1;
@@ -149,7 +149,7 @@ again:
             *ftype = w->curr->ftype_fixed;
 //fprintf(stderr, "walk_lio_next: FIXED fname=%s ftype=%d inode=" XIDT " parent=" XIDT "\n", *fname, *ftype, *inode, *parent);
 
-            return(0);
+            return(((*inode == OS_INODE_MISSING) || (*parent == OS_INODE_MISSING)) ? 2 : 0);
         }
     }
 
@@ -164,6 +164,11 @@ again:
         if (w->curr->prefix) tbx_free(w->curr->prefix);
         tbx_free(w->curr);
         w->curr = NULL;
+        if (*ftype < 0) {  //** The listing failed so the walk is incomplete.  Later calls return finished.
+            log_printf(1, "ERROR getting the next object! ftype=%d\n", *ftype);
+            *fname = NULL;
+            return(-1);
+        }
         return(1);  //** finished;
     }
 
@@ -173,18 +178,11 @@ again:
     *len = strlen(*fname);
 
     wdir = w->curr;
-    if (wdir->val[0] != NULL) {
-        if (sscanf(wdir->val[0], XIDT, inode) != 1) *inode = OS_INODE_MISSING;
+    if ((wdir->val[0] == NULL) || (sscanf(wdir->val[0], XIDT, inode) != 1)) *inode = OS_INODE_MISSING;  //** No usable system.inode
 //fprintf(stderr, "walk_lio_next: fname=%s inode=" XIDT "\n", *fname, *inode);
-        tbx_free(wdir->val[0]);
-        wdir->v_size[0] = -lio_gc->max_attr;
-        wdir->val[0] = NULL;
-    } else {
-        wdir->v_size[0] = -lio_gc->max_attr;
-        wdir->val[0] = NULL;
-        if (*fname) tbx_free(*fname);
-        return(1);
-    }
+    if (wdir->val[0]) tbx_free(wdir->val[0]);
+    wdir->v_size[0] = -lio_gc->max_attr;
+    wdir->val[0] = NULL;
 
     //** The only thing left is the parent inode
     //** See if the new fname has the same prefix we used last time
@@ -196,7 +194,7 @@ again:
         *prefix_len = wdir->prefix_len;
         tbx_free(dir);
         tbx_free(base);
-        return(0);
+        return(((*inode == OS_INODE_MISSING) || (*parent == OS_INODE_MISSING)) ? 2 : 0);
     }
 
     //** It's a different directory so we have to fetch the parent manually
@@ -205,15 +203,14 @@ again:
     wdir->prefix_len = (strcmp("/", dir)!=0) ? strlen(dir) + 1 : 1;
     *prefix_len = wdir->prefix_len;
     if (base) tbx_free(base);
-    if (walk_lio_info(walk_arg, wdir->prefix, parent, &ftype2) != 0) {
-//fprintf(stderr, "walk_lio_next: ERROR getting parent. fname=%s dir=%s\n", *fname, wdir->prefix);
-        if (*fname) tbx_free(*fname);
-        return(1);
+    if (walk_lio_info(walk_arg, wdir->prefix, parent, &ftype2) != 0) {  //** The rest of the directory gets the same
+        log_printf(1, "ERROR getting the parent's inode! fname=%s dir=%s\n", *fname, wdir->prefix);
+        *parent = OS_INODE_MISSING;
     }
 //fprintf(stderr, "walk_lio_next: fname=%s parent=" XIDT "\n", *fname, *parent);
     wdir->dir_inode = *parent;
 
-    return(0);
+    return(((*inode == OS_INODE_MISSING) || (*parent == OS_INODE_MISSING)) ? 2 : 0);
 }
 
 //*************************************************************************
@@ -228,7 +225,7 @@ void walk_lio_add_fixed_prefix(walk_lio_t *w, char *path)
     added_root = 0;
     old = tbx_stk_strdup(path);
     lio_os_path_split(old, &dir, &base);
-    walk_info(walk_arg, old, &ino, &ftype2);
+    if (walk_info(walk_arg, old, &ino, &ftype2) != 0) ino = OS_INODE_MISSING;
 //fprintf(stderr, "walk_lio_add_fixed_prefix: START old=%s prefix=%s base=%s inode=" XIDT " ftype=%d\n", old, dir, base, ino, ftype2);
     while (added_root != 1) {
         if (strcmp(base, "/") == 0) added_root++;
@@ -247,8 +244,7 @@ void walk_lio_add_fixed_prefix(walk_lio_t *w, char *path)
 
         //** Need to get and store the parent dir inode
         if (added_root != 1) {
-            walk_info(walk_arg, dir, &ino, &ftype2);
-            wdir->dir_inode = ino;
+            wdir->dir_inode = (walk_info(walk_arg, dir, &ino, &ftype2) == 0) ? ino : OS_INODE_MISSING;
 //fprintf(stderr, "walk_lio_add_fixed_prefix: prefix=%s dir_inode=" XIDT " ftype=%d\n", wdir->prefix, wdir->dir_inode, ftype2);
         } else {
             wdir->dir_inode = 0;
@@ -259,7 +255,7 @@ void walk_lio_add_fixed_prefix(walk_lio_t *w, char *path)
         if (old) tbx_free(old);
         old = dir;
         lio_os_path_split(old, &dir, &base);
-        walk_info(walk_arg, old, &ino, &ftype2);
+        if (walk_info(walk_arg, old, &ino, &ftype2) != 0) ino = OS_INODE_MISSING;
 //fprintf(stderr, "walk_lio_add_fixed_prefix: LOOP old=%s prefix=%s base=%s inode=" XIDT " ftype=%d\n", old, dir, base, ino, ftype2);
     }
 
@@ -309,9 +305,8 @@ void *walk_lio_create(const char *prefix, int max_recurse_depth)
     w->curr = wdir;
 
     wdir->prefix = tbx_stk_strdup(prefix);
-    wdir->prefix_len = strlen(wdir->prefix);
-    if (wdir->prefix_len < 1) wdir->prefix_len++;
-    walk_info(walk_arg, wdir->prefix, &(wdir->dir_inode), &ftype);
+    wdir->prefix_len = (strcmp("/", wdir->prefix) != 0) ? strlen(wdir->prefix) + 1 : 1;  //** Include the / like walk_lio_next() does for the other dirs
+    if (walk_info(walk_arg, wdir->prefix, &(wdir->dir_inode), &ftype) != 0) wdir->dir_inode = OS_INODE_MISSING;
 
     wdir->val[0] = NULL;
     wdir->v_size[0] = -lio_gc->max_attr;
@@ -319,6 +314,8 @@ void *walk_lio_create(const char *prefix, int max_recurse_depth)
     if (wdir->it == NULL) { //**Bad iterator
         fprintf(stderr,  "ERROR: creating iterator! path=%s\n", w->tuple.path);
         lio_path_release(&(w->tuple));
+        lio_os_regex_table_destroy(w->rp_single);
+        tbx_free(wdir->prefix);
         tbx_free(wdir);
         tbx_free(w);
         return(NULL);
@@ -459,10 +456,10 @@ again:
 //fprintf(stderr, "walk_local_next: path=%s curr->prefix=%s d_name=%s RECURSING\n", path, w->curr->prefix, de->d_name);
         tbx_type_malloc_clear(wdir, walk_local_dir_t, 1);
         wdir->dir = opendir(*fname);
-        if (wdir->dir == NULL) {
+        if (wdir->dir == NULL) {  //** The directory itself is fine but its contents are skipped
             fprintf(stderr, "ERROR: Unable to opendir! path=%s errno=%d\n", *fname, errno);
             tbx_free(wdir);
-            return(1);
+            return(3);
         }
 
         w->recurse_depth++;
