@@ -769,7 +769,7 @@ void repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, in
 
 static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, ex_id_t *path_inode, FILE *fdout)
 {
-    int ftype, n, start, ftype2, len, i, ran_path2inode;
+    int ftype, n, start, ftype2, len, i;
     int ft[OS_PATH_MAX];
     ex_id_t inode[OS_PATH_MAX];
     ex_id_t parent_inode, pino;
@@ -784,7 +784,6 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
 
 //fprintf(stderr, "inode_fsck_path: after walk_info path=%s inode=" XIDT " ftype=%d\n", path, *path_inode, ftype); fflush(stderr);
     n = 0;
-    ran_path2inode = 0;
     dentry = NULL;
 
     //** If we made it here the path exists so now check that it's in the DBs
@@ -796,9 +795,10 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
         os_inode_lookup2path(fname, n, inode, de);
 //fprintf(stderr, "inode_fsck_path: strcmp path=%s fname=%s ftype=%d ft[0]=%d\n", path, fname, ftype, ft[0]);
         if (strcmp(fname, path) != 0) { //** Path mismatch
-            ran_path2inode = 1;
-            repair_path2inode(ctx, ilut, path, ftype, fdout);   //** This will add missing entries
-            repair_inode2path(ctx, ilut, 0, inode, ft, de, n, fdout);  //** And remove orphans
+            //** Remove the stale entries 1st.  That goes by inode, and the path can still use some of the same inodes,
+            //** ie the object itself or the directories above it if it was moved.  Removing them 2nd would undo the repair.
+            repair_inode2path(ctx, ilut, 0, inode, ft, de, n, fdout);  //** Remove orphans
+            repair_path2inode(ctx, ilut, path, ftype, fdout);   //** And add the missing entries
         } else if (ftype != ft[0]) { //** ftype mismatch
             pino = (n == 1) ? 0 : inode[1];
             os_inode_put(ctx, inode[0], pino, ftype, strlen(de[0]), de[0]);
@@ -807,7 +807,6 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
         }
     } else {  //** We failed the inode lookup but we know the path exists so add it
 //fprintf(stderr, "inode_fsck_path: MISSING INODE path=%s inode=" XIDT "\n", path, *path_inode); fflush(stderr);
-        ran_path2inode = 1;
         repair_path2inode(ctx, ilut, path, ftype, fdout);   //** This will add missing entries
 //fprintf(stderr, "inode_fsck_path: MISSING INODE 1111111 path=%s inode=" XIDT "\n", path, *path_inode); fflush(stderr);
         os_inode_lookup_path_db(ctx->inode, *path_inode, inode, ft, de, &n); //** This will work now
@@ -846,9 +845,9 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
     if (os_inode_lookup_path_db(ctx->dir, parent_inode, inode + start, ft + start, de + start, &n) == 0) {
         n = n + start;  //** Adjust the number of entries
         os_inode_lookup2path(fname, n, inode, de);
-        if (strcmp(fname, path) != 0) { //** Mismatch which needs to be corrected
-            if (!ran_path2inode) repair_path2inode(ctx, ilut, path, ftype, fdout);
+        if (strcmp(fname, path) != 0) { //** Mismatch which needs to be corrected.  Same order as above
             repair_inode2path(ctx, ilut, 1, inode, ft, de, n, fdout);
+            repair_path2inode(ctx, ilut, path, ftype, fdout);
         }
     } else {
         n = start;
@@ -903,15 +902,17 @@ static int inode_fsck_inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t c
 
 check_dir:
     if (dentry) tbx_free(dentry);
+    dentry = NULL;
 
     //** Check the dir DB
     //** The dir DB only has directories so kick out if not a directory
     if (!OS_INODE_IS_DIR(ftype)) return(0);
 
-    //** See if we have an entry
+    //** See if we have an entry.  Only whether it's there matters
     if (os_inode_db_get(ctx->dir, changelog_inode, &parent_inode, &ftype2, &len, &dentry) != 0) {
         return(0);
     }
+    if (dentry) tbx_free(dentry);
 
     //** We have an entry so convert it to a path just using the dir DB
     if (os_inode_lookup_path_db(ctx->dir, changelog_inode, inode, ft, de, &n) != 0) {
@@ -920,7 +921,7 @@ check_dir:
     }
 
     //** See if the object exists
-    os_inode_lookup2path(fname, n, inode, &dentry);
+    os_inode_lookup2path(fname, n, inode, de);
     if (walk_info(walk_arg, fname, &path_inode, &ftype) != 0) { //** It's broken
         repair_inode2path(ctx, ilut, 1, inode, ft, de, n, fdout);  //** And remove orphans
     }

@@ -100,12 +100,13 @@ static const char *inode_compare_name(void *arg) { return("INODE"); }
 
 
 //****************************************************************************
-// get_shards - Retreives the partition info for the DB
+// get_shards - Retreives the partition info for the DB.  Returns 1 if there's no
+//    shards file.  Otherwise 0 is returned and n has the count, which is 0 if it
+//    can't be parsed.  The caller has to check it's usable.
 //****************************************************************************
 
-static int get_shards(const char *prefix)
+static int get_shards(const char *prefix, int *n)
 {
-    int n;
     FILE *fd;
     char path[OS_PATH_MAX];
 
@@ -113,14 +114,13 @@ static int get_shards(const char *prefix)
 
     fd = fopen(path, "r");
     if (fd == NULL) {
-        return(-1);
+        return(1);
     }
 
-    n = -1;
-    if (fscanf(fd, "%d", &n) != 1) n = -1;
+    if (fscanf(fd, "%d", n) != 1) *n = 0;
     fclose(fd);
 
-    return(n);
+    return(0);
 }
 
 //****************************************************************************
@@ -219,7 +219,7 @@ os_inode_shard_t *os_inode_open_a_shard(const char *db_path, rocksdb_comparator_
 
 os_inode_db_t *os_inode_open_a_db(const char *db_path, rocksdb_comparator_t *cmp, int mode, int n_shards)
 {
-    int i, ftype;
+    int i, ftype, n;
     os_inode_db_t *idb;
     char path[OS_PATH_MAX];
 
@@ -233,6 +233,10 @@ os_inode_db_t *os_inode_open_a_db(const char *db_path, rocksdb_comparator_t *cmp
             fprintf(stderr, "ERROR: Missing base path! directory: %s mode=%d\n", db_path, mode); fflush(stderr);
             tbx_free(idb);
             return(NULL);
+        } else if (n_shards <= 0) {  //** Nothing to make it with so don't leave an empty skeleton behind
+            fprintf(stderr, "ERROR: Missing base path and no shard count to make it with! directory: %s mode=%d n_shards=%d\n", db_path, mode, n_shards); fflush(stderr);
+            tbx_free(idb);
+            return(NULL);
         } else  if (mkdir(db_path, S_IRWXU|S_IRWXG|S_IRWXO) != 0) {   //** Kick out if we fail
             fprintf(stderr, "ERROR: Unable to make base path! directory: %s mode=%d\n", db_path, mode); fflush(stderr);
             tbx_free(idb);
@@ -240,17 +244,28 @@ os_inode_db_t *os_inode_open_a_db(const char *db_path, rocksdb_comparator_t *cmp
         }
     }
 
-    //** Now see if we already have a n_shards file
-    idb->n_shards = get_shards(db_path);
-    if (idb->n_shards == -1) {
-        if (mode & OS_INODE_OPEN_EXISTS) {
-            fprintf(stderr, "ERROR: Missing shards file! directory: %s mode=%d\n", db_path, mode); fflush(stderr);
+    //** Now see if we already have a n_shards file.  The shard is picked with "inode % n_shards" so it has to be > 0.
+    //** A bad count in an existing file is never replaced since the shards it has would no longer line up.
+    if (get_shards(db_path, &n) == 0) {
+        if (n <= 0) {
+            fprintf(stderr, "ERROR: Bad shard count in %s/n_shards! n_shards=%d\n", db_path, n); fflush(stderr);
             tbx_free(idb);
             return(NULL);
-        } else {
-            put_shards(db_path, n_shards);
-            idb->n_shards = n_shards;
         }
+        idb->n_shards = n;
+    } else if (mode & OS_INODE_OPEN_EXISTS) {
+        fprintf(stderr, "ERROR: Missing shards file! directory: %s mode=%d\n", db_path, mode); fflush(stderr);
+        tbx_free(idb);
+        return(NULL);
+    } else if (n_shards <= 0) {
+        fprintf(stderr, "ERROR: Missing shards file and no shard count to make it with! directory: %s mode=%d n_shards=%d\n", db_path, mode, n_shards); fflush(stderr);
+        tbx_free(idb);
+        return(NULL);
+    } else if (put_shards(db_path, n_shards) != 0) {  //** It reports the error
+        tbx_free(idb);
+        return(NULL);
+    } else {
+        idb->n_shards = n_shards;
     }
 
     //** Now cycle through looking for the shard directories
@@ -302,6 +317,9 @@ os_inode_ctx_t *os_inode_open_ctx(const char *prefix, int mode, int n_shards)
     if (!OS_INODE_IS_DIR(ftype)) {
         if (mode & OS_INODE_OPEN_EXISTS) {
             fprintf(stderr, "ERROR: Missing base path! directory: %s mode=%d\n", prefix, mode); fflush(stderr);
+            return(NULL);
+        } else if (n_shards <= 0) {  //** Nothing to make it with so don't leave an empty skeleton behind
+            fprintf(stderr, "ERROR: Missing base path and no shard count to make it with! directory: %s mode=%d n_shards=%d\n", prefix, mode, n_shards); fflush(stderr);
             return(NULL);
         } else  if (mkdir(prefix, S_IRWXU|S_IRWXG|S_IRWXO) != 0) {   //** Kick out if we fail
             fprintf(stderr, "ERROR: Unable to make base path! directory: %s mode=%d\n", prefix, mode); fflush(stderr);
@@ -803,6 +821,8 @@ int os_inode_lookup_path_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_
     int f, len;
     char *de;
 
+    *n_dirs = 0;
+
     //** Get the terminal from the inode
     if (os_inode_db_get_with_lut(ctx->inode, ilut, inode_target, &parent, &f, &len, &de) == 0) {
         //** The rest of the entries can come from the smaller dir DB
@@ -810,14 +830,15 @@ int os_inode_lookup_path_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_
         ftype[0] = f;
         dentry[0] = de;
         if (parent == 0) {  //** We are looking up '/'
-            (*n_dirs)++;
+            *n_dirs = 1;
             return(0);
         }
         if (os_inode_lookup_path_db_with_lut(ctx->dir, ilut, parent, inode + 1, ftype + 1, dentry + 1, n_dirs) != 0) {
             if (de) tbx_free(de);
+            *n_dirs = 0;
             return(1);
         }
-        (*n_dirs)++;
+        (*n_dirs)++;  //** This accounts for the initial entry, ie 0.
     } else {
         return(1);
     }
