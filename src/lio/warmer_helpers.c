@@ -19,6 +19,7 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <rocksdb/c.h>
 #include <stdio.h>
@@ -29,6 +30,29 @@
 #include <tbx/type_malloc.h>
 #include <tbx/varint.h>
 #include "warmer_helpers.h"
+
+//** The warmer DBs list every file in the system, so only the user and group running the warmer get access.  The
+//** umask can take more away.  RocksDB makes its files inside the partition directories with its own modes, which
+//** is fine since nobody else can get into those directories.
+#define WARM_DB_DIR_MODE  (S_IRWXU|S_IRWXG)
+#define WARM_DB_FILE_MODE (S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP)
+
+//****************************************************************************
+// warm_db_file_create - Creates or truncates one of the DB's own files with WARM_DB_FILE_MODE.  fopen() would make
+//    it readable by everyone.  Returns NULL on failure, like fopen()
+//****************************************************************************
+
+static FILE *warm_db_file_create(char *path)
+{
+    FILE *fd;
+    int n;
+
+    n = open(path, O_WRONLY|O_CREAT|O_TRUNC, WARM_DB_FILE_MODE);
+    if (n == -1) return(NULL);
+    fd = fdopen(n, "w");
+    if (fd == NULL) close(n);
+    return(fd);
+}
 
 //=========================================================================
 //   Generic routines for opening/closing a RocksDB
@@ -69,7 +93,7 @@ void put_partitions(char *prefix, int n)
 
     sprintf(path, "%s/n_partitions", prefix);
 
-    fd = fopen(path, "w");
+    fd = warm_db_file_create(path);
     if (fd == NULL) {
         fprintf(stderr, "ERROR: Unable to create partitions file!. path=%s\n", path); fflush(stderr);
         exit(1);
@@ -314,8 +338,8 @@ warm_results_db_t *create_results_db(char *db_base, int n_partitions)
     tbx_type_malloc(db_path, char, strlen(db_base) + 1 + 5 + 1 + 20);
     for (i=0; i<r->n_partitions; i++) {
         sprintf(db_path, "%s/%d", db_base, i);
-        if (mkdir(db_path, 0) != 0) {   //** Kick out if we fail
-            fprintf(stderr, "ERROR: Unable to make partition directory! directory: %s\bn", db_path); fflush(stderr);
+        if (mkdir(db_path, WARM_DB_DIR_MODE) != 0) {   //** Kick out if we fail
+            fprintf(stderr, "ERROR: Unable to make partition directory! directory: %s\n", db_path); fflush(stderr);
             abort();
         }
 
@@ -360,7 +384,7 @@ warm_results_db_t *open_results_db(char *db_base, int mode)
 
     i = get_partitions(db_base);
     if (i <= 0) {
-        fprintf(stderr, "ERROR: Unable to get partition info! directory: %s\bn", db_base); fflush(stderr);
+        fprintf(stderr, "ERROR: Unable to get partition info! directory: %s\n", db_base); fflush(stderr);
         abort();
     }
 
@@ -503,7 +527,7 @@ void warm_prep_put_timestamp(char *prefix, int year, int month, int day, int lin
 
     sprintf(path, "%s/timestamp", prefix);
 
-    fd = fopen(path, "w");
+    fd = warm_db_file_create(path);
     if (fd == NULL) {
         fprintf(stderr, "ERROR: Unable to create timestamp file!. path=%s\n", path); fflush(stderr);
         exit(1);
@@ -529,12 +553,12 @@ warm_prep_db_part_t *open_prep_db_part(char *db_part_dir, int mode)
     if ((mode == DB_OPEN_WIPE_CLEAN) || (mode == DB_OPEN_CREATE_IF_NEEDED) || (mode == DB_OPEN_CREATE_ONLY)) {
         if (stat(db_part_dir, &sbuf) == 0) {
             if (!S_ISDIR(sbuf.st_mode)) {  //** Exists but not a directory so throw an error
-                fprintf(stderr, "ERROR: Partition is NOT a directory! directory: %s\bn", db_part_dir); fflush(stderr);
+                fprintf(stderr, "ERROR: Partition is NOT a directory! directory: %s\n", db_part_dir); fflush(stderr);
                 abort();
             }
         } else { //** Need to go ahead and make the directory
-            if (mkdir(db_part_dir, 0) != 0) {   //** Kick out if we fail
-                fprintf(stderr, "ERROR: Unable to make partition directory! directory: %s\bn", db_part_dir); fflush(stderr);
+            if (mkdir(db_part_dir, WARM_DB_DIR_MODE) != 0) {   //** Kick out if we fail
+                fprintf(stderr, "ERROR: Unable to make partition directory! directory: %s\n", db_part_dir); fflush(stderr);
                 abort();
             }
         }
