@@ -95,6 +95,7 @@ struct gop_mq_stream_t {
     int transfer_packets;  //** Number of packets exchanged
     int msid;              //** Stream ID
     int dead_connection;   //** Connections is hosed so don;t even try sending anything
+    int eos;               //** Reader got the last packet, so every later read fails
 };
 
 

@@ -191,8 +191,9 @@ int gop_mq_stream_read_wait(gop_mq_stream_t *mqs)
     apr_thread_cond_broadcast(mqs->cond);
 
     if (mqs->data) {
-        if (mqs->data[MQS_STATE_INDEX] != MQS_MORE) err = 1;
+        if (mqs->data[MQS_STATE_INDEX] != MQS_MORE) mqs->eos = 1;  //** That was the last packet
     }
+    if (mqs->eos) err = 1;  //** Kept in eos since the data is cleared once it's been processed
     apr_thread_mutex_unlock(mqs->lock);
 
     if (mqs->gop_processed != NULL) {
