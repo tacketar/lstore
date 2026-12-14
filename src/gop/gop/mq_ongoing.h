@@ -79,6 +79,7 @@ struct gop_mq_ongoing_object_t {
     gop_mq_ongoing_can_fail_fn_t on_canfail;
     void *on_fail_arg;
     void *on_canfail_arg;
+    int closing;     //** Set once a close is queued for it so it's only closed once
 };
 
 #ifdef __cplusplus

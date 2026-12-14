@@ -93,6 +93,21 @@ gop_op_status_t ongoing_response_status(void *task_arg, int tid)
 }
 
 //***********************************************************************
+// _ongoing_table_free_if_empty - Frees a remote host's table once its last id is gone
+//     NOTE: Assumes the lock is held and the caller isn't iterating over on->table
+//***********************************************************************
+
+static void _ongoing_table_free_if_empty(gop_mq_ongoing_t *on, gop_ongoing_table_t *table)
+{
+    if (apr_hash_count(table->table) > 0) return;
+
+    apr_hash_set(on->table, &(table->remote_host_hash), sizeof(gop_mq_msg_hash_t), NULL);
+    gop_mq_msg_destroy(table->remote_host);
+    tbx_apr_pool_destroy(table->mpool);
+    tbx_free(table);
+}
+
+//***********************************************************************
 // ongoing_heartbeat_thread - Sends renewal heartbeats for ongoing objects
 //***********************************************************************
 
@@ -139,7 +154,9 @@ void *ongoing_heartbeat_thread(apr_thread_t *th, void *data)
                 log_printf(5, "id=%s now=" TT " next_check=" TT "\n", oh->id,
                                     ((apr_time_t) apr_time_sec(apr_time_now())),
                                     ((apr_time_t) apr_time_sec(oh->next_check)));
-                if (now > oh->next_check) {
+                //** Skip entries with no references so they can be deleted, and ones that still have a heartbeat in flight.
+                //** Its next_check is only updated once that completes, so otherwise we'd send another one every pass.
+                if ((now > oh->next_check) && (oh->count > 0) && (oh->in_progress == 0)) {
                     log_printf(5, "id=%s sending HEARTBEAT EXEC SUBMIT nows=" TT "hb=%d\n",
                                         oh->id,
                                         ((apr_time_t) apr_time_sec(apr_time_now())),
@@ -180,12 +197,14 @@ void *ongoing_heartbeat_thread(apr_thread_t *th, void *data)
             //** Update the next check
             oh->next_check = apr_time_now() + apr_time_from_sec(oh->heartbeat);
 
-            //** Check if we get rid of it
+            //** Check if we get rid of it.  gop_mq_ongoing_host_dec() leaves that to us if heartbeats were in flight
             oh->in_progress--;
-            if (oh->count <= 0) {  //** Need to delete it
-                apr_hash_set(table->table, id, id_len, NULL);
+            if ((oh->count <= 0) && (oh->in_progress == 0)) {  //** Need to delete it
+                table = oh->table;
+                apr_hash_set(table->table, oh->id, oh->id_len, NULL);
                 tbx_free(oh->id);
                 tbx_free(oh);
+                _ongoing_table_free_if_empty(on, table);
             }
 
             gop_free(gop, OP_DESTROY);
@@ -255,6 +274,7 @@ void *ongoing_heartbeat_thread(apr_thread_t *th, void *data)
 
         apr_hash_set(on->table, &(table->remote_host_hash), sizeof(gop_mq_msg_hash_t), NULL);
         gop_mq_msg_destroy(table->remote_host);
+        tbx_apr_pool_destroy(table->mpool);
         tbx_free(table);
     }
 
@@ -297,7 +317,8 @@ void gop_mq_ongoing_host_inc(gop_mq_ongoing_t *on, mq_msg_t *remote_host, char *
     }
     if (table == NULL) { //** New host so add it
         tbx_type_malloc_clear(table, gop_ongoing_table_t, 1);
-        table->table = apr_hash_make(on->mpool);FATAL_UNLESS(table->table != NULL);
+        assert_result(tbx_apr_pool_create(&(table->mpool), NULL), APR_SUCCESS);
+        table->table = apr_hash_make(table->mpool);FATAL_UNLESS(table->table != NULL);
         table->remote_host = gop_mq_msg_new();
         gop_mq_msg_append_msg(table->remote_host, remote_host, MQF_MSG_AUTO_FREE);
         table->remote_host_hash = hash;
@@ -312,6 +333,7 @@ void gop_mq_ongoing_host_inc(gop_mq_ongoing_t *on, mq_msg_t *remote_host, char *
         tbx_type_malloc(oh->id, char, id_len);
         memcpy(oh->id, my_id, id_len);
         oh->id_len = id_len;
+        oh->table = table;
         oh->heartbeat = heartbeat / on->send_divisor;
         if (oh->heartbeat < 1) oh->heartbeat = 1;
 
@@ -354,6 +376,7 @@ void gop_mq_ongoing_host_dec(gop_mq_ongoing_t *on, mq_msg_t *remote_host, char *
             apr_hash_set(table->table, id, id_len, NULL);
             tbx_free(oh->id);
             tbx_free(oh);
+            _ongoing_table_free_if_empty(on, table);
         }
     }
 
@@ -396,13 +419,19 @@ gop_mq_ongoing_object_t *gop_mq_ongoing_add(gop_mq_ongoing_t *mqon, bool auto_cl
         oh->id_len = id_len;
 
         oh->heartbeat = 60;
-        sscanf(id, "%d:", &(oh->heartbeat));
+        sscanf(oh->id, "%d:", &(oh->heartbeat));  //** Use our copy since it's NULL terminated
         log_printf(5, "heartbeat interval=%d\n", oh->heartbeat);
         oh->next_check = apr_time_now() + apr_time_from_sec(oh->heartbeat);
         assert_result(tbx_apr_pool_create(&(oh->mpool), NULL), APR_SUCCESS);
         oh->table = apr_hash_make(oh->mpool);
 
         apr_hash_set(mqon->id_table, oh->id, id_len, oh);
+    } else if (oh->next_check == 0) {
+        //** The host timed out or logged out but it's using it again, so check its heartbeat again or this
+        //** object would never time out.  What's left of the old session has a close queued and is skipped.
+        log_printf(1, "host=%s is back after being closed\n", oh->id);
+        oh->next_check = apr_time_now() + apr_time_from_sec(oh->heartbeat);
+        oh->hb_count = 0;
     }
 
     //** Add the object
@@ -549,7 +578,7 @@ gop_op_status_t ongoing_close_wait(void *task_arg, int tid)
     //** Wait for the references to clear
     apr_thread_mutex_lock(defer->mqon->lock);
     count_prev = -1;
-    count = (defer->oo->auto_clean == 1) ?  defer->oo->count-1 : defer->oo->count;
+    count = defer->oo->count - 1;  //** Don't count our own reference
     while (count > 0) {
         if (count != count_prev) {
             MQ_DEBUG(
@@ -565,7 +594,7 @@ gop_op_status_t ongoing_close_wait(void *task_arg, int tid)
         }
         apr_thread_cond_wait(defer->mqon->object_cond, defer->mqon->lock);
         count_prev = count;
-        count = (defer->oo->auto_clean == 1) ?  defer->oo->count-1 : defer->oo->count;
+        count = defer->oo->count - 1;
     }
     apr_thread_mutex_unlock(defer->mqon->lock);
 
@@ -577,21 +606,24 @@ gop_op_status_t ongoing_close_wait(void *task_arg, int tid)
         }
     )
 
-    //** Get this BEFORE we run the on_fail task since after it completes the oo could be free'ed.
     auto_clean = defer->oo->auto_clean;
 
     //** Now we can call the on_fail task
     gop = defer->oo->on_fail(defer->oo->on_fail_arg, defer->oo->handle);
     gop_sync_exec(gop);
 
-    if (defer->tweak_remove_pending && defer->ohandle) {
+    //** Drop our reference.  _mq_ongoing_close() flagged an auto_clean object for removal, so whoever drops the
+    //** last reference frees it and its remove_pending count.  That's usually us, but if on_canfail let us go early
+    //** it's whoever is still using it.  The owner frees the ones that aren't auto_clean.
+    gop_mq_ongoing_release(defer->mqon, defer->ohandle);
+
+    if ((auto_clean == 0) && (defer->tweak_remove_pending)) {  //** Let go of the hold on the host
         apr_thread_mutex_lock(defer->mqon->lock);
         defer->ohandle->oh->remove_pending--;
         apr_thread_mutex_unlock(defer->mqon->lock);
     }
 
-    if (defer->ohandle) tbx_free(defer->ohandle);
-    if (auto_clean) tbx_free(defer->oo);  //** Free the oo if the caller didn't do it.
+    tbx_free(defer->ohandle);
     tbx_free(defer);
 
     MQ_DEBUG_NOTIFY( "ONGOING_CLOSE_WAIT: END\n");
@@ -623,14 +655,19 @@ int _mq_ongoing_close(gop_mq_ongoing_t *mqon, gop_mq_ongoing_host_t *oh, gop_opq
     for (hi = apr_hash_first(NULL, oh->table); hi != NULL; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, (const void **)&key, &klen, (void **)&oo);
 
+        if (oo->closing) continue;  //** It already has a close queued
+        oo->closing = 1;
+
+        //** Hold a reference until ongoing_close_wait() is done with it.  Objects that aren't auto_clean stay in
+        //** the table, and this keeps the owner's gop_mq_ongoing_remove() from freeing it before then.
+        tbx_type_malloc_clear(ohandle, gop_mq_ongoing_handle_t, 1);
+        ohandle->oo = oo;
+        ohandle->oh = oh;
+        oo->count++;
+
         tweak_remove_pending = 0;
-        ohandle = NULL;
         if (oo->auto_clean) {
             apr_hash_set(oh->table, key, klen, NULL);  //** I'm cleaning up so remove it from the table
-            tbx_type_malloc_clear(ohandle, gop_mq_ongoing_handle_t, 1);
-            ohandle->oo = oo;
-            ohandle->oh = oh;
-            ohandle->oo->count++;  //** Add ourselves so we can do clean up if needed still ??????? Is this still needed
             MQ_DEBUG_NOTIFY( "ONGOING_CLOSE: oo->count=%d oo->remove=%d oh->remove_pending=%d\n", oo->count, oo->remove, oh->remove_pending);
             if (oo->remove == 0) {
                 oo->remove = 1;
@@ -638,6 +675,10 @@ int _mq_ongoing_close(gop_mq_ongoing_t *mqon, gop_mq_ongoing_host_t *oh, gop_opq
                 tweak_remove_pending = 1;
             }
 
+        } else {
+            //** The owner's remove takes it out of the table, so this keeps the host around until we're done
+            oh->remove_pending++;
+            tweak_remove_pending = 1;
         }
 
         MQ_DEBUG_NOTIFY( "ONGOING_CLOSE: DEFER oo->count=%d oo->remove=%d oh->remove_pending=%d  oo->auto_clean\n", oo->count, oo->remove, oh->remove_pending, oo->auto_clean);
@@ -779,7 +820,6 @@ void mq_ongoing_cb(void *arg, gop_mq_task_t *task)
 void *mq_ongoing_server_thread(apr_thread_t *th, void *data)
 {
     gop_mq_ongoing_t *mqon = (gop_mq_ongoing_t *)data;
-    gop_mq_ongoing_handle_t *ohandle;
     apr_hash_index_t *hi;
     gop_mq_ongoing_host_t *oh;
     char *key;
@@ -835,23 +875,8 @@ void *mq_ongoing_server_thread(apr_thread_t *th, void *data)
             }
         }
 
+        //** Reap the finished closes.  ongoing_close_wait() releases the object and frees its own handle
         while ((gop = opque_get_next_finished(q)) != NULL) {
-            ohandle = gop_get_private(gop);
-            if (ohandle) {  //** Clean up
-                ohandle->oo->count--;   //** Dec our place holder to keep the oo and oh alive
-                if (ohandle->oo->count > 0) {   //** Somebody is still using it so flag it for release if needed. Shouldn't need to though.
-                    MQ_DEBUG_NOTIFY( "ONGOING_SERVER: oo->count=%d oo->remove=%d oh->remove_pending=%d\n", ohandle->oo->count, ohandle->oo->remove, ohandle->oh->remove_pending);
-                    if (ohandle->oo->remove == 0) {
-                        ohandle->oo->remove = 1;
-                        ohandle->oh->remove_pending++;
-                    }
-                } else if (ohandle->oo->remove) {   //** We're the last one so we can safely delete it
-                    MQ_DEBUG_NOTIFY( "ONGOING_SERVER: oo->count=%d oo->remove=%d oh->remove_pending=%d\n", ohandle->oo->count, ohandle->oo->remove, ohandle->oh->remove_pending);
-                    ohandle->oh->remove_pending--;
-                    tbx_free(ohandle->oo);
-                }
-                tbx_free(ohandle);
-            }
             gop_free(gop, OP_DESTROY);
         }
 
@@ -866,10 +891,11 @@ void *mq_ongoing_server_thread(apr_thread_t *th, void *data)
 
     log_printf(15, "CLEANUP\n");
 
-    //** Submit all the remaining tasks
+    //** Submit all the remaining tasks.  Objects that already have a close queued are skipped
     for (hi = apr_hash_first(NULL, mqon->id_table); hi != NULL; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, (const void **)&key, &klen, (void **)&oh);
-        if (oh->next_check > 0) ntasks += _mq_ongoing_close(mqon, oh, q);  //** Only shut down pending hosts
+        ntasks += _mq_ongoing_close(mqon, oh, q);
+        oh->next_check = 0;  //** Flag it as being closed
     }
 
     //** Wait for them all to complete
@@ -879,27 +905,13 @@ void *mq_ongoing_server_thread(apr_thread_t *th, void *data)
 
     //** Clean up all the pending tasks
     while ((gop = opque_waitany(q)) != NULL) {
-        ohandle = gop_get_private(gop);
-        if (ohandle) {  //** Clean up
-            ohandle->oo->count--;   //** Dec our place holder to keep the oo and oh alive
-            if (ohandle->oo->count > 0) {   //** Somebody is still using it so flag it for release
-                if (ohandle->oo->remove == 0) {
-                    ohandle->oo->remove = 1;
-                    ohandle->oh->remove_pending++;
-                }
-            } else if (ohandle->oo->remove) {   //** We're the last one so we can safely delete it
-                ohandle->oh->remove_pending--;
-                tbx_free(ohandle->oo);
-            }
-            tbx_free(ohandle);
-        }
         gop_free(gop, OP_DESTROY);
     }
 
     //** Finally destroy everything
     for (hi = apr_hash_first(NULL, mqon->id_table); hi != NULL; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, (const void **)&key, &klen, (void **)&oh);
-        if (oh->next_check > 0) ntasks += _mq_ongoing_close(mqon, oh, q);  //** Only shut down pending hosts
+        ntasks += _mq_ongoing_close(mqon, oh, q);  //** Only closes anything added since the loop above
 
         while ((apr_hash_count(oh->table) > 0) || (oh->remove_pending > 0)) {
             n = apr_hash_count(oh->table);
@@ -921,6 +933,7 @@ void *mq_ongoing_server_thread(apr_thread_t *th, void *data)
 
     log_printf(15, "EXITING\n");
 
+    opque_waitall(q);  //** Let any closes queued in the loop above finish before freeing the queue
     gop_opque_free(q, OP_DESTROY);
 
     tbx_monitor_thread_destroy(MON_MY_THREAD);
@@ -946,6 +959,7 @@ void gop_mq_ongoing_destroy(gop_mq_ongoing_t *mqon)
     if (mqon->ongoing_server_thread) {
         ctable = gop_mq_portal_command_table(mqon->server_portal);
         gop_mq_command_set(ctable, ONGOING_KEY, ONGOING_SIZE, mqon, NULL);
+        gop_mq_command_set(ctable, ONGOING_LOGOUT_KEY, ONGOING_LOGOUT_SIZE, mqon, NULL);  //** It uses mqon too
 
         apr_thread_join(&value, mqon->ongoing_server_thread);
     }

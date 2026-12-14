@@ -43,10 +43,12 @@ struct gop_ongoing_hb_t {
     int in_progress;
     int count;
     apr_time_t next_check;
+    gop_ongoing_table_t *table;   //** Remote host table it's stored in
 };
 
 struct gop_ongoing_table_t {
     apr_hash_t *table;
+    apr_pool_t *mpool;            //** The table's own pool so it can be freed once it's empty
     gop_mq_msg_hash_t remote_host_hash;
     mq_msg_t *remote_host;
     int count;
