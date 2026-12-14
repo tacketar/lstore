@@ -50,14 +50,15 @@ int qcompare(const void *s1, const void *s2)
 
 // **********************************************************************************
 // path_scan_and_check - Does a regex scan of the given path and does a comparison
-//    of the results
+//    of the results.  Returns 0 if they match, -1 if the counts differ, -2 if the
+//    listing failed, or 1 + the first slot that differs.
 // **********************************************************************************
 
 int path_scan_and_check(char *path, char **match, int n_match, int recurse_depth, int object_types)
 {
     os_object_iter_t *it;
     lio_os_regex_table_t *regex;
-    int err, size_err, i, n, n_max, j, plen;
+    int err, size_err, i, n, n_max, j, plen, ftype;
     char **name;
 
     regex = lio_os_path_glob2regex(path);
@@ -70,7 +71,7 @@ int path_scan_and_check(char *path, char **match, int n_match, int recurse_depth
     n_max = n_match + 1;
     tbx_type_malloc_clear(name, char *, n_max);
     n = 0;
-    while (os_next_object(lio_gc->os, it, &(name[n]), &plen) > 0) {
+    while ((ftype = os_next_object(lio_gc->os, it, &(name[n]), &plen)) > 0) {
         n++;
         if (n>=n_max) {
             n_max = n_max + 5;
@@ -79,6 +80,13 @@ int path_scan_and_check(char *path, char **match, int n_match, int recurse_depth
     }
     os_destroy_object_iter(lio_gc->os, it);
     lio_os_regex_table_destroy(regex);
+
+    if (ftype < 0) {  //** The listing failed so the names are incomplete
+        log_printf(0, "ERROR: Failed listing %s! ftype=%d\n", path, ftype);
+        for (i=0; i<n; i++) tbx_free(name[i]);
+        tbx_free(name);
+        return(-2);
+    }
 
 
     // ** Sort both lists and do the comparison
@@ -95,13 +103,13 @@ int path_scan_and_check(char *path, char **match, int n_match, int recurse_depth
     err = 0;
     for (i=0; i<j; i++) {
         if (strcmp(match[i], name[i]) != 0) {
-            err = i;
+            err = i + 1;  //** So a mismatch in slot 0 isn't 0
             break;
         }
     }
 
     if ((err != 0) || (size_err != 0)) {
-        log_printf(0,"-------------Initial slot mismatch=%d (-1 if sizes don't match)-------------------------------\n", err);
+        log_printf(0,"-------------Initial slot mismatch=%d (-1 if sizes don't match)-------------------------------\n", (err > 0) ? err - 1 : -1);
         for (i=0; i<n_match; i++) log_printf(0, "match[%d]=%s\n", i, match[i]);
         for (i=0; i<n; i++) log_printf(0, "found[%d]=%s\n", i, name[i]);
         log_printf(0,"----------------------------------------------------------------------------------------------\n");
@@ -128,8 +136,8 @@ int os_create_remove_tests(char *prefix)
     char bar_path[PATH_LEN];
     char hfoo_path[PATH_LEN];
     char *match_path[10];
-    os_fd_t *foo_fd;
-    lio_os_regex_table_t *regex;
+    os_fd_t *foo_fd = NULL;
+    lio_os_regex_table_t *regex = NULL;
     int nfailed = 0;
 
     for (i=0; i<10; i++) {
@@ -142,7 +150,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foo exists
@@ -150,13 +158,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Rename it
@@ -165,7 +174,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: moving file src: %s  dest: %s err=%d\n", foo_path, bar_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -174,7 +183,7 @@ int os_create_remove_tests(char *prefix)
     if (err == OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops!  file existst after rename: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify it's there under the new name bar
@@ -182,13 +191,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", bar_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", bar_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Make a softlink foo->bar
@@ -196,7 +206,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: linking file src: %s  dest: %s err=%d\n", bar_path, foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify it exists
@@ -204,7 +214,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Lost bar! %s\n", bar_path);
-        return(nfailed);
+        goto finished;
     }
 
     // ** hardlink hfoo->foo
@@ -213,7 +223,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: hard linking file src: %s  dest: %s err=%d\n", foo_path, hfoo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify they all exist
@@ -221,19 +231,19 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Lost %s\n", hfoo_path);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_exists(os, creds, foo_path));
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Lost %s\n", foo_path);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_exists(os, creds, bar_path));
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Lost %s\n", bar_path);
-        return(nfailed);
+        goto finished;
     }
 
 //abort();
@@ -243,7 +253,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: removing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify the state
@@ -251,19 +261,19 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Lost %s\n", hfoo_path);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_exists(os, creds, foo_path));
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Lost %s\n", foo_path);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_exists(os, creds, bar_path));
     if (err != OP_STATE_FAILURE) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Still have %s\n", bar_path);
-        return(nfailed);
+        goto finished;
     }
 
 //abort();
@@ -273,7 +283,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: removing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** And verify the state
@@ -281,13 +291,13 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Lost %s\n", hfoo_path);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_exists(os, creds, foo_path));
     if (err != OP_STATE_FAILURE) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Still have %s\n", foo_path);
-        return(nfailed);
+        goto finished;
     }
 
 //abort();
@@ -297,7 +307,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: removing file: %s err=%d\n", hfoo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** MAke sure it's gone
@@ -305,7 +315,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_FAILURE) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Still have %s\n", hfoo_path);
-        return(nfailed);
+        goto finished;
     }
 
 //abort();
@@ -317,7 +327,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir exists
@@ -325,13 +335,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Create foodir/foo
@@ -340,7 +351,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/foo exists
@@ -348,13 +359,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Create DIRECTORY foodir/bardir
@@ -363,7 +375,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/bardir exists
@@ -371,13 +383,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Create foodir/bardir/foobar
@@ -386,7 +399,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/bardir/foobar exists
@@ -394,13 +407,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Create foodir/bardir/bar
@@ -409,7 +423,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/bardir/bar exists
@@ -417,13 +431,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foo*/bar*/foo*
@@ -434,7 +449,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo*/bar*/foo* err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foo* with recursion
@@ -446,7 +461,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo* err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foodir/bardir/foo* with recursion
@@ -456,7 +471,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foodir/bardir/foo* err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foo*/bardir/foo* with recursion
@@ -466,7 +481,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo*/bardir/foo* err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foo*/bardir/foo* with recursion
@@ -476,7 +491,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo*/bardir/foo* err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foo*/bar*/foobar with recursion
@@ -486,7 +501,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo*/bar*/foo* err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -496,7 +511,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/bardir/subdir exists
@@ -504,13 +519,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -520,7 +536,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/bardir/subdir/last exists
@@ -528,13 +544,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 //abort();
@@ -546,7 +563,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating link dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/linkdir exists
@@ -554,13 +571,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foo* with recursion and following symlinks
@@ -574,7 +592,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo* following symlinks err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foo* with recursion and skipping symlinks
@@ -587,7 +605,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo* skipping symlinks err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foodir/linkdir with recursion
@@ -596,7 +614,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foodir/linkdir err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Make a symlink loop  foodir/loop -> fooddir
@@ -606,7 +624,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating loop dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/loop exists
@@ -614,13 +632,14 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -634,7 +653,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo* skipping symlinks with a loop err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a regex scan for foo* with recursion and FOLLOWING symlinks
@@ -653,7 +672,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo* FOLLOWING symlinks with a loop err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Remove foodir/loop
@@ -662,7 +681,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: filed removing loop link directory: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/loop was removed
@@ -670,7 +689,7 @@ int os_create_remove_tests(char *prefix)
     if (err == OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! opened a removed dir dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Remove foodir/linkdir
@@ -679,7 +698,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: filed removing link directory: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/linkdir was removed
@@ -687,7 +706,7 @@ int os_create_remove_tests(char *prefix)
     if (err == OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops! opened a removed dir dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Try removing foodir/bardir/subdir.  This should fail since it has files in it
@@ -696,7 +715,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_FAILURE) {
         nfailed++;
         log_printf(0, "ERROR: Oops!  I could rmdir a non-empty directory: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do a rm -r foodir/bardir/subdir
@@ -706,16 +725,17 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: rm -r %s failed with err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
 
     // ** Verify foodir/bardir/subdir is gone
     err = gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "me", &foo_fd, wait_time));
     if (err == OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops!  I could access the removed dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Do an rm -r foo*/bar*/foo*
@@ -725,9 +745,10 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: rm -r %s failed with err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
 
     // ** Verify that foodir/foo, foodir/bardir/bar still exist
     snprintf(foo_path, PATH_LEN, "%s/foo*", prefix);
@@ -737,7 +758,7 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: foo*/bar*/foo* err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -748,7 +769,7 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: moving file src: %s  dest: %s err=%d\n", foo_path, bar_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -757,7 +778,7 @@ int os_create_remove_tests(char *prefix)
     if (err == OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops!  file existst after rename: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verift it's there under the new name bar
@@ -769,19 +790,20 @@ int os_create_remove_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Regex scan: bardir err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_open_object(os, creds, bar_path, OS_MODE_READ_IMMEDIATE, "me", &foo_fd, wait_time));
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", bar_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", bar_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -792,21 +814,25 @@ int os_create_remove_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: rm -r %s failed with err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "me", &foo_fd, wait_time));
     if (err == OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops!  I could access the removed dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
 
+    log_printf(0, "PASSED!\n");
+
+finished:  //** A failed check jumps here with whatever it was using
+    if (foo_fd) gop_sync_exec(os_close_object(os, foo_fd));
+    if (regex) lio_os_regex_table_destroy(regex);
     for (i=0; i<10; i++) {
         tbx_free(match_path[i]);
     }
-
-    log_printf(0, "PASSED!\n");
 
     return(nfailed);
 }
@@ -866,22 +892,23 @@ int os_attribute_tests(char *prefix)
     char bar_path[PATH_LEN];
     char root_path[PATH_LEN];
     char fpath[PATH_LEN];
-    lio_os_regex_table_t *regex, *attr_regex, *obj_regex;
-    os_fd_t *foo_fd, *bar_fd, *root_fd;
-    os_attr_iter_t *it;
-    os_object_iter_t *oit;
-    char *key, *val, *rval, *fname;
+    lio_os_regex_table_t *regex = NULL, *attr_regex = NULL, *obj_regex = NULL;
+    os_fd_t *foo_fd = NULL, *bar_fd = NULL, *root_fd = NULL;
+    os_attr_iter_t *it = NULL;
+    os_object_iter_t *oit = NULL;
+    char *key, *val;  //** These point at constants
+    char *rval = NULL, *fname = NULL, *ikey = NULL, *ival = NULL;
     char **mkey, **mval, **mrval;
     char *match[10];
     char *path[10];
-    int i, err, v_size, n, nstart, j, plen;
+    int i, err, v_size, n, nstart, j, plen, ftype;
     int m_size[10];
     int64_t dt, now, got;
     int nfailed = 0;
 
     tbx_type_malloc(mkey, char *, 10);
     tbx_type_malloc(mval, char *, 10);
-    tbx_type_malloc(mrval, char *, 10);
+    tbx_type_malloc_clear(mrval, char *, 10);
     for (i=0; i<10; i++) {
         tbx_type_malloc_clear(match[i], char, PATH_LEN);
     }
@@ -892,7 +919,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     now = time(0);
 
@@ -901,7 +928,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -913,16 +940,17 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     sscanf((char *)rval, I64T, &got);
     dt = got - now;
     if (labs(dt) > 5) {
         nfailed++;
         log_printf(0, "ERROR: attributre timestamp is off attr=%s dt=" XOT " should be less than 5\n", key, dt);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     // ** Create FILE LINK bar->foo
     snprintf(bar_path, PATH_LEN, "%s/bar", prefix);
@@ -930,7 +958,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify bar exists
@@ -938,7 +966,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", bar_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     //** get_attr(type) for foo
@@ -950,14 +978,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(val, rval) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", key, val, rval);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     //** get_attr(type) bar
     v_size = -1000;
@@ -966,14 +995,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(val, rval) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", key, val, rval);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     //** get_attr(link) for foo
     v_size = -1000;
@@ -983,14 +1013,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (v_size != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=NULL got=%s\n", key, rval);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     //** get_attr(link) bar
     v_size = -1000;
@@ -999,14 +1030,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(val, rval) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", key, val, rval);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     //** Check out the timestamps
     //** make /bar{user.timestamp}
@@ -1017,7 +1049,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: setting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
 
     //** Read it back through the VA
@@ -1027,7 +1059,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (v_size > 0) {
         if (strstr(rval, val) == NULL) {
@@ -1035,10 +1067,11 @@ int os_attribute_tests(char *prefix)
             log_printf(0, "ERROR: Cant find my tag in key=%s timestamp=%s tag=%s err=%d\n", key, rval, val, err);
         }
         tbx_free(rval);
+        rval = NULL;
     } else {
         nfailed++;
         log_printf(0, "ERROR: val missing\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** And directly
@@ -1049,7 +1082,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (v_size > 0) {
         if (strstr(rval, val) == NULL) {
@@ -1057,10 +1090,11 @@ int os_attribute_tests(char *prefix)
             log_printf(0, "ERROR: Cant find my tag in key=%s timestamp=%s tag=%s err=%d\n", key, rval, val, err);
         }
         tbx_free(rval);
+        rval = NULL;
     } else {
         nfailed++;
         log_printf(0, "ERROR: val missing\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Just get the time
@@ -1071,14 +1105,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (v_size <= 0) {
         nfailed++;
         log_printf(0, "ERROR: val missing\n");
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     //** Make an attribute for root/prefix "/"
     snprintf(root_path, PATH_LEN, "%s", prefix);
@@ -1086,7 +1121,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", root_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** set_attr(foo1=foo1) root
@@ -1097,7 +1132,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: setting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** get_attr(user.foo1) for root
@@ -1108,14 +1143,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(val, rval) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=foo1 got=%s\n", key, val);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     //** Now softlink /bar{user.link_root} -> /{foo1}
     //** Now do a link between attributes
@@ -1125,7 +1161,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: with attr link: err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     //** Verify it worked
@@ -1135,17 +1171,18 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attrs err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(val, rval) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", key, val, rval);
-        return(nfailed);
+        goto finished;
     }
 
 //abort();
 
     tbx_free(rval);
+    rval = NULL;
 
     //** Now remove the foo1 attribute for root
     v_size = -1;
@@ -1155,24 +1192,26 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: setting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
 
     //** Close root
     err = gop_sync_exec(os_close_object(os, root_fd));
+    root_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", root_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
     //** Close bar
     err = gop_sync_exec(os_close_object(os, bar_fd));
+    bar_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     //** And remove it
@@ -1180,7 +1219,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: removing file: %s err=%d\n", bar_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -1195,7 +1234,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: setting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** get_attr(foo1);
@@ -1213,14 +1252,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(val, rval) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=foo1 got=%s\n", key, val);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     // ** set_attr(foo2=foo2);
     key = "user.foo2";
@@ -1229,7 +1269,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: setting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** get_attr(foo2);
@@ -1241,14 +1281,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(val, rval) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", key, val, rval);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     // ** set_mult_attr(foo1=FOO1,foo3=foo3, bar1=bar1);
     mkey[0] = "user.foo1";
@@ -1264,7 +1305,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: setting multple err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -1275,16 +1316,17 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting mult attrs err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     for (i=0; i<3; i++) {
         if (strcmp(mval[i], mrval[i]) != 0) {
             nfailed++;
             log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", mkey[i], mval[i], mrval[i]);
-            return(nfailed);
+            goto finished;
         }
 
         tbx_free(mrval[i]);
+        mrval[i] = NULL;
     }
 
     // ** get_attr(*);
@@ -1304,11 +1346,13 @@ int os_attribute_tests(char *prefix)
     it = os_create_attr_iter(os, creds, foo_fd, regex, -1000);
     err = attr_check(it, mkey, mval, m_size, 4);
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
     os_destroy_attr_iter(os, it);
+    it = NULL;
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Scanning attr regex!\n");
-        return(nfailed);
+        goto finished;
     }
 
     // ** get_attr(foo*);
@@ -1316,11 +1360,13 @@ int os_attribute_tests(char *prefix)
     it = os_create_attr_iter(os, creds, foo_fd, regex, -1000);
     err = attr_check(it, mkey, mval, m_size, 3);
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
     os_destroy_attr_iter(os, it);
+    it = NULL;
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Scanning attr regex!\n");
-        return(nfailed);
+        goto finished;
     }
 
     // ** set_mult_attr(foo1="",foo2="");
@@ -1334,7 +1380,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: setting multple err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -1346,11 +1392,13 @@ int os_attribute_tests(char *prefix)
     it = os_create_attr_iter(os, creds, foo_fd, regex, -1000);
     err = attr_check(it, mkey, mval, m_size, 1);
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
     os_destroy_attr_iter(os, it);
+    it = NULL;
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Scanning attr regex!\n");
-        return(nfailed);
+        goto finished;
     }
 
     // ** set_attr(foo2=foo2);  (We're getting ready to do a multi attr rename)
@@ -1360,7 +1408,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: setting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** get_attr(foo2);
@@ -1370,14 +1418,15 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting attr=%s err=%d\n", key, err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(val, rval) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", key, val, rval);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(rval);
+    rval = NULL;
 
     // ** Now rename foo2->bar2 and foo3->bar3
     mkey[0] = "user.foo2";
@@ -1388,7 +1437,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting renaming mult err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -1403,20 +1452,23 @@ int os_attribute_tests(char *prefix)
     it = os_create_attr_iter(os, creds, foo_fd, regex, -1000);
     err = attr_check(it, mkey, mval, m_size, 2);
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
     os_destroy_attr_iter(os, it);
+    it = NULL;
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: Scanning attr regex!\n");
-        return(nfailed);
+        goto finished;
     }
 
 
     // ** Close foo
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -1429,7 +1481,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir exists
@@ -1437,13 +1489,14 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Create foodir/foo
@@ -1452,7 +1505,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/foo exists
@@ -1460,13 +1513,14 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Create foodir/bar
@@ -1475,7 +1529,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foodir/bar exists
@@ -1483,13 +1537,14 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Now do the recursive attr set
@@ -1507,9 +1562,10 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR:with recurse attr set: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
     log_printf(0, "Finished recursive attribute set\n");
 
 
@@ -1521,11 +1577,11 @@ int os_attribute_tests(char *prefix)
     if (oit == NULL) {
         nfailed++;
         log_printf(0, "ERROR: Failed with object_iter creation %s\n", foo_path);
-        return(nfailed);
+        goto finished;
     }
 
     n = 0;
-    while (os_next_object(lio_gc->os, oit, &fname, &plen) > 0) {
+    while ((ftype = os_next_object(lio_gc->os, oit, &fname, &plen)) > 0) {
         //** Check which file it is foo or foodir/foo or foodir/bar(which should have been skipped)
         nstart = n;
         j = 0;
@@ -1542,58 +1598,72 @@ int os_attribute_tests(char *prefix)
         if (n == nstart) {
             nfailed++;
             log_printf(0, "ERROR:  EXtra file!  fname=%s\n", fname);
-            return(nfailed);
+            goto finished;
         }
 
         v_size = -1000;
         m_size[0] = m_size[1] = 0;
-        while (os_next_attr(os, it, &key, (void **)&val, &v_size) == 0) {
+        while (os_next_attr(os, it, &ikey, (void **)&ival, &v_size) == 0) {
             if (j == 0) {
-                if (strcmp(key, "user.foo1") == 0) {
+                if (strcmp(ikey, "user.foo1") == 0) {
                     m_size[0] = 1;
-                    if (strcmp(val, mval[0]) != 0) {
+                    if (strcmp(ival, mval[0]) != 0) {
                         nfailed++;
-                        log_printf(0, "ERROR bad value fname=%s key=%s val=%s should be mval=%s\n", fname, key, val, mval[0]);
-                        return(nfailed);
+                        log_printf(0, "ERROR bad value fname=%s key=%s val=%s should be mval=%s\n", fname, ikey, ival, mval[0]);
+                        goto finished;
                     }
-                } else if (strcmp(key, "user.bar2") == 0) {
+                } else if (strcmp(ikey, "user.bar2") == 0) {
                     m_size[1] = 1;
-                    if (strcmp(val, mval[1]) != 0) {
+                    if (strcmp(ival, mval[1]) != 0) {
                         nfailed++;
-                        log_printf(0, "ERROR bad value fname=%s key=%s val=%s should be mval=%s\n", fname, key, val, mval[1]);
-                        return(nfailed);
+                        log_printf(0, "ERROR bad value fname=%s key=%s val=%s should be mval=%s\n", fname, ikey, ival, mval[1]);
+                        goto finished;
                     }
                 }
             } else {
-                if ((strcmp(key, "user.foo1") == 0) || (strcmp(key, "user.bar2") == 0)) {
+                if ((strcmp(ikey, "user.foo1") == 0) || (strcmp(ikey, "user.bar2") == 0)) {
                     nfailed++;
-                    log_printf(0, "ERROR Oops!  fname=%s has key=%s when it shouldnt\n", fname, key);
-                    return(nfailed);
+                    log_printf(0, "ERROR Oops!  fname=%s has key=%s when it shouldnt\n", fname, ikey);
+                    goto finished;
                 }
             }
 
-            tbx_free(key);
-            tbx_free(val);
+            tbx_free(ikey);
+            ikey = NULL;
+            tbx_free(ival);
+            ival = NULL;
             v_size = -1000;
         }
 
         if (((m_size[0] + m_size[1]) != 2) && (j == 0)) {
             nfailed++;
             log_printf(0, "ERROR fname=%s missed an attr hit[0]=%d hit[1]=%d\n", fname, m_size[0], m_size[1]);
-            return(nfailed);
+            goto finished;
         }
 
         tbx_free(fname);
+        fname = NULL;
     }
     os_destroy_object_iter(os, oit);
+    oit = NULL;
+    it = NULL;  //** It belonged to oit
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
     lio_os_regex_table_destroy(obj_regex);
+    obj_regex = NULL;
     lio_os_regex_table_destroy(attr_regex);
+    attr_regex = NULL;
+
+    if (ftype < 0) {
+        nfailed++;
+        log_printf(0, "ERROR: Failed listing %s! ftype=%d\n", foo_path, ftype);
+        goto finished;
+    }
 
     if (n != 7) {
         nfailed++;
         log_printf(0, "ERROR missed a file n=%d\n", n);
-        return(nfailed);
+        goto finished;
     }
 
     //** Do the same thing but with a fixed attr list
@@ -1608,12 +1678,12 @@ int os_attribute_tests(char *prefix)
     if (oit == NULL) {
         nfailed++;
         log_printf(0, "ERROR: Failed with object_iter creation %s\n", foo_path);
-        return(nfailed);
+        goto finished;
     }
 
     //** Do the actual check
     n = 0;
-    while (os_next_object(lio_gc->os, oit, &fname, &plen) > 0) {
+    while ((ftype = os_next_object(lio_gc->os, oit, &fname, &plen)) > 0) {
         //** Check which file it is foo or foodir/foo or foodir/bar(which should have been skipped)
         nstart = n;
         snprintf(fpath, PATH_LEN, "%s/foo", prefix);
@@ -1624,28 +1694,42 @@ int os_attribute_tests(char *prefix)
         if (n == nstart) {
             nfailed++;
             log_printf(0, "ERROR:  EXtra file!  fname=%s\n", fname);
-            return(nfailed);
+            goto finished;
         }
 
         for (i=0; i<2; i++) {
             if (strcmp(mrval[i], mval[i]) != 0) {
                 nfailed++;
                 log_printf(0, "ERROR bad value fname=%s key=%s val=%s should be mval=%s\n", fname, mkey[i], mrval[i], mval[i]);
-                return(nfailed);
+                goto finished;
             }
-            if (mrval[i] != NULL) tbx_free(mrval[i]);
+            if (mrval[i] != NULL) {
+                tbx_free(mrval[i]);
+                mrval[i] = NULL;
+                mrval[i] = NULL;
+            }
         }
 
         tbx_free(fname);
+        fname = NULL;
     }
     os_destroy_object_iter(os, oit);
+    oit = NULL;
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
     lio_os_regex_table_destroy(obj_regex);
+    obj_regex = NULL;
+
+    if (ftype < 0) {
+        nfailed++;
+        log_printf(0, "ERROR: Failed listing %s! ftype=%d\n", foo_path, ftype);
+        goto finished;
+    }
 
     if (n != 3) {
         nfailed++;
         log_printf(0, "ERROR missed a file n=%d\n", n);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -1655,14 +1739,14 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", bar_path, err);
-        return(nfailed);
+        goto finished;
     }
     snprintf(foo_path, PATH_LEN, "%s/foo", prefix);
     err = gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "me", &foo_fd, wait_time));
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     mkey[0] = "user.bar2";
@@ -1675,7 +1759,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: with mutl attr copy: err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     log_printf(0, "COPY_END\n");
     tbx_log_flush();
@@ -1692,16 +1776,17 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting mult attrs err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     for (i=0; i<2; i++) {
         if (strcmp(mval[i], mrval[i]) != 0) {
             nfailed++;
             log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", mkey[i], mval[i], mrval[i]);
-            return(nfailed);
+            goto finished;
         }
 
         tbx_free(mrval[i]);
+        mrval[i] = NULL;
     }
 
     //** Now do a link between attributes
@@ -1717,7 +1802,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: with multi attr link: err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
     //** Verify it worked
@@ -1732,16 +1817,17 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting mult attrs err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     for (i=0; i<2; i++) {
         if (strcmp(mval[i], mrval[i]) != 0) {
             nfailed++;
             log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", mkey[i], mval[i], mrval[i]);
-            return(nfailed);
+            goto finished;
         }
 
         tbx_free(mrval[i]);
+        mrval[i] = NULL;
     }
 
     //** Now get the type of bar user.link_bar2 and user.bar2 os.create
@@ -1757,16 +1843,17 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: getting mult attrs err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     for (i=0; i<3; i++) {
         if (strcmp(mval[i], mrval[i]) != 0) {
             nfailed++;
             log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", mkey[i], mval[i], mrval[i]);
-            return(nfailed);
+            goto finished;
         }
 
         tbx_free(mrval[i]);
+        mrval[i] = NULL;
     }
 
     //** Now get the type of bar user.link_bar2 and user.bar2 os.create
@@ -1783,21 +1870,22 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Oops!  Error getting mult attrs!  err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     if (strcmp(mval[0], mrval[0]) != 0) {
         nfailed++;
         log_printf(0, "ERROR: val mismatch attr=%s should be=%s got=%s\n", mkey[0], mval[0], mrval[0]);
-        return(nfailed);
+        goto finished;
     }
     tbx_free(mrval[0]);
+    mrval[0] = NULL;
 
 
     for (i=1; i<2; i++) {
         if (mrval[i] != NULL) {
             nfailed++;
             log_printf(0, "ERROR: val mismatch attr=%s should not have a link got=%s\n", mkey[i], mrval[i]);
-            return(nfailed);
+            goto finished;
         }
     }
     log_printf(15, "LINK_END\n");
@@ -1806,16 +1894,18 @@ int os_attribute_tests(char *prefix)
 
     //** Close the 2 files
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file foo_fd err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, bar_fd));
+    bar_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file bar_fd err=%d\n", err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -1825,7 +1915,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** And verify it's gone
@@ -1833,7 +1923,7 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_FAILURE) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Can open the recently deleted file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     //** Remove everything else rm -r foodir
@@ -1843,19 +1933,39 @@ int os_attribute_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: rm -r %s failed with err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "me", &foo_fd, wait_time));
     if (err != OP_STATE_FAILURE) {
         nfailed++;
         log_printf(0, "ERROR: Oops!  I could access the removed dir: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     lio_os_regex_table_destroy(regex);
+    regex = NULL;
 
     log_printf(0, "PASSED!\n");
 
-    for (i=0; i<10; i++) tbx_free(match[i]);
+finished:  //** A failed check jumps here with whatever it was using
+    if (oit) {
+        os_destroy_object_iter(os, oit);  //** it is NULL or belongs to oit
+    } else if (it) {
+        os_destroy_attr_iter(os, it);
+    }
+    if (regex) lio_os_regex_table_destroy(regex);
+    if (attr_regex) lio_os_regex_table_destroy(attr_regex);
+    if (obj_regex) lio_os_regex_table_destroy(obj_regex);
+    if (foo_fd) gop_sync_exec(os_close_object(os, foo_fd));
+    if (bar_fd) gop_sync_exec(os_close_object(os, bar_fd));
+    if (root_fd) gop_sync_exec(os_close_object(os, root_fd));
+    if (rval) tbx_free(rval);
+    if (fname) tbx_free(fname);
+    if (ikey) tbx_free(ikey);
+    if (ival) tbx_free(ival);
+    for (i=0; i<10; i++) {
+        if (mrval[i]) tbx_free(mrval[i]);
+        tbx_free(match[i]);
+    }
     tbx_free(mval);
     tbx_free(mkey);
     tbx_free(mrval);
@@ -1957,6 +2067,85 @@ void lock_pause()
 }
 
 // **********************************************************************************
+// lock_test_open - Opens path for one of the user lock requests.  Done outside of
+//    assert() so it still happens when asserts are compiled out.  Returns 0 if it
+//    opened and 1 if not, leaving *fd NULL.
+// **********************************************************************************
+
+static int lock_test_open(lio_object_service_fn_t *os, lio_creds_t *creds, char *path, char *id, os_fd_t **fd)
+{
+    int err;
+
+    err = gop_sync_exec(os_open_object(os, creds, path, OS_MODE_READ_IMMEDIATE, id, fd, wait_time));
+    if (err != OP_STATE_SUCCESS) {
+        log_printf(0, "ERROR: opening file: %s id=%s err=%d\n", path, id, err);
+        *fd = NULL;
+        return(1);
+    }
+
+    return(0);
+}
+
+// **********************************************************************************
+// lock_test_close - Closes one of the user lock fds and NULLs it.  Returns 0 if it
+//    closed and 1 if not.
+// **********************************************************************************
+
+static int lock_test_close(lio_object_service_fn_t *os, os_fd_t **fd, char *path)
+{
+    int err;
+
+    err = gop_sync_exec(os_close_object(os, *fd));
+    *fd = NULL;
+    if (err != OP_STATE_SUCCESS) {
+        log_printf(0, "ERROR: closing file: %s err=%d\n", path, err);
+        return(1);
+    }
+
+    return(0);
+}
+
+// **********************************************************************************
+// lock_test_cleanup - Aborts the lock requests still waiting, closes everything
+//    still open and frees the que.  A request that finished on its own has its fd
+//    set if it succeeded and NULL if not.
+// **********************************************************************************
+
+static void lock_test_cleanup(gop_opque_t *q, os_fd_t **foo_fd, os_fd_t **fd_read, os_fd_t **fd_write, os_fd_t **fd_abort,
+        gop_op_generic_t **gop_read, gop_op_generic_t **gop_write, gop_op_generic_t **gop_abort, int user_lock)
+{
+    lio_object_service_fn_t *os = lio_gc->os;
+    gop_op_generic_t *gop;
+    os_fd_t **fd;
+    int i, n_queued;
+
+    n_queued = 0;
+    for (i=0; i<10; i++) {
+        gop = (i < 5) ? gop_read[i] : ((i < 8) ? gop_write[i-5] : gop_abort[i-8]);
+        if (gop == NULL) continue;
+        n_queued++;
+        if (gop_waitany_timed(gop, 0) == NULL) {  //** Still waiting for the lock
+            gop_sync_exec((user_lock) ? os_abort_lock_user_object(os, gop) : os_abort_open_object(os, gop));
+        }
+    }
+    if (n_queued > 0) opque_waitall(q);
+
+    for (i=0; i<10; i++) {
+        fd = (i < 5) ? &(fd_read[i]) : ((i < 8) ? &(fd_write[i-5]) : &(fd_abort[i-8]));
+        if (*fd) {
+            gop_sync_exec(os_close_object(os, *fd));
+            *fd = NULL;
+        }
+    }
+    if (*foo_fd) {
+        gop_sync_exec(os_close_object(os, *foo_fd));
+        *foo_fd = NULL;
+    }
+
+    gop_opque_free(q, OP_DESTROY);
+}
+
+// **********************************************************************************
 //  os_locking_tests - Tests object locking routines
 // **********************************************************************************
 
@@ -1965,12 +2154,12 @@ int os_locking_tests(char *prefix)
     lio_object_service_fn_t *os = lio_gc->os;
     lio_creds_t  *creds = lio_gc->creds;
     char foo_path[PATH_LEN];
-    os_fd_t *foo_fd;
+    os_fd_t *foo_fd = NULL;
     int err, i;
-    os_fd_t *fd_read[5], *fd_write[3], *fd_abort[2];
+    os_fd_t *fd_read[5] = {NULL}, *fd_write[3] = {NULL}, *fd_abort[2] = {NULL};
     char *task[10];
     gop_opque_t *q;
-    gop_op_generic_t *gop, *gop_read[5], *gop_write[3], *gop_abort[2];
+    gop_op_generic_t *gop, *gop_read[5] = {NULL}, *gop_write[3] = {NULL}, *gop_abort[2] = {NULL};
     apr_time_t start, dt;
     int sec;
     int nfailed = 0;
@@ -1989,7 +2178,7 @@ int os_locking_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foo exists
@@ -1997,7 +2186,7 @@ int os_locking_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     start = apr_time_now();
@@ -2089,7 +2278,7 @@ int os_locking_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2098,22 +2287,25 @@ int os_locking_tests(char *prefix)
 
     //** Close the 3 open tasks(r0,r1,r2).
     err = gop_sync_exec(os_close_object(os, fd_read[0]));
+    fd_read[0] = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, fd_read[1]));
+    fd_read[1] = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, fd_read[2]));
+    fd_read[2] = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     log_printf(0, "STATE: active=w0  pending=w1,a0,a1,r3,r4,w2\n");
@@ -2140,7 +2332,7 @@ int os_locking_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -2152,7 +2344,7 @@ int os_locking_tests(char *prefix)
     if (err == OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Open succeded for a0 when it should have timed out file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2170,7 +2362,7 @@ int os_locking_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     log_printf(0, "STATE: ABORT_CMD(a1)  active=w0  pending=w1,r3,r4,w2\n");
@@ -2181,7 +2373,7 @@ int os_locking_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Aborting a1 file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2194,15 +2386,16 @@ int os_locking_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Close w0.
     err = gop_sync_exec(os_close_object(os, fd_write[0]));
+    fd_write[0] = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2220,15 +2413,16 @@ int os_locking_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Close w1;
     err = gop_sync_exec(os_close_object(os, fd_write[1]));
+    fd_write[1] = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2247,21 +2441,23 @@ int os_locking_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Close r3, r4
     err = gop_sync_exec(os_close_object(os, fd_read[3]));
+    fd_read[3] = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_close_object(os, fd_read[4]));
+    fd_read[4] = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -2276,15 +2472,16 @@ int os_locking_tests(char *prefix)
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Close w2;
     err = gop_sync_exec(os_close_object(os, fd_write[2]));
+    fd_write[2] = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     log_printf(0, "Performing lock test cleanup\n");
@@ -2292,10 +2489,11 @@ int os_locking_tests(char *prefix)
 
     //** Close the inital foo_fd
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     //** rm foo
@@ -2303,7 +2501,7 @@ int os_locking_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** And verify it's gone
@@ -2311,12 +2509,13 @@ int os_locking_tests(char *prefix)
     if (err != OP_STATE_FAILURE) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Can open the recently deleted file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
-    gop_opque_free(q, OP_DESTROY);
-
     log_printf(0, "PASSED!\n");
+
+finished:  //** A failed check jumps here with requests still waiting for the lock and objects still open
+    lock_test_cleanup(q, &foo_fd, fd_read, fd_write, fd_abort, gop_read, gop_write, gop_abort, 0);
     return(nfailed);
 }
 
@@ -2331,12 +2530,12 @@ int os_user_locking_tests(char *prefix)
     lio_object_service_fn_t *os = lio_gc->os;
     lio_creds_t  *creds = lio_gc->creds;
     char foo_path[PATH_LEN];
-    os_fd_t *foo_fd;
+    os_fd_t *foo_fd = NULL;
     int err, i;
-    os_fd_t *fd_read[5], *fd_write[3], *fd_abort[2];
+    os_fd_t *fd_read[5] = {NULL}, *fd_write[3] = {NULL}, *fd_abort[2] = {NULL};
     char *task[10];
     gop_opque_t *q;
-    gop_op_generic_t *gop, *gop_read[5], *gop_write[3], *gop_abort[2];
+    gop_op_generic_t *gop, *gop_read[5] = {NULL}, *gop_write[3] = {NULL}, *gop_abort[2] = {NULL};
     apr_time_t start, dt;
     int sec;
     int nfailed = 0;
@@ -2355,7 +2554,7 @@ int os_user_locking_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: creating file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** Verify foo exists
@@ -2363,13 +2562,16 @@ int os_user_locking_tests(char *prefix)
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     start = apr_time_now();
 
     //** Spawn 3 lock(foo, READ)=r{0,1,2} tasks
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "r0", &fd_read[0], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "r0", &fd_read[0]) != 0) {
+        nfailed++;
+        goto finished;
+    }
 log_printf(0, "ULOCK: fd_read[0]=%p\n", fd_read[0]); tbx_log_flush();
     gop = os_lock_user_object(os, fd_read[0], OS_MODE_READ_BLOCKING, wait_time);
 log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log_flush();
@@ -2377,13 +2579,25 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     gop_opque_add(q, gop);
     lock_pause();
 
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "r1", &fd_read[1], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "r1", &fd_read[1]) != 0) {
+
+        nfailed++;
+
+        goto finished;
+
+    }
     gop = os_lock_user_object(os, fd_read[1], OS_MODE_READ_BLOCKING, wait_time);
     gop_read[1] = gop;
     gop_opque_add(q, gop);
     lock_pause();
 
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "r2", &fd_read[2], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "r2", &fd_read[2]) != 0) {
+
+        nfailed++;
+
+        goto finished;
+
+    }
     gop = os_lock_user_object(os, fd_read[2], OS_MODE_READ_BLOCKING, wait_time);
     gop_read[2] = gop;
     gop_opque_add(q, gop);
@@ -2391,26 +2605,44 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
 
 
     //** Spawn 2 lock(foo, WRITE)=w{0,1} tasks
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "w0", &fd_write[0], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "w0", &fd_write[0]) != 0) {
+        nfailed++;
+        goto finished;
+    }
     gop = os_lock_user_object(os, fd_write[0], OS_MODE_WRITE_BLOCKING, wait_time);
     gop_write[0] = gop;
     gop_opque_add(q, gop);
     lock_pause();
 
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "w1", &fd_write[1], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "w1", &fd_write[1]) != 0) {
+
+        nfailed++;
+
+        goto finished;
+
+    }
     gop = os_lock_user_object(os, fd_write[1], OS_MODE_WRITE_BLOCKING, wait_time);
     gop_write[1] = gop;
     gop_opque_add(q, gop);
     lock_pause();
 
     //** Spawn 2 lock(foo, WRITE)=a{0,1} tasks.  These will be aborted opens
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "a0", &fd_abort[0], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "a0", &fd_abort[0]) != 0) {
+        nfailed++;
+        goto finished;
+    }
     gop = os_lock_user_object(os, fd_abort[0], OS_MODE_WRITE_BLOCKING, 4); //** This time is short to auto timeout
     gop_abort[0] = gop;
     gop_opque_add(q, gop);
     lock_pause();
 
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "a1", &fd_abort[1], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "a1", &fd_abort[1]) != 0) {
+
+        nfailed++;
+
+        goto finished;
+
+    }
     gop = os_lock_user_object(os, fd_abort[1], OS_MODE_WRITE_BLOCKING, 4); //** This time is short to auto timeout
     gop_abort[1] = gop;
     gop_opque_add(q, gop);
@@ -2418,20 +2650,32 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
 
 
     //** Spawn 2 lock(foo, READ)=r{3,4} task
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "r3", &fd_read[3], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "r3", &fd_read[3]) != 0) {
+        nfailed++;
+        goto finished;
+    }
     gop = os_lock_user_object(os, fd_read[3], OS_MODE_READ_BLOCKING, wait_time);
     gop_read[3] = gop;
     gop_opque_add(q, gop);
     lock_pause();
 
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "r4", &fd_read[4], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "r4", &fd_read[4]) != 0) {
+
+        nfailed++;
+
+        goto finished;
+
+    }
     gop = os_lock_user_object(os, fd_read[4], OS_MODE_READ_BLOCKING, wait_time);
     gop_read[4] = gop;
     gop_opque_add(q, gop);
     lock_pause();
 
     //** Spawn 1 lock(foo, WRITE)=w2 task
-    assert(gop_sync_exec(os_open_object(os, creds, foo_path, OS_MODE_READ_IMMEDIATE, "w2", &fd_write[2], wait_time)) == OP_STATE_SUCCESS);
+    if (lock_test_open(os, creds, foo_path, "w2", &fd_write[2]) != 0) {
+        nfailed++;
+        goto finished;
+    }
     gop = os_lock_user_object(os, fd_write[2], OS_MODE_WRITE_BLOCKING, wait_time);
     gop_write[2] = gop;
     gop_opque_add(q, gop);
@@ -2467,7 +2711,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2479,19 +2723,19 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: unlocking file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_lock_user_object(os, fd_read[1], OS_MODE_UNLOCK, wait_time));
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: unlocking file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_lock_user_object(os, fd_read[2], OS_MODE_UNLOCK, wait_time));
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: unlocking file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     log_printf(0, "STATE: active=w0  pending=w1,a0,a1,r3,r4,w2\n");
@@ -2518,7 +2762,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
 
@@ -2530,7 +2774,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err == OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Open succeded for a0 when it should have timed out file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2548,7 +2792,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     log_printf(0, "STATE: ABORT_CMD(a1)  active=w0  pending=w1,r3,r4,w2\n");
@@ -2559,7 +2803,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Aborting a1 file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2572,7 +2816,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Unlock w0.
@@ -2580,7 +2824,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: unlocking file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2598,7 +2842,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Unlock w1
@@ -2606,7 +2850,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Unlocking file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     dt = apr_time_now() - start;
@@ -2625,7 +2869,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Unlock r3, r4
@@ -2633,13 +2877,13 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Unlocking file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
     err = gop_sync_exec(os_lock_user_object(os, fd_read[4], OS_MODE_UNLOCK, wait_time));
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Unlocking file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     log_printf(0, "STATE: active=w2  pending=\n");
@@ -2653,7 +2897,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != 0) {
         nfailed++;
         log_printf(0, "ERROR: checking state\n");
-        return(nfailed);
+        goto finished;
     }
 
     //** Unlock w2;
@@ -2661,30 +2905,35 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Unlocking file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     log_printf(0, "Performing lock test cleanup\n");
     tbx_log_flush();
 
     //** Close all the open fd
-    assert(gop_sync_exec(os_close_object(os, fd_read[0])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_read[1])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_read[2])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_read[3])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_read[4])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_write[0])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_write[1])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_write[2])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_abort[0])) == OP_STATE_SUCCESS);
-    assert(gop_sync_exec(os_close_object(os, fd_abort[1])) == OP_STATE_SUCCESS);
+    i = lock_test_close(os, &fd_read[0], foo_path);
+    i += lock_test_close(os, &fd_read[1], foo_path);
+    i += lock_test_close(os, &fd_read[2], foo_path);
+    i += lock_test_close(os, &fd_read[3], foo_path);
+    i += lock_test_close(os, &fd_read[4], foo_path);
+    i += lock_test_close(os, &fd_write[0], foo_path);
+    i += lock_test_close(os, &fd_write[1], foo_path);
+    i += lock_test_close(os, &fd_write[2], foo_path);
+    i += lock_test_close(os, &fd_abort[0], foo_path);
+    i += lock_test_close(os, &fd_abort[1], foo_path);
+    if (i != 0) {
+        nfailed++;
+        goto finished;
+    }
 
     //** Close the inital foo_fd
     err = gop_sync_exec(os_close_object(os, foo_fd));
+    foo_fd = NULL;
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: Closing file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     //** rm foo
@@ -2692,7 +2941,7 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != OP_STATE_SUCCESS) {
         nfailed++;
         log_printf(0, "ERROR: opening file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
     // ** And verify it's gone
@@ -2700,11 +2949,12 @@ log_printf(0, "ULOCK: fd_read[0]=%p after lock_user gop\n", fd_read[0]); tbx_log
     if (err != OP_STATE_FAILURE) {
         nfailed++;
         log_printf(0, "ERROR: Oops! Can open the recently deleted file: %s err=%d\n", foo_path, err);
-        return(nfailed);
+        goto finished;
     }
 
-    gop_opque_free(q, OP_DESTROY);
-
     log_printf(0, "PASSED!\n");
+
+finished:  //** A failed check jumps here with requests still waiting for the lock and objects still open
+    lock_test_cleanup(q, &foo_fd, fd_read, fd_write, fd_abort, gop_read, gop_write, gop_abort, 1);
     return(nfailed);
 }
