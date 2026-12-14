@@ -49,6 +49,7 @@ typedef struct {
 
 static lio_authn_psk_client_priv_t psk_default_options = {
     .remote_host_string = "${host}",
+    .heartbeat = 60,
 };
 
 //***********************************************************************
@@ -418,6 +419,7 @@ void apsk_client_print_running_config(lio_authn_t *an, FILE *fd, int print_secti
     if (print_section_heading) fprintf(fd, "[%s]\n", ap->section);
     fprintf(fd, "type = %s\n", AUTHN_TYPE_PSK_CLIENT);
     fprintf(fd, "remote_address = %s\n", ap->remote_host_string);
+    fprintf(fd, "heartbeat = %d #seconds\n", ap->heartbeat);
     fprintf(fd, "\n");
 }
 
@@ -455,6 +457,7 @@ lio_authn_t *authn_psk_client_create(lio_service_manager_t *ess, tbx_inip_file_t
     ap->section = tbx_stk_strdup(section);
     ap->remote_host_string = tbx_inip_get_string(ifd, section, "remote_address", psk_default_options.remote_host_string);
     ap->remote_host = gop_mq_string_to_address(ap->remote_host_string);
+    ap->heartbeat = tbx_inip_get_integer(ifd, section, "heartbeat", psk_default_options.heartbeat);
 
     ap->notify = lio_lookup_service(ess, ESS_RUNNING, ESS_NOTIFY); FATAL_UNLESS(ap->notify != NULL);
     ap->mqc = lio_lookup_service(ess, ESS_RUNNING, ESS_MQ); FATAL_UNLESS(ap->mqc != NULL);
