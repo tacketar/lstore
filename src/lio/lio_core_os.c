@@ -339,6 +339,7 @@ gop_op_status_t lio_create_object_fn(void *arg, int id)
 
     ll = 0;
     val[ex_key] = NULL;
+    parent[0] = '\0';  //** Only filled in below if we fetch the parent's exnode.  Otherwise it's sent with the inode
 
     log_printf(15, "START op->ex=%p !!!!!!!!!\n fname=%s\n",  op->ex, op->src_path);
 
@@ -406,7 +407,7 @@ gop_op_status_t lio_create_object_fn(void *arg, int id)
             goto fail;
         }
     } else {
-        val[ex_key] = op->ex;
+        val[ex_key] = tbx_stk_strdup(op->ex);  //** A copy since it's freed below, or taken over by the exnode parse.  The op frees op->ex
     }
 
     if (val[ex_key] == NULL) { //** Oops no valid exnode!
@@ -582,10 +583,10 @@ gop_op_status_t lio_mkpath_fn(void *arg, int id)
     regex_t *np_regex;
     char fullpath[OS_PATH_MAX];
     char *curr, *next;
-    int exists;
+    int exists, ftype, n;
 
     //** See if we get lucky and all the intervening directories already exist
-    status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, op->src_path, op->type, op->id, op->ex, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
+    status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, op->src_path, op->type, op->ex, op->id, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
     if (status.op_status == OP_STATE_SUCCESS) return(status);  //** Got lucky so kick out
 
     //** Ok we have to normalize the path and recurse down making the intermediate directories
@@ -600,32 +601,39 @@ gop_op_status_t lio_mkpath_fn(void *arg, int id)
         strncpy(fullpath, op->src_path, sizeof(fullpath)-1); fullpath[sizeof(fullpath)-1] = 0;
     }
 
-    //** Cycle through checking if the intermediate directories exists and creating if needed
+    //** A trailing '/' isn't another level
+    n = strlen(fullpath);
+    while ((n > 1) && (fullpath[n-1] == '/')) { n--; fullpath[n] = '\0'; }
+
+    //** Cycle through the intermediate directories making the ones that are missing
     curr = fullpath;
     exists = 1;
     while ((next = index(curr + 1, '/')) != NULL) {
-        if (next[0] == '\0') { //** Got the terminal so use the provided object type
-            status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, fullpath, op->type, op->id, op->ex, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
-            goto finished;
-        } else {  //** Intermediate directory
-            next[0] = '\0';  //** NULL terminate the string
-            if (exists) {  //** See if the current part exists. Skip it if already in the "new" bits
-                exists = lio_exists(op->lc, op->creds, fullpath);
+        next[0] = '\0';  //** NULL terminate the string
+        if (exists) {  //** See if the current part exists.  Once one is missing the ones below it are too
+            ftype = lio_exists(op->lc, op->creds, fullpath);
+            if (ftype < 0) {
+                notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_mkpath_fn - src_path=%s can't tell if partial path=%s exists\n", op->src_path, fullpath);
+                status = gop_failure_status;
+                goto finished;
             }
-
-            if (exists) {
-                status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, fullpath, OS_OBJECT_DIR_FLAG, op->id, op->ex, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
-                if (status.op_status != OP_STATE_SUCCESS) {
-                    log_printf(1, "ERROR: src_path=%s failed creating partial path=%s\n", op->src_path, fullpath);
-                    notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_mkpath_fn - src_path=%s failed creating partial path=%s\n", op->src_path, fullpath);
-                    goto finished;
-                }
-            }
-            next[0] = '/';  //** Put back the '/'
+            exists = (ftype > 0);
         }
 
+        if (!exists) {
+            status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, fullpath, OS_OBJECT_DIR_FLAG, op->ex, op->id, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
+            if ((status.op_status != OP_STATE_SUCCESS) && ((lio_exists(op->lc, op->creds, fullpath) & OS_OBJECT_DIR_FLAG) == 0)) {  //** Someone else may have just made it
+                log_printf(1, "ERROR: src_path=%s failed creating partial path=%s\n", op->src_path, fullpath);
+                notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_mkpath_fn - src_path=%s failed creating partial path=%s\n", op->src_path, fullpath);
+                goto finished;
+            }
+        }
+        next[0] = '/';  //** Put back the '/'
         curr = next;
     }
+
+    //** And finally the object itself, with the type asked for
+    status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, fullpath, op->type, op->ex, op->id, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
 
 finished:
     tbx_normalize_check_destroy(np_regex);
