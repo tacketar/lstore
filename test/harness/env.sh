@@ -30,8 +30,9 @@ fi
 HT_SERVER_CMD=${HT_SERVER_CMD:-$HT_BUILD/lio_server_wrapper.sh -n}
 HT_SERVER_PORT=${HT_SERVER_PORT:-7711}
 HT_SERVER_LOG=${HT_SERVER_LOG:-}                        #** Output of the server being tested, if you have it
+HT_SERVER_NOTIFY=${HT_SERVER_NOTIFY:-/lio/log/dev-server.log}  #** Its notify log: fname in its config's notify section
 
-export HT_HOME HT_ROOT HT_BUILD HT_LIO_BIN HT_WORK HT_BIN HT_OUT HT_CFG HT_NORMAL HT_ENCRYPTED HT_TAG HT_WRAP_PREFIX HT_FUSERMOUNT HT_SERVER_CMD HT_SERVER_PORT HT_SERVER_LOG
+export HT_HOME HT_ROOT HT_BUILD HT_LIO_BIN HT_WORK HT_BIN HT_OUT HT_CFG HT_NORMAL HT_ENCRYPTED HT_TAG HT_WRAP_PREFIX HT_FUSERMOUNT HT_SERVER_CMD HT_SERVER_PORT HT_SERVER_LOG HT_SERVER_NOTIFY
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
 mkdir -p "$HT_BIN" "$HT_OUT"
 
@@ -45,7 +46,8 @@ ht_lio() { local t=$1; shift; "$HT_LIO_BIN/$t" -c "$HT_CFG" -log "$HT_OUT/lio_to
 #** this list.  clean.sh removes only these.  Add to it when you add a test.
 HT_NAMES="hl_test sym_test sdw oslx lkw cpself psym copy_bsrc copy_ssrc copy_dst fusetests own race_test append_test open_test
  posix_test wrap_test hit_test ppage_test user_test fdops fdrace other pdir phl plink prn rnl swap szl wcr size_test trunc_test
- sysstats_test clone_test fscopy_test fsrange_test conc_test leak_test stats_test range_test eof_probe amp_pattern oscopy srvstop"
+ sysstats_test clone_test fscopy_test fsrange_test conc_test leak_test stats_test range_test eof_probe amp_pattern oscopy srvstop
+ nopaths os_test inode_test login_test"
 
 #** Where fuse.sh mounts LStore for a mount name
 ht_mnt() { echo "$HT_WORK/mnt/${1:-main}"; }
@@ -61,6 +63,15 @@ ht_use_lib() {
     export LD_LIBRARY_PATH=$d
 }
 
+#** The server's notify log, which has a line for each login (CREDS_LOGIN), logout (CREDS_LOGOUT) and destroyed
+#** credential (CREDS_DESTROY).  The date is added to the name if its config has date_append
+ht_notify_log() {
+    [ -n "$HT_SERVER_NOTIFY" ] || return 1
+    local f; for f in "$HT_SERVER_NOTIFY.$(date +%F)" "$HT_SERVER_NOTIFY"; do [ -f "$f" ] && { echo "$f"; return 0; }; done
+    return 1
+}
+#** Whether the login id logged out itself, in the notify log after line n: not when its heartbeat timed out (ONGOING_FAIL)
+ht_logged_out() { tail -n +$(($2+1)) "$1" | grep -qE "CREDS_LOGOUT: (count=[0-9-]+ logged_out=[0-9]+ )?creds=$3\$"; }
 #** Sanitizer errors in a program's output
 ht_asan() { grep -a 'ERROR: AddressSanitizer' "$@" 2>/dev/null | sed 's/.*AddressSanitizer: //' | cut -c1-60 | head -1; }
 

@@ -2,7 +2,7 @@
 
 These are the tests used while fixing bugs in LIO, the FUSE mounts, the LD_PRELOAD stdio wrapper and the server's
 object service. There are C programs that use the LIO API, Python programs that do plain POSIX calls on a FUSE mount,
-and scripts that set up, run and clean up after them. There are also two long regression runs.
+and scripts that set up, run and clean up after them. There are also two long regression runs and a short one.
 
 Unlike the unit tests in `test/`, almost all of these need a working LStore system: a LIO config, a server and two
 directories to work in. The exceptions are `osl` and `lkw` (through `osl.sh`), which run the server's object service
@@ -25,6 +25,8 @@ cd test/harness
 ./server.sh start           # Only if you're testing server changes and the port is free.  See "The server"
 HT_SERVER_LOG=$PWD/../../build/harness/out/lio_server.out ./run_links.sh    # About 1 hour 40 minutes
 ./run_io.sh                 # About 1 hour
+./run_os.sh                 # About 8 minutes
+./logins.sh                 # About 6 minutes.  Needs your own server, so it isn't a regression run.  See "The server"
 ./clean.sh                  # Only needed if something crashed or was interrupted
 ./server.sh stop
 ```
@@ -56,6 +58,7 @@ environment, or put the settings in `test/harness/local.sh`, which `env.sh` read
 | `HT_SERVER_CMD` | `$HT_BUILD/lio_server_wrapper.sh -n` | How `server.sh` starts a server. It's run from `$HT_BUILD` |
 | `HT_SERVER_PORT` | `7711` | The port that server listens on |
 | `HT_SERVER_LOG` | empty | The server's output. If set, the regression runs count its sanitizer errors at the end |
+| `HT_SERVER_NOTIFY` | `/lio/log/dev-server.log` | The server's notify log: `fname` in its config's notify section. The date is added to the name when the config has `date_append`. `logins.sh` and `tools.sh` with `CHECK_LOGOUTS=1` read the logins, logouts and destroyed credentials it records |
 
 Other variables some scripts take are listed in each script's header: `LINES_MAX` (how many `WRONG` lines to show),
 `TMO` (time limit), `LIB` (see "Comparing libraries"), `FUSE_HINTS` and `FUSE_OPTS` (for `fuse.sh`), `WRAP_HINT`
@@ -114,6 +117,13 @@ running the build: `server.sh start` runs `HT_SERVER_CMD`, and `server.sh stop` 
 - `srvstop.sh normal|encrypted` checks that the server shuts down cleanly while a client still has files open and a
   lock waiting (`holdopen` holds them). It stops and starts your server, so it isn't in the regression runs. It refuses
   to run if someone else's server has the port, and if yours was running it's started again at the end.
+- `logins.sh` checks how the server handles logins. `tools` runs `tools.sh` with `CHECK_LOGOUTS=1`, so every LIO tool
+  that exits early has to have logged out. `logout` and `kill` leave lock requests waiting on the server (`login_test`),
+  then log out, or get killed with `kill -9`. The server has to destroy the client's credentials exactly once and keep
+  running, with no new sanitizer errors. It used to drop the login twice and crash when a waiting open timed out.
+  `kill` waits for the client's heartbeat to time out, so it takes about 4 minutes. `logins.sh` reads the server's
+  output and `HT_SERVER_NOTIFY`, so it uses your server, or starts one if the port is free and stops it at the end. It
+  refuses to run if someone else's server has the port.
 
 ## FUSE and the wrapper
 
@@ -130,7 +140,7 @@ overwrites `fuse_<name>.out`.
 
 ## The regression runs
 
-Both take sections as arguments (`./run_links.sh hl locks`) and run all of them by default. Each section prints a
+All three take sections as arguments (`./run_links.sh hl locks`) and run all of them by default. Each section prints a
 `===` heading and then one line per test. Look for `FAIL`, `WRONG`, a non-zero `rc=`, `Sanitizer` and `left behind`.
 
 **`run_links.sh`**: links, symlinks, renames, open files and locks, about 1 hour 40 minutes.
@@ -154,12 +164,20 @@ minutes of it `lio_rw_test`.
 | `symlinks` | `sym_test` in both areas with five setups (default, stream buffer, `cache-direct`, attribute cache, write merging), `sym_test lock` with lock modes 1 and 2, `psym.sh` |
 | `race` | `race_test`: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends, the stream buffer on and off, flushes, the write queue with read only handles (`wqmode`), seeking from the end (`seekend`) |
 | `append` | `append_test`: appends, `readv`, `writev`, appends racing truncates, reopening |
-| `open` | `open_test` in five setups, `cpself.sh` in both areas, then 44 runs of the LIO tools with no paths, only options, an option missing its value, or an empty exnode: each should say what is missing, never crash |
+| `open` | `open_test` in five setups, `cpself.sh` in both areas, then `tools.sh`: 58 runs of the LIO tools with no paths, only options, an option missing its value, or bad input (an unknown option value, a file that can't be opened or is empty, an exnode with no default segment). Each should say what's wrong, never crash, hang or abort |
 | `wrapper` | `posix_test` (`trunc`, `append`, `readonly`, `seekend`) and `wrap_test` through the wrapper |
 | `fuse` | `posix_test` (the same 4 modes) on both FUSE APIs |
 | `cache` | `size_test`, `trunc_test`, `sysstats_test`, `clone_test`, `fscopy_test`, `fsrange_test`, `conc_test`, `leak_test`, `stats_test`, every `range_test` case, `copy_test.sh` |
 | `counters` | `hit_test`, `ppage_test`, `user_test` |
 | `rw` | `lio_rw_test` with the write queue and with aio, if `HT_RW_PARAMS` (default `$HT_BUILD/rw_params.cfg`) exists |
+
+**`run_os.sh`**: the object service test suites in `src/lio/os/test.c` and the inode DB tool, about 8 minutes.
+
+| Section | What runs |
+|---|---|
+| `suites` | `os_test` runs the create/remove, attribute, locking and user locking suites, with leak checking |
+| `faults` | `os_test` again with one failure injected in the client at each listing end, lock state read, open and close each suite makes in turn, about 120 runs. Each run has to finish without a hang, a leak, a sanitizer error, or leaving anything behind. It prints a line per suite and kind of failure, with how many of the failures the suite noticed. That number is only for information: a failure can land on a call that's expected to fail |
+| `inode` | `lio_inode_mgmt` builds an inode DB of a small tree in `$HT_WORK`, looks every object up and checks the path it gives, deletes one and checks it's gone. A missing start directory and a missing DB have to exit 1 |
 
 ## Known failures
 
@@ -330,6 +348,16 @@ timeouts and checks they never overlap, nobody gives up early and nothing is lef
 
 **`lkwx`** (`lkwx.sh normal|encrypted MODE SECS THREADS`) is the same against a real server. `PROBE=1` shows who holds
 a lock that's still held at the end.
+
+**`os_test`** (`run_os.sh suites|faults`) runs one of the suites in `src/lio/os/test.c` (`os_test -c cfg dir
+cr|attr|lock|ulock [fault K]`) in an empty LStore directory. With a fault it wraps the client's object service calls
+and fails the K-th one: `listend` (a listing returns all its objects and then fails), `lockread` (a read of a lock
+state attribute, so a locking suite fails with requests still waiting), `open`, or `close` (the object is closed but
+the close reports a failure). It prints `COUNTS` with how many of each call the suite made, which `faults` uses to try
+every K. The server isn't touched.
+
+**`login_test`** (`logins.sh logout|kill`) makes a file, write locks it, and starts more write locked opens of it that
+wait. Then it logs out with them still waiting, or sleeps to be killed.
 
 ### Reads, writes, truncates and the cache
 
