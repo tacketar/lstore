@@ -24,6 +24,7 @@
 #include "inode_lut.h"
 #include "inode.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -39,28 +40,52 @@ int loop_inode_hack = 0;   //QWERT REmove me after testing
 // do_generate_walk - Walks the path adding objects
 //*************************************************************************
 
-void do_generate_walk(os_inode_ctx_t *ctx, const char *path, int recurse_depth)
+int do_generate_walk(os_inode_ctx_t *ctx, const char *path, int recurse_depth)
 {
     void *walk;
     char *fname;
     ex_id_t inode, parent;
-    int ftype, prefix_len, len;
+    int ftype, prefix_len, len, err, n_skipped, n_unlisted;
 
     //** Create the iterator
     walk = walk_create(path, recurse_depth);
+    if (walk == NULL) {  //** The walk printed why
+        fprintf(stderr, "ERROR: Unable to walk %s! Nothing under it was added to the DB.\n", path);
+        return(1);
+    }
 
     //** Process entries
-    while (walk_next(walk, &fname, &inode, &ftype, &parent, &prefix_len, &len) == 0) {
+    n_skipped = n_unlisted = 0;
+    while (((err = walk_next(walk, &fname, &inode, &ftype, &parent, &prefix_len, &len)) == 0) || (err == 2) || (err == 3)) {
 //fprintf(stderr, "do_generate_walk: fname=%s inode=" XIDT " ftype=%d parent=" XIDT " de=%s prefix_len=%d len=%d\n", fname, inode, ftype, parent, fname + prefix_len, prefix_len, len);
 
-        if (inode == OS_INODE_MISSING) fprintf(stdout, "%s: %s\n", OS_MSG_NO_INODE, fname);
-        os_inode_put(ctx, inode, parent, ftype,len-prefix_len, fname + prefix_len);
+        if (err == 2) {  //** OS_INODE_MISSING isn't a real inode so there's no way to store or find the object
+            if (inode == OS_INODE_MISSING) {
+                fprintf(stdout, "%s: %s\n", OS_MSG_NO_INODE, fname);
+            } else {
+                fprintf(stderr, "ERROR: Unable to get the parent directory's inode! fname=%s\n", fname);
+            }
+            n_skipped++;
+        } else {
+            if (os_inode_put(ctx, inode, parent, ftype,len-prefix_len, fname + prefix_len) != 0) {
+                fprintf(stderr, "ERROR: Unable to store %s in the DB!\n", fname);
+                n_skipped++;
+            }
+            if (err == 3) n_unlisted++;  //** It's a directory the walk couldn't open.  The walk printed why.
+        }
         tbx_free(fname);
     }
 
     //** Cleanup
     walk_destroy(walk);
 
+    if (err < 0) {  //** The listing failed so the DB is missing entries
+        fprintf(stderr, "ERROR: Failed walking %s! The DB is incomplete.\n", path);
+        return(1);
+    }
+    if (n_unlisted > 0) fprintf(stderr, "ERROR: Unable to list %d directory(s) under %s! The DB is missing their contents.\n", n_unlisted, path);
+    if (n_skipped > 0) fprintf(stderr, "ERROR: Skipped %d object(s) under %s! The DB is incomplete.\n", n_skipped, path);
+    return(((n_skipped > 0) || (n_unlisted > 0)) ? 1 : 0);
 }
 
 //*************************************************************************
@@ -72,6 +97,7 @@ int generate_db(const char *db_prefix, int n_shards, int recurse_depth, int star
     os_inode_ctx_t *ctx;
     tbx_stdinarray_iter_t *it;
     char *path;
+    int err = 0;
 
     //** Open the Inode DB
     ctx = os_inode_open_ctx(db_prefix, OS_INODE_OPEN_CREATE_IF_NEEDED|OS_INODE_OPEN_READ_WRITE, n_shards);
@@ -86,7 +112,7 @@ int generate_db(const char *db_prefix, int n_shards, int recurse_depth, int star
     //** Loop over entries
     while ((path = tbx_stdinarray_iter_next(it)) != NULL) {
 //fprintf(stderr, "generate_db: path=%s\n", path);
-        do_generate_walk(ctx, path, recurse_depth);
+        if (do_generate_walk(ctx, path, recurse_depth) != 0) err = 1;
         tbx_free(path);
     }
 
@@ -98,7 +124,7 @@ int generate_db(const char *db_prefix, int n_shards, int recurse_depth, int star
 
 //fprintf(stderr, "generate_db: exiting\n");
 
-    return(0);
+    return(err);
 }
 
 //*************************************************************************
@@ -312,26 +338,28 @@ int check_orphans(os_inode_ctx_t *src_ctx, os_inode_ctx_t *dest_ctx)
 //   if enabled
 //*************************************************************************
 
-void changelog_generate(int check_for_orphans, const char *fsrc, const char *fdest)
+int changelog_generate(int check_for_orphans, const char *fsrc, const char *fdest)
 {
     os_inode_ctx_t *src_ctx, *dest_ctx;
+    int err = 0;
 
     //** Open the DB's
     src_ctx = os_inode_open_ctx(fsrc, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_ONLY, -1);
     if (src_ctx == NULL) {
         fprintf(stderr, "ERROR: Unable to open source ctx! prefix=%s mode=%d\n", fsrc, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_ONLY);
-        return;
+        return(1);
     }
 
     dest_ctx = os_inode_open_ctx(fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_ONLY, -1);
     if (dest_ctx == NULL) {
         fprintf(stderr, "ERROR: Unable to open destination ctx! prefix=%s mode=%d\n", fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_ONLY);
         os_inode_close_ctx(src_ctx);
-        return;
+        return(1);
     }
 
     if (os_inode_compare_shard_count(src_ctx, dest_ctx) != 0) {
         fprintf(stderr, "ERROR: OOPS! Source and destination shard sizes are different!  src=%s dest=%s\n", fsrc, fdest);
+        err = 1;
         goto oops;
     }
 
@@ -346,14 +374,14 @@ oops:
     os_inode_close_ctx(src_ctx);
     os_inode_close_ctx(dest_ctx);
 
-    return;
+    return(err);
 }
 
 //*************************************************************************
 // changelog_merge - Attempts to merge/reconcile the changelog into the dest DB
 //*************************************************************************
 
-void changelog_merge(const char *changelog, const char *fdest, os_inode_lut_t *ilut)
+int changelog_merge(const char *changelog, const char *fdest, os_inode_lut_t *ilut)
 {
     os_inode_ctx_t *ctx;
     FILE *fdin;
@@ -362,8 +390,8 @@ void changelog_merge(const char *changelog, const char *fdest, os_inode_lut_t *i
     //** Open the changelog
     fdin = fopen(changelog, "r");
     if (fdin == NULL) {
-        fprintf(stderr, "ERROR: Unable to open destination ctx! prefix=%s mode=%d\n", fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_ONLY);
-        return;
+        fprintf(stderr, "ERROR: Unable to open the changelog! changelog=%s errno=%d\n", changelog, errno);
+        return(1);
     }
 
     //** Open the dest in RW mode
@@ -371,7 +399,7 @@ void changelog_merge(const char *changelog, const char *fdest, os_inode_lut_t *i
     if (ctx == NULL) {
         fclose(fdin);
         fprintf(stderr, "ERROR: Unable to open destination ctx! prefix=%s mode=%d\n", fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_WRITE);
-        return;
+        return(1);
     }
 
     //** Loop over the entries
@@ -382,7 +410,7 @@ void changelog_merge(const char *changelog, const char *fdest, os_inode_lut_t *i
     //** clean up
     fclose(fdin);
     os_inode_close_ctx(ctx);
-    return;
+    return(0);
 }
 
 //*************************************************************************
@@ -404,7 +432,7 @@ int do_lookup_check(ex_id_t *inode, int *ftype, char **dentry, int n)
 
 //*************************************************************************
 
-void perform_lookups(int do_check, const char *fdest, int start_option, int argc, char **argv)
+int perform_lookups(int do_check, const char *fdest, int start_option, int argc, char **argv)
 {
     os_inode_ctx_t *ctx;
     tbx_stdinarray_iter_t *it;
@@ -422,7 +450,7 @@ void perform_lookups(int do_check, const char *fdest, int start_option, int argc
     ctx = os_inode_open_ctx(fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_ONLY, -1);
     if (ctx == NULL) {
         fprintf(stderr, "ERROR: Unable to open destination ctx! prefix=%s mode=%d\n", fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_ONLY);
-        return;
+        return(1);
     }
 
     //** Create the argv iterator
@@ -480,11 +508,12 @@ void perform_lookups(int do_check, const char *fdest, int start_option, int argc
 
     //** Close the DB
     os_inode_close_ctx(ctx);
+    return(0);
 }
 
 //*************************************************************************
 
-void perform_deletes(int do_check, const char *fdest, int start_option, int argc, char **argv)
+int perform_deletes(int do_check, const char *fdest, int start_option, int argc, char **argv)
 {
     os_inode_ctx_t *ctx;
     tbx_stdinarray_iter_t *it;
@@ -495,8 +524,8 @@ void perform_deletes(int do_check, const char *fdest, int start_option, int argc
     //** Open the dest in RW mode
     ctx = os_inode_open_ctx(fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_WRITE, -1);
     if (ctx == NULL) {
-        fprintf(stderr, "ERROR: Unable to open destination ctx! prefix=%s mode=%d\n", fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_ONLY);
-        return;
+        fprintf(stderr, "ERROR: Unable to open destination ctx! prefix=%s mode=%d\n", fdest, OS_INODE_OPEN_EXISTS|OS_INODE_OPEN_READ_WRITE);
+        return(1);
     }
 
     //** Create the argv iterator
@@ -529,6 +558,7 @@ if (loop_inode_hack) {
 
     //** Close the DB
     os_inode_close_ctx(ctx);
+    return(0);
 }
 
 
@@ -538,7 +568,7 @@ if (loop_inode_hack) {
 
 int main(int argc, char **argv)
 {
-    int i, mode, n_shards, recurse_depth, start_option, do_check, lio_mode;
+    int i, mode, n_shards, recurse_depth, start_option, do_check, lio_mode, err;
     int n_lut_max, n_epoch, n_new_epoch;
     double shrink;
     char *fsrc, *fdest, *changelog;
@@ -551,9 +581,9 @@ int main(int argc, char **argv)
         printf("    [--missing | --fsck] --src src_db --dest dest_db |\n");
         printf("    --merge changelog --dest dest_db |\n");
         printf("    --lut n_lut_max shrink_fraction n_epoch n_new_epoch |\n");
-        printf("    --src src_db --lookup inode_list |\n");
-        printf("    --src src_db --lookup-check inode_list |\n");
-        printf("    --src src_db --delete inode_list \n");
+        printf("    --dest dest_db --lookup inode_list |\n");
+        printf("    --dest dest_db --lookup-check inode_list |\n");
+        printf("    --dest dest_db --delete inode_list \n");
         printf("\n");
         printf("    -c LStore_URL              - All paths are LStore and use this config.\n");
         printf("                               - NOTE: This MUST be the initial argument!\n");
@@ -570,13 +600,13 @@ int main(int argc, char **argv)
         printf("          shrink_fraction      - How much to scale back entries when n_lut_max is hit\n");
         printf("          n_epoch              - How many epochs to tally for use in shrinking\n");
         printf("          n_new_epoch          - How many new entries before triggering a new epoch\n");
-        printf("    --lookup | --lookup-check  - Looks up Inodes in the src_db and prints to stdout and checks for existence if enabled\n");
+        printf("    --lookup | --lookup-check  - Looks up Inodes in the dest_db and prints to stdout and checks for existence if enabled\n");
         printf("                                 Check error codes are:\n");
         printf("                                     0 - Success\n");
         printf("                                     1 - Object missing. Unable to stat file.\n");
         printf("                                     2 - Inode mismatch\n");
         printf("                                     4 - ftype mismatch\n");
-        printf("    --delete                   - List of inodes int the DB to delete\n");
+        printf("    --delete                   - Deletes the inodes in the list from the dest_db\n");
         printf("    inode_list                 - List of inodes to lookup\n");
         printf("    file_list                  - List of files and directorires to use with --generate\n");
         printf("\n");
@@ -617,9 +647,9 @@ fprintf(stderr, "ARGV[%d]=%s\n", i, argv[i]);
             i++;
             recurse_depth = atoi(argv[i]);
             i++;
-            generate_db(fdest, n_shards, recurse_depth, i, argc, argv);
+            err = generate_db(fdest, n_shards, recurse_depth, i, argc, argv);
             if (lio_mode) lio_shutdown();
-            return(0);
+            return(err);
         } else if (strcmp(argv[i], "--missing") == 0) {
             mode = 1;
             i++;
@@ -673,24 +703,25 @@ fprintf(stderr, "ARGV[%d]=%s\n", i, argv[i]);
     }
     start_option = i;
 
+    err = 0;
     if (mode == 1) {
         if (fsrc == NULL) { fprintf(stderr, "ERROR: changelog missing undefined --src\n"); exit(1); }
         if (fdest == NULL) { fprintf(stderr, "ERROR: changelog missing undefined --dest\n"); exit(1); }
-        changelog_generate(0, fsrc, fdest);
+        err = changelog_generate(0, fsrc, fdest);
     } else if (mode == 2) {
         if (fsrc == NULL) { fprintf(stderr, "ERROR: changelog orphan undefined --src\n"); exit(1); }
         if (fdest == NULL) { fprintf(stderr, "ERROR: changelog orphan undefined --dest\n"); exit(1); }
-        changelog_generate(1, fsrc, fdest);
+        err = changelog_generate(1, fsrc, fdest);
     } else if (mode == 3) {
         if (fdest == NULL) { fprintf(stderr, "ERROR: changelog merge undefined --dest\n"); exit(1); }
         if (changelog == NULL) { fprintf(stderr, "ERROR: merge undefined changelog"); exit(1); }
-        changelog_merge(changelog, fdest, ilut);
+        err = changelog_merge(changelog, fdest, ilut);
     } else if (mode == 4) {
         if (fdest == NULL) { fprintf(stderr, "ERROR: undefined --dest\n"); exit(1); }
-        perform_lookups(do_check, fdest, start_option, argc, argv);
+        err = perform_lookups(do_check, fdest, start_option, argc, argv);
     } else if (mode == 5) {
         if (fdest == NULL) { fprintf(stderr, "ERROR: undefined --dest\n"); exit(1); }
-        perform_deletes(do_check, fdest, start_option, argc, argv);
+        err = perform_deletes(do_check, fdest, start_option, argc, argv);
     }
 
     if (ilut)  os_inode_lut_destroy(ilut);
@@ -698,5 +729,5 @@ fprintf(stderr, "ARGV[%d]=%s\n", i, argv[i]);
 fprintf(stderr, "EXITING-----------------------------\n");
     if (lio_mode) lio_shutdown();
 
-    return(0);
+    return(err);
 }
