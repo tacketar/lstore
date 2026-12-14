@@ -58,9 +58,10 @@ typedef struct {
     psk_account_t *a;
     tbx_stack_ele_t *ele;
     char handle[PSK_HANDLE_LEN];
-    char *hb;
+    char *hb;         //** Set while the ongoing table has an entry for the creds.  The entry holds a reference.
     int hb_len;
     int count;
+    int logged_out;   //** The login's reference has been dropped.  See _apsk_cred_logout().
 } psk_creds_t;
 
 static gop_op_status_t bad_creds_status = {.op_status = OP_STATE_FAILURE, .error_code = -ENOKEY };
@@ -335,9 +336,9 @@ void apsk_cred_destroy(lio_creds_t *c)
     apr_thread_mutex_lock(ap->lock);
     pc->count--;
     if (pc->count == 0) {  //** This one is done so reap it
-        //** Remove it from the ongoing if it's listed
+        //** Remove it from the ongoing if it's listed.  The entry holds a reference so it should already be gone.
         if (pc->hb) {
-            key = *(intptr_t *)c;
+            key = ONGOING_PTR2KEY(c);
             gop_mq_ongoing_remove(ap->ongoing, pc->hb, pc->hb_len, key, 1);
             tbx_free(pc->hb);
             pc->hb = NULL;
@@ -444,6 +445,38 @@ fail:
 }
 
 //***********************************************************************
+// _apsk_cred_logout - Ends a login.  The client's logout and the ongoing
+//    close of its heartbeat can both happen, in either order, so the login's
+//    reference is only dropped by the first one.  The ongoing entry has its
+//    own reference, which keeps the creds around until its close is done with
+//    them.  It's dropped by whoever takes the entry out of the table: the close,
+//    flagged by ongoing_closed, or this routine on a logout.
+//    The caller holds ap->lock and drops the references flagged in drop_login
+//    and drop_ongoing with an_cred_destroy() after unlocking.
+//***********************************************************************
+
+static void _apsk_cred_logout(lio_authn_psk_server_priv_t *ap, psk_creds_t *pc, int ongoing_closed, int *drop_login, int *drop_ongoing)
+{
+    *drop_login = (pc->logged_out == 0);
+    pc->logged_out = 1;
+
+    *drop_ongoing = 0;
+    if (pc->hb) {
+        if (ongoing_closed) {
+            *drop_ongoing = 1;
+        } else if (gop_mq_ongoing_remove(ap->ongoing, pc->hb, pc->hb_len, ONGOING_PTR2KEY(&(pc->c)), 0) != NULL) {
+            *drop_ongoing = 1;  //** We took it out so it won't be closed.  If it's not there a close has it.
+        }
+
+        if (*drop_ongoing) {
+            tbx_free(pc->hb);
+            pc->hb = NULL;
+            pc->hb_len = 0;
+        }
+    }
+}
+
+//***********************************************************************
 // apsk_cred_logout_fn - Actual cred logout routine
 //***********************************************************************
 
@@ -481,16 +514,16 @@ gop_op_status_t apsk_cred_logout_ongoing_fn(void *arg, int id)
     lio_creds_t *c = arg;
     psk_creds_t *pc = c->priv;
     lio_authn_psk_server_priv_t *ap = pc->an->priv;
+    int drop_login, drop_ongoing;
 
-    //** Destroy the HB since we're only called on an ongoing failure
-    if (pc->hb) {
-       tbx_free(pc->hb);
-       pc->hb = NULL;
-       pc->hb_len = 0;
-    }
+    //** The ongoing entry's reference keeps the creds valid until we drop it
+    apr_thread_mutex_lock(ap->lock);
+    notify_printf(ap->notify, 1, NULL, "CREDS_LOGOUT: ONGOING_FAIL - count=%d logged_out=%d creds=%s\n", pc->count, pc->logged_out, c->descriptive_id);
+    _apsk_cred_logout(ap, pc, 1, &drop_login, &drop_ongoing);
+    apr_thread_mutex_unlock(ap->lock);
 
-    notify_printf(ap->notify, 1, NULL, "CREDS_LOGOUT: ONGOING_FAIL - count=%d creds=%s\n", pc->count, c->descriptive_id);
-    an_cred_destroy(c);
+    if (drop_login) an_cred_destroy(c);
+    if (drop_ongoing) an_cred_destroy(c);
 
     return(gop_success_status);
 }
@@ -550,8 +583,11 @@ void apsk_authn_cb(void *arg, gop_mq_task_t *task)
         fhb = mq_msg_pop(msg);  //** This has the heartbeat from for tracking
         gop_mq_get_frame(fhb, (void **)&hb, &hb_len);
         pc = c->priv;
+        apr_thread_mutex_lock(ap->lock);
         pc->hb = tbx_stk_strdup(hb);
         pc->hb_len = hb_len;
+        pc->count++;  //** The ongoing entry's reference.  See _apsk_cred_logout().
+        apr_thread_mutex_unlock(ap->lock);
         gop_mq_ongoing_add(ap->ongoing, 1, hb, hb_len, ONGOING_PTR2KEY(c), (void *)c, (gop_mq_ongoing_fail_fn_t)apsk_cred_logout_ongoing_gop, an, NULL, NULL);
         gop_mq_frame_destroy(fhb);
     } else {
@@ -589,8 +625,7 @@ void apsk_authn_cb(void *arg, gop_mq_task_t *task)
 void apsk_logout_cb(void *arg, gop_mq_task_t *task)
 {
     lio_authn_t *an = arg;
-    lio_creds_t *creds;
-    int len;
+    int len, drop_login, drop_ongoing;
     void *ptr;
     lio_authn_psk_server_priv_t *ap = an->priv;
     psk_creds_t *pc;
@@ -610,18 +645,20 @@ void apsk_logout_cb(void *arg, gop_mq_task_t *task)
     fcred = mq_msg_pop(msg); //** This is the creds handle
     gop_mq_get_frame(fcred, &ptr, &len);
 
+    //** Decide what to drop while we hold the lock.  Once it's released the creds are only safe while we still
+    //** hold the login's reference.
+    drop_login = drop_ongoing = 0;
     apr_thread_mutex_lock(ap->lock);
     pc = apr_hash_get(ap->ctx->creds, ptr, len);
-    creds = (pc) ? &(pc->c) : NULL;
+    if (pc) {
+        notify_printf(ap->notify, 1, NULL, "CREDS_LOGOUT: count=%d logged_out=%d creds=%s\n", pc->count, pc->logged_out, pc->c.descriptive_id);
+        _apsk_cred_logout(ap, pc, 0, &drop_login, &drop_ongoing);
+    }
     apr_thread_mutex_unlock(ap->lock);
 
-    if (creds) {
-        notify_printf(ap->notify, 1, NULL, "CREDS_LOGOUT: creds=%s\n", creds->descriptive_id);
-        an_cred_destroy(creds);
-        status = gop_success_status;
-    } else {
-        status = gop_failure_status;
-    }
+    if (drop_login) an_cred_destroy(&(pc->c));
+    if (drop_ongoing) an_cred_destroy(&(pc->c));
+    status = (pc) ? gop_success_status : gop_failure_status;
 
     gop_mq_frame_destroy(fcred);
 
