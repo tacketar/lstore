@@ -190,6 +190,7 @@ enum lio_fsck_repair_t {
 typedef enum lio_fsck_repair_t lio_fsck_repair_t;
 
 enum lio_fsck_error_flags_t {
+    LIO_FSCK_ERROR             =  (-2),  //** The scan failed listing the objects so it's incomplete
     LIO_FSCK_FINISHED          =  (-1),
     LIO_FSCK_GOOD              =  (0),
     LIO_FSCK_MISSING_OWNER     =  (1 << 0),

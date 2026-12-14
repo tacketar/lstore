@@ -1115,6 +1115,8 @@ void lc_object_remove_unused(int remove_all_unused)
 //***************************************************************
 // lio_option_values_check - Makes sure the option at argv[i] has the n values it takes after it.  If it was given
 //   last without them there's nothing to use, so say so and quit.  For the command line tools' option parsing.
+//   Tools check their options after lio_init() has logged in, so log out first or the server holds the login
+//   until our heartbeat times out.
 //***************************************************************
 
 void lio_option_values_check(int argc, char **argv, int i, int n)
@@ -1122,6 +1124,7 @@ void lio_option_values_check(int argc, char **argv, int i, int n)
     if ((i + n) < argc) return;
 
     fprintf(stderr, "Missing %s for option %s!\n", (n == 1) ? "the value" : "values", argv[i]);
+    if (lio_gc) lio_shutdown();
     exit(EINVAL);
 }
 

@@ -132,6 +132,7 @@ struct lio_fsck_iter_t {
     gop_opque_t *q;
     int n;
     int firsttime;
+    int iter_failed;  //** The object listing failed so the scan didn't see everything
     ex_off_t visited_count;
 };
 
@@ -861,6 +862,12 @@ gop_op_status_t lio_remove_regex_object_fn(void *arg, int id)
     nfailed = gop_opque_tasks_failed(q);  //** Counts every failed remove, including the ones collected above
     gop_opque_free(q, OP_DESTROY);
 
+    if (atype < 0) {  //** The listing failed so we didn't get to everything
+        log_printf(0, "ERROR: Failed getting the next object! atype=%d\n", atype);
+        notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_remove_regex_object_fn - Failed getting the next object! atype=%d\n", atype);
+        nfailed++;
+    }
+
     status.op_status = (nfailed > 0) ? OP_STATE_FAILURE : OP_STATE_SUCCESS;
     status.error_code = n;
     return(status);
@@ -930,11 +937,13 @@ int lio_dir_empty(lio_config_t *lc, lio_creds_t *creds, char *path)
         goto fail;
     }
 
+    fname = NULL;
     err = lio_next_object(lc, it, &fname, &prefix_len);
-    if (err != 0) tbx_free(fname);
+    if ((err > 0) && (fname)) tbx_free(fname);  //** Only a found object has a name.  An error may not set it.
     lio_destroy_object_iter(lc, it);
 
 fail:
+    lio_os_regex_table_destroy(rp);  //** The iterator doesn't take it
     tbx_free(p2);
 
     log_printf(5, "err=%d\n", err);
@@ -2019,7 +2028,8 @@ lio_stat_iter_t *lio_stat_iter_create(lio_config_t *lc, lio_creds_t *creds, cons
 }
 
 //***********************************************************************
-// lio_stat_iter_next - Returns the next entries
+// lio_stat_iter_next - Returns the next entries.  Returns 0 for an entry, 1 at the
+//     end, and -1 if the listing failed.  Calls after a failure return 1.
 //***********************************************************************
 
 int lio_stat_iter_next(lio_stat_iter_t *dit, struct stat *stat, char **dentry, char **readlink)
@@ -2050,6 +2060,12 @@ int lio_stat_iter_next(lio_stat_iter_t *dit, struct stat *stat, char **dentry, c
     ftype = lio_next_object(dit->lc, dit->it, &fname, &prefix_len);
     if (ftype <= 0) {
         dit->state = 3;
+        if (ftype < 0) {  //** The listing failed.  Say so once and then act like the end
+            log_printf(1, "ERROR getting the next object! ftype=%d\n", ftype);
+            if (dentry) *dentry = NULL;
+            if (readlink) *readlink = NULL;
+            return(-1);
+        }
         goto finished;
     }
 
@@ -2450,7 +2466,11 @@ int lio_next_fsck(lio_config_t *lc, lio_fsck_iter_t *oit, char **bad_fname, int 
         for (slot=0; slot< it->n; slot++) {
             task = &(it->task[slot]);
             task->ftype = os_next_object(it->lc->os, it->it, &(task->fname), &prefix_len);
-            if (task->ftype <= 0) break;  //** No more tasks
+            if (task->ftype <= 0) {  //** No more tasks
+                if (task->ftype < 0) it->iter_failed = 1;
+                it->firsttime = 3;  //** Don't ask the iterator again
+                break;
+            }
             log_printf(15, "fname=%s slot=%d\n", task->fname, slot);
 
             memcpy(task->val, it->val, _n_fsck_keys*sizeof(char *));
@@ -2481,6 +2501,7 @@ int lio_next_fsck(lio_config_t *lc, lio_fsck_iter_t *oit, char **bad_fname, int 
         if (it->firsttime == 2) {  //** Only go here if we hanve't finished iterating
             task->ftype = os_next_object(it->lc->os, it->it, &(task->fname), &prefix_len);
             if (task->ftype <= 0) {
+                if (task->ftype < 0) it->iter_failed = 1;
                 it->firsttime = 3;
             } else {
                 memcpy(task->val, it->val, _n_fsck_keys*sizeof(char *));
@@ -2504,6 +2525,11 @@ int lio_next_fsck(lio_config_t *lc, lio_fsck_iter_t *oit, char **bad_fname, int 
     log_printf(15, "nothing left\n");
     *bad_atype = 0;
     *bad_fname = NULL;
+    if (it->iter_failed) {  //** Report the failed listing once.  After that it's just finished.
+        log_printf(1, "ERROR getting the next object so the scan is incomplete\n");
+        it->iter_failed = 0;
+        return(LIO_FSCK_ERROR);
+    }
     return(LIO_FSCK_FINISHED);
 
 }

@@ -3483,6 +3483,10 @@ gop_op_status_t lio_path_copy_op(void *arg, int id)
     }
 
     lio_unified_object_iter_destroy(it);
+    if (ftype < 0) {  //** The listing failed so we didn't copy everything
+        info_printf(lio_ifd, 0, "ERROR getting the next object! src_path=%s\n", cp->src_tuple.path);
+        nerr++;
+    }
 
     while ((gop = opque_waitany(q)) != NULL) {
         status = gop_get_status(gop);

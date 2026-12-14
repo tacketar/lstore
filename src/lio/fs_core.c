@@ -204,6 +204,7 @@ struct lio_fs_dir_iter_t {
     tbx_mon_object_t mo;
     int state;
     int stat_symlink;
+    int iter_err;  //** Set by the readdir thread if the listing failed
 };
 
 #define UG_GLOBAL 0
@@ -870,7 +871,7 @@ int lio_fs_fadvise(lio_fs_t *fs, lio_fd_t *fd, off_t offset, off_t len, int advi
 // lio_fs_dir_is_empty - Determines if the directory is empty
 //    Returns  1 if the directory is empty
 //             0 contains objects
-//            -1 Can't access
+//            -1 Can't access or the listing failed
 //*************************************************************************
 
 int lio_fs_dir_is_empty(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path)
@@ -898,8 +899,8 @@ int lio_fs_dir_is_empty(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path
     };
 
     fname = NULL;
-    is_empty = 0;
-    if (lio_next_object(fs->lc, it, &fname, &prefix_len) == 0) is_empty = 1;
+    is_empty = lio_next_object(fs->lc, it, &fname, &prefix_len);
+    is_empty = (is_empty == 0) ? 1 : ((is_empty < 0) ? -1 : 0);
     if (fname) tbx_free(fname);
 
     lio_destroy_object_iter(fs->lc, it);
@@ -925,7 +926,13 @@ void *fs_readdir_thread(apr_thread_t *th, void *data)
         tbx_monitor_thread_group(&(dit->mo), MON_MY_THREAD);
         ftype = lio_next_object(dit->fs->lc, dit->it, &fname, &prefix_len);
         tbx_monitor_thread_ungroup(&(dit->mo), MON_MY_THREAD);
-        if (ftype <= 0) break; //** No more files
+        if (ftype <= 0) { //** No more files
+            if (ftype < 0) {  //** The listing failed.  lio_fs_readdir() reports it once the entries we got are used up
+                log_printf(1, "ERROR getting the next object! ftype=%d\n", ftype);
+                dit->iter_err = ftype;
+            }
+            break;
+        }
 
         de.dentry = tbx_stk_strdup(fname+prefix_len+1);
         de.ftype = ftype;
@@ -1120,6 +1127,9 @@ int lio_fs_readdir(lio_fs_dir_iter_t *dit, char **dentry, struct stat *stat, cha
     }
 
     TBX_STATS_INC(dit->fs->stats.op[FS_SLOT_READDIR].finished);
+
+    //** The readdir thread set this before marking the pipe finished
+    if (dit->iter_err < 0) return(-EIO);  //** The listing failed so this isn't the real end
 
     return(1);
 }
