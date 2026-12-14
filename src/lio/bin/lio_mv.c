@@ -171,6 +171,7 @@ int main(int argc, char **argv)
 
     if (i>=argc) {
         info_printf(lio_ifd, 0, "Missing directory!\n");
+        lio_shutdown();
         return(2);
     }
 
@@ -184,11 +185,16 @@ int main(int argc, char **argv)
     path = tbx_stdinarray_iter_last(it);
     if (!path) {
         fprintf(stderr, "Unable to parse destination path\n");
+        tbx_stdinarray_iter_destroy(it);
+        lio_shutdown();
         return(EINVAL);
     }
     dtuple = lio_path_resolve(lio_gc->auto_translate, path);
     if (dtuple.is_lio < 0) {
         fprintf(stderr, "Unable to parse path: %s\n", path);
+        tbx_free(path);
+        tbx_stdinarray_iter_destroy(it);
+        lio_shutdown();
         return(EINVAL);
     }
     tbx_free(path);

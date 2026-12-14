@@ -55,6 +55,7 @@ int main(int argc, char **argv)
     start_index = 1;
     if (start_index >= argc) {
         info_printf(lio_ifd, 0, "Missing Source!\n");
+        lio_shutdown();
         return(2);
     }
 
@@ -62,6 +63,7 @@ int main(int argc, char **argv)
     tuple = lio_path_resolve(lio_gc->auto_translate, argv[start_index]);
     if (tuple.is_lio < 0) {
         fprintf(stderr, "Unable to parse path: %s\n", argv[start_index]);
+        lio_shutdown();
         return(EINVAL);
     }
 

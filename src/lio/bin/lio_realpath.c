@@ -110,6 +110,7 @@ int main(int argc, char **argv)
     //** This is the file to resolve
     if (i >= argc) {
         fprintf(stderr, "Missing file!\n");
+        lio_shutdown();
         return(2);
     }
 

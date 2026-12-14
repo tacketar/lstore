@@ -110,9 +110,10 @@ int main(int argc, char **argv)
 
     //** Check if we have more things to remove
     if (i>=argc) {
+        tbx_stdinarray_iter_destroy(piter);
         if (rp_single == NULL) {
             info_printf(lio_ifd, 0, "Missing directory!\n");
-            return(2);
+            return_code = 2;
         }
 
         goto finished;

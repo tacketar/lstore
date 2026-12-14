@@ -137,6 +137,7 @@ int main(int argc, char **argv)
     //** This is the 1st dir to remove
     if (start_index >= argc) {
         info_printf(lio_ifd, 0, "Missing destination file!\n");
+        lio_shutdown();
         return(2);
     }
 

@@ -74,6 +74,7 @@ int main(int argc, char **argv)
     //** Load the fixed options
     if ((argc - i) < 4) {
         printf("Missing n_rid, block_size, total_size or file.ex3!\n");
+        lio_shutdown();
         return(2);
     }
     n_rid = atoi(argv[i]);
@@ -89,6 +90,7 @@ int main(int argc, char **argv)
     //** Make sure we loaded a simple res service
     if (fname_out == NULL) {
         printf("Missing output filename!\n");
+        lio_shutdown();
         return(2);
     }
     //** Create an empty linear segment
@@ -100,7 +102,8 @@ int main(int argc, char **argv)
     if (rq == NULL) {
         printf("Error parsing RS query: %s\n", query_text);
         printf("Exiting!\n");
-        exit(1);
+        lio_shutdown();
+        return(1);
     }
 
     //** Make the actual segment
@@ -108,6 +111,9 @@ int main(int argc, char **argv)
     i = gop_waitall(gop);
     if (i != 0) {
         printf("ERROR making segment! nerr=%d\n", i);
+        gop_free(gop, OP_DESTROY);
+        rs_query_destroy(lio_gc->rs, rq);
+        lio_shutdown();
         return(-1);
     }
     gop_free(gop, OP_DESTROY);

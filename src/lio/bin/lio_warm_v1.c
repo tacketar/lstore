@@ -372,6 +372,7 @@ int main(int argc, char **argv)
     if (rg_mode == 0) {
         if (i>=argc) {
             info_printf(lio_ifd, 0, "Missing directory!\n");
+            lio_shutdown();
             return(2);
         }
     } else {

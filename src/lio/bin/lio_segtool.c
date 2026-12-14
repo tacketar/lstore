@@ -300,6 +300,7 @@ int main(int argc, char **argv)
     if (rg_mode == 0) {
         if (argc <= start_option) {
             info_printf(lio_ifd, 0, "Missing directory!\n");
+            lio_shutdown();
             return(2);
         }
     } else {

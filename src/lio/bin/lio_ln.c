@@ -64,6 +64,7 @@ int main(int argc, char **argv)
         lio_print_options(stdout);
         printf("    -s               - Make symbolic links instead of hard links\n");
         printf("    -f               - Force the link creation even if source doesn't exist. Only used for symlinks\n");
+        lio_shutdown();
         return(1);
     }
 
@@ -84,6 +85,7 @@ int main(int argc, char **argv)
 
     if ((argc - i) < 2) {
         fprintf(stderr, "Missing the source or the link name!\n");
+        lio_shutdown();
         return(EINVAL);
     }
 
@@ -92,6 +94,7 @@ int main(int argc, char **argv)
     stuple = lio_path_resolve(lio_gc->auto_translate, src_fname);
     if (stuple.is_lio < 0) {
         fprintf(stderr, "Unable to parse path: %s\n", src_fname);
+        lio_shutdown();
         return(EINVAL);
     }
 
@@ -100,6 +103,8 @@ int main(int argc, char **argv)
     dtuple = lio_path_resolve(lio_gc->auto_translate, dest_fname);
     if (dtuple.is_lio < 0) {
         fprintf(stderr, "Unable to parse path: %s\n", dest_fname);
+        lio_path_release(&stuple);
+        lio_shutdown();
         return(EINVAL);
     }
 
@@ -107,6 +112,9 @@ int main(int argc, char **argv)
     if (strcmp(stuple.lc->obj_name, dtuple.lc->obj_name) != 0) {
         printf("Source and destination objects must exist in the same system!\n");
         printf("Source: %s   Dest: %s\n", stuple.lc->obj_name, dtuple.lc->obj_name);
+        lio_path_release(&stuple);
+        lio_path_release(&dtuple);
+        lio_shutdown();
         return(1);
     }
 

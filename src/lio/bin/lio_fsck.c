@@ -93,6 +93,7 @@ int main(int argc, char **argv)
 
     if (argc < 2) {
         printf("Missing path!\n");
+        lio_shutdown();
         return(1);
     }
 
@@ -153,6 +154,7 @@ int main(int argc, char **argv)
 
     if (i>=argc) {
         fprintf(stderr, "Missing directory!\n");
+        lio_shutdown();
         return(EINVAL);
     }
 
@@ -188,6 +190,11 @@ int main(int argc, char **argv)
 
         it = lio_create_fsck_iter(tuple.lc, tuple.creds, tuple.path, LIO_FSCK_MANUAL, NULL, LIO_FSCK_MANUAL);  //** WE use resolve to clean up so we can see the problem objects
         while ((err = lio_next_fsck(tuple.lc, it, &fname, &ftype)) != LIO_FSCK_FINISHED) {
+            if (err == LIO_FSCK_ERROR) {  //** The listing failed so we didn't check everything
+                fprintf(stderr, "ERROR getting the next object! The check of %s is incomplete.\n", tuple.path);
+                return_code = EIO;
+                continue;  //** The next call returns finished
+            }
             info_printf(lio_ifd, 0, "err:%d  type:%d  object:%s\n", err, ftype, fname);
             if (repair_mode < 2) {
                 doit = (repair_mode == 1) ? 1 : ask_user();

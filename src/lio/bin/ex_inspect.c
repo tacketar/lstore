@@ -91,7 +91,8 @@ int main(int argc, char **argv)
             if (bufsize <= 0) {
                 n = bufsize / 1024 / 1024;
                 printf("Invalid buffer size=" XOT "\n", n);
-                abort();
+                lio_shutdown();
+                return(2);
             }
         }
 
@@ -101,6 +102,7 @@ int main(int argc, char **argv)
     //** Get the inspect_opt;
     if (i >= argc) {
         printf("Missing inspect option!\n");
+        lio_shutdown();
         return(2);
     }
     whattodo = -1;
@@ -112,7 +114,8 @@ int main(int argc, char **argv)
     }
     if (whattodo == -1) {
         printf("Invalid inspect option:  %s\n", argv[i]);
-        abort();
+        lio_shutdown();
+        return(2);
     }
     if ((whattodo == INSPECT_QUICK_REPAIR) || (whattodo == INSPECT_SCAN_REPAIR) || (whattodo == INSPECT_FULL_REPAIR)) whattodo |= force_repair;
     i++;
@@ -120,6 +123,7 @@ int main(int argc, char **argv)
     //** This is the file to inspect
     if (i >= argc) {
         printf("Missing remote file!\n");
+        lio_shutdown();
         return(2);
     }
     fname = argv[i];
@@ -129,6 +133,7 @@ int main(int argc, char **argv)
     exp = lio_exnode_exchange_load_file(fname);
     if (exp == NULL) {
         printf("Unable to load the exnode file %s!\n", fname);
+        lio_shutdown();
         return(2);
     }
     ex = lio_exnode_create();
@@ -143,7 +148,10 @@ int main(int argc, char **argv)
     seg = lio_exnode_default_get(ex);
     if (seg == NULL) {
         printf("No default segment!  Aborting!\n");
-        abort();
+        lio_exnode_destroy(ex);
+        lio_exnode_exchange_destroy(exp);
+        lio_shutdown();
+        return(2);
     }
 
     printf("whattodo=%d\n", whattodo);

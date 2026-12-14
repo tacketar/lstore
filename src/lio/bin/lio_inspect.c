@@ -1308,6 +1308,7 @@ int main(int argc, char **argv)
             }
             if (select_mode == 4) {
                 printf("Invalid select mode: %s\n", argv[i]);
+                lio_shutdown();
                 return(1);
             }
             i++;
@@ -1382,7 +1383,8 @@ int main(int argc, char **argv)
             rsq = rs_query_parse(lio_gc->rs, argv[i]);
             if (rsq == NULL) {
                 printf("ERROR parsing Query: %s\nAborting!\n",argv[i]);
-                exit(1);
+                lio_shutdown();
+                return(1);
             }
             q_count++;
             rs_query_append(lio_gc->rs, query, rsq);
@@ -1407,7 +1409,8 @@ int main(int argc, char **argv)
             }
             if (option == -1) {
                 printf("Invalid inspect option:  %s\n", argv[i]);
-                abort();
+                lio_shutdown();
+                return(1);
             }
             i++;
         }
@@ -1451,6 +1454,7 @@ int main(int argc, char **argv)
     if (rg_mode == 0) {
         if (argc <= start_option) {
             info_printf(lio_ifd, 0, "Missing directory!\n");
+            lio_shutdown();
             return(2);
         }
     } else {

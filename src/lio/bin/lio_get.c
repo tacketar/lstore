@@ -130,6 +130,7 @@ int main(int argc, char **argv)
     //** This is the 1st dir to remove
     if (start_index >= argc) {
         fprintf(stderr, "Missing Source!\n");
+        lio_shutdown();
         return(EINVAL);
     }
 

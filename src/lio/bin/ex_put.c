@@ -96,6 +96,9 @@ int main(int argc, char **argv)
     //** Open the source file
     if (i >= argc) {
         printf("Missing local file!\n");
+        tbx_free(rbuf);
+        tbx_free(wbuf);
+        lio_shutdown();
         return(2);
     }
     if (strcmp(argv[i], "-") == 0) {
@@ -104,13 +107,20 @@ int main(int argc, char **argv)
         fd = fopen(argv[i], "r");
         if (fd == NULL) {
             printf("Error opening source file: %s\n", argv[i]);
-            abort();
+            tbx_free(rbuf);
+            tbx_free(wbuf);
+            lio_shutdown();
+            return(2);
         }
     }
     i++;
 
     if (i >= argc) {
         printf("Missing input filename!\n");
+        if (fd != stdin) fclose(fd);
+        tbx_free(rbuf);
+        tbx_free(wbuf);
+        lio_shutdown();
         return(2);
     }
     fname = argv[i];
@@ -120,6 +130,10 @@ int main(int argc, char **argv)
     exp = lio_exnode_exchange_load_file(fname);
     if (exp == NULL) {
         printf("Unable to load the exnode file %s!\n", fname);
+        if (fd != stdin) fclose(fd);
+        tbx_free(rbuf);
+        tbx_free(wbuf);
+        lio_shutdown();
         return(2);
     }
 
@@ -131,7 +145,13 @@ int main(int argc, char **argv)
     seg = lio_exnode_default_get(ex);
     if (seg == NULL) {
         printf("No default segment!  Aborting!\n");
-        abort();
+        if (fd != stdin) fclose(fd);
+        lio_exnode_destroy(ex);
+        lio_exnode_exchange_destroy(exp);
+        tbx_free(rbuf);
+        tbx_free(wbuf);
+        lio_shutdown();
+        return(2);
     }
 
     //** Truncate the file

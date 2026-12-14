@@ -95,6 +95,9 @@ int main(int argc, char **argv)
     //** This is the remote file to download
     if (i >= argc) {
         printf("Missing remote file!\n");
+        tbx_free(rbuf);
+        tbx_free(wbuf);
+        lio_shutdown();
         return(2);
     }
     fname = argv[i];
@@ -104,12 +107,19 @@ int main(int argc, char **argv)
     exp = lio_exnode_exchange_load_file(fname);
     if (exp == NULL) {
         printf("Unable to load the exnode file %s!\n", fname);
+        tbx_free(rbuf);
+        tbx_free(wbuf);
+        lio_shutdown();
         return(2);
     }
 
     //** Open the local destination file
     if (i >= argc) {
         printf("Missing local file!\n");
+        lio_exnode_exchange_destroy(exp);
+        tbx_free(rbuf);
+        tbx_free(wbuf);
+        lio_shutdown();
         return(2);
     }
     if (strcmp(argv[i], "-") == 0) {
@@ -118,7 +128,11 @@ int main(int argc, char **argv)
         fd = fopen(argv[i], "w");
         if (fd == NULL) {
             printf("Error opening destination file: %s\n", argv[i]);
-            abort();
+            lio_exnode_exchange_destroy(exp);
+            tbx_free(rbuf);
+            tbx_free(wbuf);
+            lio_shutdown();
+            return(2);
         }
     }
     i++;
@@ -132,7 +146,13 @@ int main(int argc, char **argv)
     seg = lio_exnode_default_get(ex);
     if (seg == NULL) {
         printf("No default segment!  Aborting!\n");
-        abort();
+        if (fd != stdout) fclose(fd);
+        lio_exnode_destroy(ex);
+        lio_exnode_exchange_destroy(exp);
+        tbx_free(rbuf);
+        tbx_free(wbuf);
+        lio_shutdown();
+        return(2);
     }
 
     //** Get the object size

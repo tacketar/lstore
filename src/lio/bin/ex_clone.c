@@ -86,6 +86,7 @@ int main(int argc, char **argv)
     //** This is the source file
     if (i >= argc) {
         printf("Missing source file!\n");
+        lio_shutdown();
         return(2);
     }
     sfname = argv[i];
@@ -94,6 +95,7 @@ int main(int argc, char **argv)
     //** This is the cloned file
     if (i >= argc) {
         printf("Missing cloned file!\n");
+        lio_shutdown();
         return(2);
     }
     cfname = argv[i];
@@ -103,6 +105,7 @@ int main(int argc, char **argv)
     exp = lio_exnode_exchange_load_file(sfname);
     if (exp == NULL) {
         printf("Unable to load the exnode file %s!\n", sfname);
+        lio_shutdown();
         return(2);
     }
     ex = lio_exnode_create();

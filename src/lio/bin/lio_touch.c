@@ -127,6 +127,7 @@ int main(int argc, char **argv)
     //** This is the file to create
     if (i >= argc) {
         fprintf(stderr, "Missing source file!\n");
+        lio_shutdown();
         return(2);
     }
 
@@ -135,6 +136,7 @@ int main(int argc, char **argv)
         fd = fopen(ex_fname, "r");
         if (fd == NULL) {
             fprintf(stderr, "ERROR reading exnode!\n");
+            lio_shutdown();
             return(EIO);
         }
         fseek(fd, 0, SEEK_END);
@@ -146,6 +148,9 @@ int main(int argc, char **argv)
         fseek(fd, 0, SEEK_SET);
         if (fread(exnode_data, i, 1, fd) != 1) { //**
             fprintf(stderr, "ERROR reading exnode from disk!\n");
+            fclose(fd);
+            tbx_free(exnode_data);
+            lio_shutdown();
             return(EIO);
         }
         fclose(fd);

@@ -218,6 +218,7 @@ int main(int argc, char **argv)
     if (rg_mode == 0) {
         if (i>=argc) {
             info_printf(lio_ifd, 0, "Missing directory!\n");
+            lio_shutdown();
             return(2);
         }
     } else {
@@ -309,6 +310,12 @@ int main(int argc, char **argv)
 
         lio_destroy_object_iter(tuple.lc, it);
 
+        //** Check that we didn't abort.  Do it for each path since the next one resets ftype.
+        if (ftype != 0) {
+            fprintf(stderr, "ERROR: Retreiving object!\n");
+            return_code = EIO;
+        }
+
         lio_path_release(&tuple);
         if (rp_single != NULL) {
             lio_os_regex_table_destroy(rp_single);
@@ -318,12 +325,6 @@ int main(int argc, char **argv)
             lio_os_regex_table_destroy(ro_single);
             ro_single = NULL;
         }
-    }
-
-    //** Check that we didn't abort
-    if (ftype != 0) {
-        fprintf(stderr, "ERROR: Retreiving object!\n");
-        return_code = EIO;
     }
 
     //** Now sort and print things if needed

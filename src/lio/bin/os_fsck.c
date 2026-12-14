@@ -61,8 +61,9 @@ int main(int argc, char **argv)
     char *fname;
     gop_op_generic_t *gop;
     gop_op_status_t status;
-    int ftype, err;
+    int ftype, err, return_code;
 
+    return_code = 0;
     if (argc < 2) {
         printf("\n");
         printf("os_fsck LIO_COMMON_OPTIONS [-y|-n] [-fix manual|delete|repair] path\n");
@@ -79,6 +80,7 @@ int main(int argc, char **argv)
 
     if (argc < 2) {
         printf("Missing path!\n");
+        lio_shutdown();
         return(1);
     }
 
@@ -107,6 +109,7 @@ int main(int argc, char **argv)
 
     if (i >= argc) {
         printf("Missing path!\n");
+        lio_shutdown();
         return(1);
     }
     path = argv[i];
@@ -124,6 +127,7 @@ int main(int argc, char **argv)
         info_printf(lio_ifd, 0, "err:%d  type:%d  object:%s\n", err, ftype, fname);
         if (err == OS_FSCK_ERROR) {  //** Internal error so abort!
             info_printf(lio_ifd, 0, "Internal FSCK error! Aborting!\n");
+            return_code = 1;
             break;
         }
 
@@ -154,6 +158,6 @@ int main(int argc, char **argv)
 
     lio_shutdown();
 
-    return(0);
+    return(return_code);
 }
 

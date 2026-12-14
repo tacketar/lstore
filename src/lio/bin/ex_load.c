@@ -47,6 +47,7 @@ int main(int argc, char **argv)
     i = 1;
     if (i >= argc) {
         printf("Missing input filename!\n");
+        lio_shutdown();
         return(2);
     }
     fname = argv[i];
@@ -60,6 +61,8 @@ int main(int argc, char **argv)
     exp_in = lio_exnode_exchange_load_file(fname);
     if (exp_in == NULL) {
         printf("Unable to load the exnode file %s!\n", fname);
+        lio_exnode_destroy(ex);
+        lio_shutdown();
         return(2);
     }
 

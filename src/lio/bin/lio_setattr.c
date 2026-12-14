@@ -193,6 +193,7 @@ int main(int argc, char **argv)
             for (i=0; i<n_keys; i++) {
                 if (val_loaded[i] != NULL) tbx_free(val_loaded[i]);
             }
+            lio_shutdown();
             return(2);
         }
     } else {

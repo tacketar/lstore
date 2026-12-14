@@ -899,6 +899,7 @@ int lio_dir_is_empty(lio_fs_t *fs, const char *path)
     lio_fs_dir_iter_t *dir;
     char *dname;
     struct stat stat;
+    int err;
 
     //** Make sure the directory exists and we can open it
     dir = lio_fs_opendir(fs, NULL, path, 1);
@@ -912,8 +913,9 @@ int lio_dir_is_empty(lio_fs_t *fs, const char *path)
     if (lio_fs_readdir(dir, &dname, &stat, NULL, NULL) != 0) { lio_fs_closedir(dir); return(1); }
     if (dname) tbx_free(dname);
 
-    //** This should be the 1st real entry
-    if (lio_fs_readdir(dir, &dname, &stat, NULL, NULL) != 0) { lio_fs_closedir(dir); return(1); }
+    //** This should be the 1st real entry.  Only the end of the listing means it's empty, not a failed listing.
+    err = lio_fs_readdir(dir, &dname, &stat, NULL, NULL);
+    if (err != 0) { lio_fs_closedir(dir); return((err == 1) ? 1 : -1); }
     if (dname) tbx_free(dname);
 
     lio_fs_closedir(dir);

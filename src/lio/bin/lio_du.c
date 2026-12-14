@@ -194,6 +194,8 @@ int main(int argc, char **argv)
     if (rg_mode == 0) {
         if (i>=argc) {
             fprintf(stderr, "Missing directory!\n");
+            if (sumonly == 1) tbx_list_destroy(sum_table);
+            lio_shutdown();
             return(2);
         }
     } else {
