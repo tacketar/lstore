@@ -152,9 +152,7 @@ int main(int argc, char **argv)
         fclose(fd);
     }
 
-    if (exnode_data != NULL) tbx_free(exnode_data);
-
-    //** Spawn the tasks
+    //** Spawn the tasks.  They use exnode_data, so it's freed after they're done
     it = tbx_stdinarray_iter_create(argc-start_index, (const char **)(argv+start_index));
     q = gop_opque_new();
     opque_start_execution(q);
@@ -198,6 +196,7 @@ int main(int argc, char **argv)
     }
 
     gop_opque_free(q, OP_DESTROY);
+    if (exnode_data != NULL) tbx_free(exnode_data);
     tbx_stdinarray_iter_destroy(it);
 
     lio_shutdown();
