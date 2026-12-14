@@ -28,6 +28,8 @@ extern "C" {
 
 #include <lio/visibility.h>
 #include <rocksdb/c.h>
+#include <apr_pools.h>
+#include <apr_thread_mutex.h>
 
 #define OS_INODE_OPEN_EXISTS            1  //** Open's an existing DB - No creating a DB if mising
 #define OS_INODE_OPEN_CREATE_IF_NEEDED  2  //** Fresh blank DB ONLY if the DB doesn't exist - Creates an empty DB if missing otherwise use the existing DB (no wiping)
@@ -67,6 +69,12 @@ typedef struct {  //** LStore Inode DB. Has sharding and inode and directory DB 
     rocksdb_comparator_t *inode_cmp;  //** inode comparison op. Note the modulo sharding is done in the os_inode_db_t structure
     os_inode_db_t *inode;   //** DB containing all Inodes
     os_inode_db_t *dir;     //** DB containing only directory Inodes
+    apr_pool_t *mpool;
+    apr_thread_mutex_t *lock;  //** Held for updates so a merge's update can't land between another's check and write
+    int watching;           //** A merge entry is being processed so record the inodes os_inode_put/del() change
+    int n_changed;          //** Inodes changed since the merge entry started
+    int max_changed;
+    ex_id_t *changed;
 } os_inode_ctx_t;
 
 typedef struct {  //** Inode dentry structure
@@ -102,6 +110,15 @@ LIO_API int os_inode_lookup_path_db_wth_lut(os_inode_db_t *db, os_inode_lut_t *i
 LIO_API int os_inode_lookup_path(os_inode_ctx_t *ctx, ex_id_t inode_target, ex_id_t *inode, int *ftype, char **dentry, int *n_dirs);
 LIO_API int os_inode_lookup_path_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode_target, ex_id_t *inode, int *ftype, char **dentry, int *n_dirs);
 LIO_API void os_inode_lookup2path(char *path, int n, ex_id_t *inode, char **dentry);
+
+//** Updates made by a merge.  The merge checks the namespace and then updates the DB, while the server changes the
+//** namespace and then updates the DB itself.  So a merge's update is skipped for an inode that os_inode_put() or
+//** os_inode_del() changed since os_inode_merge_begin(), since what the merge read may be older.  They return 1 if
+//** the update was skipped and 0 otherwise.  Only one merge at a time per ctx.
+void os_inode_merge_begin(os_inode_ctx_t *ctx);
+void os_inode_merge_end(os_inode_ctx_t *ctx);
+int os_inode_merge_put(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry);
+int os_inode_merge_del(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, os_inode_db_t *db, ex_id_t inode, int ftype);
 
 //** These are routines for DB maintenance
 typedef void *(*walk_create_fn_t)(const char *prefix, int max_recurse_depth);

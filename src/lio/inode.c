@@ -328,6 +328,10 @@ os_inode_ctx_t *os_inode_open_ctx(const char *prefix, int mode, int n_shards)
     }
 
     tbx_type_malloc_clear(ctx, os_inode_ctx_t, 1);
+    assert_result(tbx_apr_pool_create(&(ctx->mpool), NULL), APR_SUCCESS);
+    apr_thread_mutex_create(&(ctx->lock), APR_THREAD_MUTEX_DEFAULT, ctx->mpool);
+    ctx->max_changed = 64;
+    tbx_type_malloc(ctx->changed, ex_id_t, ctx->max_changed);
     ctx->prefix = tbx_stk_strdup(prefix);
     ctx->inode_cmp = rocksdb_comparator_create(ctx, default_compare_destroy, inode_compare_op, inode_compare_name);
 
@@ -402,6 +406,9 @@ void os_inode_close_ctx(os_inode_ctx_t *ctx)
     rocksdb_comparator_destroy(ctx->inode_cmp);
 
     if (ctx->prefix) tbx_free(ctx->prefix);
+    if (ctx->changed) tbx_free(ctx->changed);
+    if (ctx->lock) apr_thread_mutex_destroy(ctx->lock);
+    if (ctx->mpool) tbx_apr_pool_destroy(ctx->mpool);
     tbx_free(ctx);
 }
 
@@ -428,10 +435,42 @@ int os_inode_compare_shard_count(os_inode_ctx_t *ctx1, os_inode_ctx_t *ctx2)
 }
 
 //****************************************************************************
-// os_inode_put - Stores a record in the inode DBs
+// _changed_add - Records the inode as changed if a merge entry is being processed.
+//    ctx->lock has to be held.
 //****************************************************************************
 
-int os_inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry)
+static void _changed_add(os_inode_ctx_t *ctx, ex_id_t inode)
+{
+    if (ctx->watching == 0) return;
+
+    if (ctx->n_changed == ctx->max_changed) {
+        ctx->max_changed = 2 * ctx->max_changed;
+        tbx_type_realloc(ctx->changed, ex_id_t, ctx->max_changed);
+    }
+    ctx->changed[ctx->n_changed] = inode;
+    ctx->n_changed++;
+}
+
+//****************************************************************************
+// _changed - Returns 1 if the inode was changed since the merge entry started.
+//    ctx->lock has to be held.
+//****************************************************************************
+
+static int _changed(os_inode_ctx_t *ctx, ex_id_t inode)
+{
+    int i;
+
+    for (i=0; i<ctx->n_changed; i++) {
+        if (ctx->changed[i] == inode) return(1);
+    }
+    return(0);
+}
+
+//****************************************************************************
+// _inode_put - Stores a record in the inode DBs.  Doesn't lock.
+//****************************************************************************
+
+static int _inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry)
 {
     os_inode_rec_t *r;
     os_inode_shard_t *s;
@@ -476,6 +515,22 @@ int os_inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int f
 
 //****************************************************************************
 // os_inode_put - Stores a record in the inode DBs
+//****************************************************************************
+
+int os_inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry)
+{
+    int err;
+
+    apr_thread_mutex_lock(ctx->lock);
+    err = _inode_put(ctx, inode, parent_inode, ftype, len, dentry);
+    _changed_add(ctx, inode);
+    apr_thread_mutex_unlock(ctx->lock);
+
+    return(err);
+}
+
+//****************************************************************************
+// os_inode_put_with_lut - Same as os_inode_put but also updates the LUT
 //****************************************************************************
 
 int os_inode_put_with_lut(os_inode_ctx_t *ctx,  os_inode_lut_t *ilut, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry)
@@ -621,15 +676,18 @@ int os_inode_db_del(os_inode_db_t *db, ex_id_t inode)
 
 int os_inode_del(os_inode_ctx_t *ctx, ex_id_t inode, int ftype)
 {
-    //** Remove it from the inode DB
+    apr_thread_mutex_lock(ctx->lock);
 
-//fprintf(stderr, "os_inode_del: INODE inode=" XIDT "\n", inode);
+    //** Remove it from the inode DB
     os_inode_db_del(ctx->inode, inode);
 
     //** See if we also need to delete from the dir DB
     if ((ftype == 0) || OS_INODE_IS_DIR(ftype)) { //** Unknown type of a dir so purge from the dir DB
         os_inode_db_del(ctx->dir, inode);
     }
+
+    _changed_add(ctx, inode);
+    apr_thread_mutex_unlock(ctx->lock);
 
     return(0);
 }
@@ -644,6 +702,79 @@ int os_inode_del_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t ino
     os_inode_del(ctx, inode, ftype);
 
     return(0);
+}
+
+//****************************************************************************
+// os_inode_merge_begin - Starts recording the inodes os_inode_put() and os_inode_del()
+//    change, for the merge entry about to be processed
+//****************************************************************************
+
+void os_inode_merge_begin(os_inode_ctx_t *ctx)
+{
+    apr_thread_mutex_lock(ctx->lock);
+    ctx->watching = 1;
+    ctx->n_changed = 0;
+    apr_thread_mutex_unlock(ctx->lock);
+}
+
+//****************************************************************************
+// os_inode_merge_end - Stops recording after a merge entry
+//****************************************************************************
+
+void os_inode_merge_end(os_inode_ctx_t *ctx)
+{
+    apr_thread_mutex_lock(ctx->lock);
+    ctx->watching = 0;
+    ctx->n_changed = 0;
+    apr_thread_mutex_unlock(ctx->lock);
+}
+
+//****************************************************************************
+// os_inode_merge_put - Stores a record for a merge, unless the inode was changed
+//    since the merge entry started.  Then what the merge read may be older so the
+//    record is left alone and 1 is returned.  Otherwise 0 is returned.
+//****************************************************************************
+
+int os_inode_merge_put(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry)
+{
+    int skip;
+
+    apr_thread_mutex_lock(ctx->lock);
+    skip = _changed(ctx, inode);
+    if (skip == 0) {
+        _inode_put(ctx, inode, parent_inode, ftype, len, dentry);
+        if (ilut) os_inode_lut_put(ilut, 1, inode, parent_inode, ftype, len, dentry);
+    }
+    apr_thread_mutex_unlock(ctx->lock);
+
+    return(skip);
+}
+
+//****************************************************************************
+// os_inode_merge_del - Removes an inode for a merge, unless it was changed since
+//    the merge entry started.  Then 1 is returned and the record is left alone.
+//    If db is given it's only removed from it.  Otherwise it's removed from the
+//    inode DB and also the dir DB unless ftype says it isn't a directory.
+//****************************************************************************
+
+int os_inode_merge_del(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, os_inode_db_t *db, ex_id_t inode, int ftype)
+{
+    int skip;
+
+    apr_thread_mutex_lock(ctx->lock);
+    skip = _changed(ctx, inode);
+    if (skip == 0) {
+        if (db) {
+            os_inode_db_del(db, inode);
+        } else {
+            os_inode_db_del(ctx->inode, inode);
+            if ((ftype == 0) || OS_INODE_IS_DIR(ftype)) os_inode_db_del(ctx->dir, inode);
+        }
+        if (ilut) os_inode_lut_del(ilut, 1, inode);
+    }
+    apr_thread_mutex_unlock(ctx->lock);
+
+    return(skip);
 }
 
 

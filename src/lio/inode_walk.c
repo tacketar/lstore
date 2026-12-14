@@ -647,21 +647,23 @@ void os_inode_walk_setup(int is_lio)
 //*************************************************************************
 // repair_inode2path - Takes an inode path to an object and checks that
 //    it exists in the OS.  If it doesn't it walks the OS looking for the
-//    break and corrects the inode and dir DBs as needed
+//    break and removes that entry from the inode or dir DB.  The entries below
+//    the break are left alone.  Their parents are still right if it was renamed,
+//    and if it was removed they are orphans, which are removed when their own
+//    entries are checked.  A rename the server makes while the merge looks also
+//    shows up as a break, and the server only updates the renamed entry.
 //*************************************************************************
 
 void repair_inode2path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, int use_dir, ex_id_t *inode, int *ft, char **de, int n_dirs, FILE *fdout)
 {
-    int i, oops, offset, len, ftype;
+    int i, offset, len, ftype;
     ex_id_t ino;
     os_inode_db_t *db;
     char fname[OS_PATH_MAX];
 
     db = (use_dir) ? ctx->dir : ctx->inode;
 
-//fprintf(stderr, "repair_inode2path: START n_dirs=%d use_dir=%d\n", n_dirs, use_dir);
     offset = 0;
-    oops = -1;
     for (i=n_dirs-1; i>=0; i--) {
         len = strlen(de[i]);
         if (i<(n_dirs-2)) {
@@ -671,53 +673,40 @@ void repair_inode2path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, int use_dir, e
         strcpy(fname + offset, de[i]);
         offset += len;
 
-//fprintf(stderr, "repair_inode2path: i=%d de=%s fname=%s\n", i, de[i], fname);
         if (walk_info(walk_arg, fname, &ino, &ftype) != 0) {  //** Stat failed:(
-            fprintf(fdout, "repair_inode2path: A. REMOVING inode=" XIDT " de=%s\n", inode[i], de[i]);
-            os_inode_db_del(db, inode[i]);
-            if (ilut) os_inode_lut_del(ilut, 1, inode[i]);
-            oops = i-1;
+            if (os_inode_merge_del(ctx, ilut, db, inode[i], 0) == 0) {
+                fprintf(fdout, "repair_inode2path: A. REMOVING inode=" XIDT " de=%s\n", inode[i], de[i]);
+            } else {
+                fprintf(fdout, "repair_inode2path: SKIPPING inode=" XIDT " de=%s It was changed during the merge\n", inode[i], de[i]);
+            }
             break;
         }
     }
-
-//fprintf(stderr, "repair_inode2path: oops=%d\n", oops);
-
-    //** The rest of the entries are unlinked so remove them
-    for (i=oops; i>0; i--) {
-        os_inode_db_del(db, inode[i]);
-        if (ilut) os_inode_lut_del(ilut, 1, inode[i]);
-        fprintf(fdout, "repair_inode2path: B. REMOVING inode=" XIDT " de=%s\n", inode[i], de[i]);
-    }
-
-//fprintf(stderr, "repair_inode2path: END n_dirs=%d use_dir=%d\n", n_dirs, use_dir);
 
     return;
 }
 
 //*************************************************************************
 //  repair_path2inode - Takes an OS path that exists and makes sure all the
-//      inode and dir entries exist and are correct
+//      inode and dir entries exist and are correct.  If something on the path
+//      is gone when it's walked, the path changed after it was checked, so
+//      nothing is stored and 1 is returned.  Otherwise 0 is returned.
 //*************************************************************************
 
-void repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, int ftype, FILE *fdout)
+int repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, int ftype, FILE *fdout)
 {
     int ft[OS_PATH_MAX];
     char *de[OS_PATH_MAX];
     ex_id_t inode[OS_PATH_MAX];
     char *dir, *old, *base;
-    int i, n_dir, ftype2;
+    int i, n_dir, ftype2, err;
     ex_id_t ino, parent;
-
-//fprintf(stderr, "repair_path2inode: START: fname=%s\n", path); fflush(stderr);
 
     i = 0;
     old = NULL;
     lio_os_path_split(path, &dir, &base);
-//fprintf(stderr, "repair_path2inode: fname=%s dir=%s file=%s\n", path, dir, base); fflush(stderr);
-    walk_info(walk_arg, path, &ino, &ftype2);
-//fprintf(stderr, "repair_path2inode: start: i=%d inode=" XIDT " de=%s  path=%s dir=%s base=%s\n", i, ino, base, path, dir, base);
-    while ((strcmp(base, "/") != 0) && (ino != 0)) {
+    err = walk_info(walk_arg, path, &ino, &ftype2);
+    while ((err == 0) && (strcmp(base, "/") != 0)) {
         de[i] = base;
         inode[i] = ino;
         ft[i] = ftype2;
@@ -725,8 +714,16 @@ void repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, in
         old = dir;
         i++;
         lio_os_path_split(old, &dir, &base);
-        walk_info(walk_arg, old, &ino, &ftype2);
-//fprintf(stderr, "repair_path2inode: i=%d inode=" XIDT " de=%s  old=%s dir=%s base=%s\n", i, ino, base, old, dir, base);
+        err = walk_info(walk_arg, old, &ino, &ftype2);
+    }
+
+    if (err != 0) {  //** Something on the path is gone.  What was read can't be trusted, and storing a partial path would make its top entry the root
+        fprintf(fdout, "repair_path2inode: SKIPPING path=%s It changed during the merge.  %s is gone\n", path, (old) ? old : path);
+        for (n_dir=0; n_dir<i; n_dir++) tbx_free(de[n_dir]);
+        if (base) tbx_free(base);
+        if (dir) tbx_free(dir);
+        if (old) tbx_free(old);
+        return(1);
     }
 
     if (dir) tbx_free(dir);
@@ -738,27 +735,18 @@ void repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, in
     ft[i] = ftype2;
     n_dir = i+1;
 
-//for (i=0; i<n_dir; i++) {
-//    fprintf(stderr, "repair_path2inode: loop: i=%d inode=" XIDT " de=%s\n", i, inode[i], de[i]);
-//}
-
-    //** Now go through adding or updating the entries
-    if (n_dir == 1) {
-        fprintf(fdout, "repair_path2inode: ADDING ROOT path=%s inode=" XIDT " parent=0 de=%s\n", path, inode[0], de[0]);
-        os_inode_put(ctx, inode[0], 0, ft[0], strlen(de[0]), de[0]);
-        if (ilut) os_inode_lut_put(ilut, 1, inode[0], 0, ft[0], strlen(de[0]), de[0]);
-        if (de[0]) tbx_free(de[0]);
-    } else {
-        for (i=n_dir-1; i>=0; i--) {
-            parent = (i==(n_dir-1)) ? 0 : inode[i+1];
+    //** Now go through adding or updating the entries.  One the server changed since the merge entry started is left alone
+    for (i=n_dir-1; i>=0; i--) {
+        parent = (i==(n_dir-1)) ? 0 : inode[i+1];
+        if (os_inode_merge_put(ctx, ilut, inode[i], parent, ft[i], strlen(de[i]), de[i]) == 0) {
             fprintf(fdout, "repair_path2inode: ADDING path=%s inode=" XIDT " parent=" XIDT " de=%s\n", path, inode[i], parent, de[i]);
-            os_inode_put(ctx, inode[i], parent, ft[i], strlen(de[i]), de[i]);
-            if (ilut) os_inode_lut_put(ilut, 1, inode[i], parent, ft[i], strlen(de[i]), de[i]);
-            if (de[i]) tbx_free(de[i]);
+        } else {
+            fprintf(fdout, "repair_path2inode: SKIPPING path=%s inode=" XIDT " de=%s It was changed during the merge\n", path, inode[i], de[i]);
         }
+        if (de[i]) tbx_free(de[i]);
     }
 
-    return;
+    return(0);
 }
 
 //*************************************************************************
@@ -769,7 +757,7 @@ void repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, in
 
 static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, ex_id_t *path_inode, FILE *fdout)
 {
-    int ftype, n, start, ftype2, len, i;
+    int ftype, n, start, ftype2, len, i, changed;
     int ft[OS_PATH_MAX];
     ex_id_t inode[OS_PATH_MAX];
     ex_id_t parent_inode, pino;
@@ -778,6 +766,7 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
     char fname[OS_PATH_MAX];
 
 //fprintf(stderr, "inode_fsck_path: START path=%s walk_info=%p\n", path, walk_info); fflush(stderr);
+    changed = 0;
 
     //** See if the path exists
     if (walk_info(walk_arg, path, path_inode, &ftype) != 0) return(1);
@@ -798,19 +787,26 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
             //** Remove the stale entries 1st.  That goes by inode, and the path can still use some of the same inodes,
             //** ie the object itself or the directories above it if it was moved.  Removing them 2nd would undo the repair.
             repair_inode2path(ctx, ilut, 0, inode, ft, de, n, fdout);  //** Remove orphans
-            repair_path2inode(ctx, ilut, path, ftype, fdout);   //** And add the missing entries
+            if (repair_path2inode(ctx, ilut, path, ftype, fdout) != 0) {   //** And add the missing entries
+                changed = 1;  //** The path changed while we were looking so it's no longer the object's
+                goto finished;
+            }
         } else if (ftype != ft[0]) { //** ftype mismatch
             pino = (n == 1) ? 0 : inode[1];
-            os_inode_put(ctx, inode[0], pino, ftype, strlen(de[0]), de[0]);
-            if (ilut) os_inode_lut_put(ilut, 1, inode[0], pino, ftype, strlen(de[0]), de[0]);
-            fprintf(fdout, "inode_fsck_path: REPAIRING ftype path=%s inode=" XIDT " de=%s ftype=%d\n", fname, inode[0], de[0], ftype);
+            if (os_inode_merge_put(ctx, ilut, inode[0], pino, ftype, strlen(de[0]), de[0]) == 0) {
+                fprintf(fdout, "inode_fsck_path: REPAIRING ftype path=%s inode=" XIDT " de=%s ftype=%d\n", fname, inode[0], de[0], ftype);
+            } else {
+                fprintf(fdout, "inode_fsck_path: SKIPPING ftype path=%s inode=" XIDT " de=%s It was changed during the merge\n", fname, inode[0], de[0]);
+            }
         }
     } else {  //** We failed the inode lookup but we know the path exists so add it
-//fprintf(stderr, "inode_fsck_path: MISSING INODE path=%s inode=" XIDT "\n", path, *path_inode); fflush(stderr);
-        repair_path2inode(ctx, ilut, path, ftype, fdout);   //** This will add missing entries
-//fprintf(stderr, "inode_fsck_path: MISSING INODE 1111111 path=%s inode=" XIDT "\n", path, *path_inode); fflush(stderr);
-        os_inode_lookup_path_db(ctx->inode, *path_inode, inode, ft, de, &n); //** This will work now
-//fprintf(stderr, "inode_fsck_path: MISSING INODE 222222 path=%s inode=" XIDT "\n", path, *path_inode); fflush(stderr);
+        if (repair_path2inode(ctx, ilut, path, ftype, fdout) != 0) {   //** This will add missing entries
+            changed = 1;  //** n is 0 so nothing to clean up
+            goto finished;
+        }
+
+        //** This normally works now, but the server could have removed or moved it since
+        if (os_inode_lookup_path_db(ctx->inode, *path_inode, inode, ft, de, &n) != 0) goto finished;
     }
 
 //fprintf(stderr, "inode_fsck_path: CCCCCCCC n=%d\n", n); fflush(stderr);
@@ -847,7 +843,7 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
         os_inode_lookup2path(fname, n, inode, de);
         if (strcmp(fname, path) != 0) { //** Mismatch which needs to be corrected.  Same order as above
             repair_inode2path(ctx, ilut, 1, inode, ft, de, n, fdout);
-            repair_path2inode(ctx, ilut, path, ftype, fdout);
+            if (repair_path2inode(ctx, ilut, path, ftype, fdout) != 0) changed = 1;
         }
     } else {
         n = start;
@@ -860,7 +856,7 @@ finished:
 
 //fprintf(stderr, "inode_fsck_path: END path=%s inode=" XIDT "\n", path, *path_inode);
 
-    return(0);
+    return(changed);
 }
 
 //*************************************************************************
@@ -884,8 +880,7 @@ static int inode_fsck_inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t c
 
     //** We have an entry so convert it to a path just using the inode DB
     if (os_inode_lookup_path_db(ctx->inode, changelog_inode, inode, ft, de, &n) != 0) {
-        os_inode_del(ctx, changelog_inode, ftype);  //** It failed so remove it
-        if (ilut) os_inode_lut_del(ilut, 1, changelog_inode);  //** It failed so remove it
+        os_inode_merge_del(ctx, ilut, NULL, changelog_inode, ftype);  //** It failed so remove it unless the server just changed it
         goto check_dir;
     }
 
@@ -916,7 +911,7 @@ check_dir:
 
     //** We have an entry so convert it to a path just using the dir DB
     if (os_inode_lookup_path_db(ctx->dir, changelog_inode, inode, ft, de, &n) != 0) {
-        os_inode_del(ctx, changelog_inode, ftype);  //** It failed so remove it
+        os_inode_merge_del(ctx, ilut, NULL, changelog_inode, ftype);  //** It failed so remove it unless the server just changed it
         return(0);
     }
 
@@ -959,10 +954,10 @@ int parse_inode_entry(FILE *fd, char *entry, char *msg, ex_id_t *inode, int *fty
 }
 
 //*************************************************************************
-// process_entry - Process a changelog merge entry
+// _process_entry - Process a changelog merge entry
 //*************************************************************************
 
-void os_inode_process_entry(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *entry, FILE *fdout)
+static void _process_entry(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *entry, FILE *fdout)
 {
     char msg[OS_PATH_MAX], fname[OS_PATH_MAX];
     ex_id_t inode, path_inode;
@@ -976,9 +971,11 @@ void os_inode_process_entry(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *ent
         fprintf(fdout, "process_entry: %s " XIDT " %s\n", OS_MSG_NO_INODE, inode, fname);
     }
     if (strcmp(msg, OS_MSG_DELETE_INODE) == 0) {
-        os_inode_del(ctx, inode, 0);
-        if (ilut) os_inode_lut_del(ilut, 1, inode);
-        fprintf(fdout, "process_entry: %s " XIDT "\n", OS_MSG_DELETE_INODE, inode);
+        if (os_inode_merge_del(ctx, ilut, NULL, inode, 0) == 0) {
+            fprintf(fdout, "process_entry: %s " XIDT "\n", OS_MSG_DELETE_INODE, inode);
+        } else {
+            fprintf(fdout, "process_entry: SKIPPING %s " XIDT " It was changed during the merge\n", OS_MSG_DELETE_INODE, inode);
+        }
         return;
     }
 
@@ -998,4 +995,18 @@ if (path_inode == inode) {
 //fprintf(stderr, "process_entry: before fsck_inode fname=%s inode=" XIDT " ftype=%d\n", fname, inode, ftype); fflush(stderr);
     inode_fsck_inode(ctx, ilut, inode, ftype, fdout);
 //fprintf(stderr, "process_entry: END B fname=%s inode=" XIDT " ftype=%d\n", fname, inode, ftype);
+}
+
+//*************************************************************************
+// os_inode_process_entry - Process a changelog merge entry.  The checks read
+//    the namespace and the DB, and the updates are made after, so the server
+//    can change either in between.  So an update is skipped for an inode the
+//    server changed while the entry is processed.  The server's is newer.
+//*************************************************************************
+
+void os_inode_process_entry(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *entry, FILE *fdout)
+{
+    os_inode_merge_begin(ctx);
+    _process_entry(ctx, ilut, entry, fdout);
+    os_inode_merge_end(ctx);
 }
