@@ -26,7 +26,7 @@ extern "C" {
 #endif
 
 // Functions
-LIO_API void notify_printf(tbx_notify_t *nlog, int do_lock, lio_creds_t *creds, const char *fmt, ...);
+LIO_API void notify_printf(tbx_notify_t *nlog, int do_lock, lio_creds_t *creds, const char *fmt, ...) __attribute__((format(printf, 4, 5)));  //** So the compiler checks the arguments
 LIO_API void notify_monitor_printf(tbx_notify_t *nlog, int do_lock, lio_creds_t *creds, const char *mfmt, uint64_t id, const char *label, const char *efmt, ...);
 
 #ifdef __cplusplus
