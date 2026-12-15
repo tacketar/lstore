@@ -8752,8 +8752,8 @@ void *rebalance_thread(apr_thread_t *th, void *data)
                 finished = osf->rebalance_running;
                 apr_thread_mutex_unlock(osf->rebalance_lock);
                 if (finished == -1) {
-                    tbx_notify_printf(osf->rebalance_log, 1, "", "FINISHED: Rebalance exited early by user request\n", path);
-                    notify_printf(osf->olog, 1, NULL, "REBALANCE: Rebalance existed early by user request\n", path);
+                    tbx_notify_printf(osf->rebalance_log, 1, "", "FINISHED: Rebalance exited early by user request\n");
+                    notify_printf(osf->olog, 1, NULL, "REBALANCE: Rebalance existed early by user request\n");
                     goto finished;
                 }
             }
