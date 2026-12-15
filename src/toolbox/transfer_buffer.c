@@ -107,14 +107,12 @@ int tb_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
     tbx_tbuf_info_t   *ti = &(tb->buf);
     tbx_iovec_t    *v = ti->iov;
     int i, slot;
-    size_t sum, ds, len, endpos;
+    size_t sum, ds, len, endpos, eoff;
 //int n1, n2;
 //int dn;
 
     if (pos >= ti->total_bytes) {
-        i = pos;
-        slot = ti->total_bytes;
-        log_printf(15, "ERROR pos=%d >= ti->total_bytes=%d\n", i, slot);
+        log_printf(15, "ERROR pos=%zu >= ti->total_bytes=%zu\n", pos, ti->total_bytes);
         return(TBUFFER_OUTOFSPACE);
     }
     endpos = pos + tbv->nbytes - 1;
@@ -145,12 +143,12 @@ int tb_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
 
 //log_printf(0, "tb_next_block: final slot=%d total_slots=%d\n", slot, ti->n);
 
-    //** Found my slot
+    //** Found my slot.  The offset into it isn't an int since an element can be 2G or more
     tbv->priv.slot_total_pos = sum;
     tbv->priv.curr_slot = slot;
-    i = pos - sum;
+    eoff = pos - sum;
 
-    if (i == 0) { //** Starting on a slot boundary so can return the remaining iovec list based on nbytes
+    if (eoff == 0) { //** Starting on a slot boundary so can return the remaining iovec list based on nbytes
         ds = pos + tbv->nbytes;
 
 //n1=ds; n2=ti->total_bytes;
@@ -188,11 +186,11 @@ int tb_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
     } else {  //** Position is mid element so can only return the parital element
         tbv->n_iov = 1;
         if (v[tbv->priv.curr_slot].iov_base != NULL) {
-            tbv->priv.single.iov_base = v[tbv->priv.curr_slot].iov_base + i;
+            tbv->priv.single.iov_base = v[tbv->priv.curr_slot].iov_base + eoff;
         } else {
             tbv->priv.single.iov_base = NULL;
         }
-        tbv->priv.single.iov_len = v[tbv->priv.curr_slot].iov_len - i;
+        tbv->priv.single.iov_len = v[tbv->priv.curr_slot].iov_len - eoff;
         if (tbv->priv.single.iov_len > tbv->nbytes) tbv->priv.single.iov_len = tbv->nbytes;
         tbv->buffer = &(tbv->priv.single);
         tbv->nbytes = tbv->priv.single.iov_len;
@@ -268,8 +266,8 @@ size_t tbx_tbuf_size(tbx_tbuf_t *tb)
 
 int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d, size_t nbytes, int blank_missing)
 {
-    int si, di, n, err;
-    size_t nleft, spos, dpos, len, sp_ele, dp_ele, slen_ele, dlen_ele, nskipped;
+    int si, di, err;
+    size_t n, nleft, spos, dpos, len, sp_ele, dp_ele, slen_ele, dlen_ele, nskipped;   //** Byte counts aren't ints.  A copy can be 2G or more
     tbx_tbuf_var_t stv;
     tbx_tbuf_var_t dtv;
 
@@ -295,6 +293,7 @@ int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d
                 dlen_ele = dtv.buffer[di].iov_len;
                 while (n > 0) {
                     len = (slen_ele > dlen_ele) ? dlen_ele : slen_ele;
+                    if (len > n) len = n;  //** n's unsigned so it can't go past 0
                     if ((dtv.buffer[di].iov_base != NULL) && (stv.buffer[si].iov_base != NULL)) {
 //log_printf(15, "dtv.buffer[%d].iov_base=%p stv.buffer[%d].iov_base=%p\n", di, dtv.buffer[di].iov_base, si, stv.buffer[si].iov_base); tbx_log_flush();
                         memcpy(dtv.buffer[di].iov_base+dp_ele, stv.buffer[si].iov_base+sp_ele, len);

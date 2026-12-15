@@ -381,6 +381,8 @@ failure:
 //*************************************************************************
 //  special_read - Just used for FIFO SOCKET files and only via native or LD_PRELOAD.
 //     FUSE directly handles it bypassing the framework
+//
+//     Returns the bytes read, which is 0 at the EOF, or -errno.
 //*************************************************************************
 
 ex_off_t special_read(lio_rw_op_t *op)
@@ -390,7 +392,7 @@ ex_off_t special_read(lio_rw_op_t *op)
 
     if (op->n_iov > 1) {
         log_printf(0, "ERROR: n_iov>1!!! n_iov=%d\n", op->n_iov);
-        return(-1);
+        return(-EINVAL);
     }
 
     tbx_tbuf_var_init(&tbv);
@@ -399,6 +401,7 @@ ex_off_t special_read(lio_rw_op_t *op)
     tbx_tbuf_next(op->buffer, op->boff, &tbv);
     if (tbv.n_iov > IOV_MAX) tbv.n_iov = IOV_MAX;  //** Make sure we don't have to many entries
     n = tbx_io_readv(op->fd->sfd, tbv.buffer, tbv.n_iov);
+    if (n < 0) n = (errno > 0) ? -errno : -EIO;
 
     return(n);
 }
@@ -413,7 +416,8 @@ gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
     ex_tbx_iovec_t *iov = op->iov;
     tbx_tbuf_t *buffer = op->buffer;
     gop_op_status_t status;
-    int i, err, size, in_flight, ret_size;
+    int i, err, in_flight;
+    ex_off_t size, ret_size;  //** The read's at most LIO_RW_MAX so it fits in the status.  But with readahead the iovec can be more
     apr_time_t now;
     double dt;
     ex_off_t t1, t2;
@@ -435,12 +439,6 @@ gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
     log_printf(2, "fname=%s n_iov=%d iov[0].len=" XOT " iov[0].offset=" XOT "\n", fd->path, op->n_iov, t1, t2);
     tbx_log_flush();
 
-    if (fd == NULL) {
-        log_printf(0, "ERROR: Got a null file desriptor\n");
-        _op_set_status(status, OP_STATE_FAILURE, -EBADF);
-        goto error;
-    }
-
     if (tbx_log_level() > 0) {
         for (i=0; i < op->n_iov; i++) {
             t2 = iov[i].offset+iov[i].len-1;
@@ -454,13 +452,12 @@ gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
     //** Do the read op
     if (fd->fh->is_special) {
         ret_size = special_read(op);
-        t1 = 0;
-        if (ret_size < 0) {
-            ret_size = 0;
-            status.op_status = OP_STATE_FAILURE;
-        } else {
-            status.op_status = OP_STATE_SUCCESS;
+        if (ret_size < 0) {  //** It has to come back as an error.  A count of 0 would look like the EOF
+            log_printf(1, "ERROR with read! fname=%s err=" XOT "\n", fd->path, ret_size);
+            _op_set_status(status, OP_STATE_FAILURE, ret_size);
+            goto error;
         }
+        status.op_status = OP_STATE_SUCCESS;
         size = ret_size;
         goto done;
     } else if ((err = lio_tier_check_and_handle(op, 0, &in_flight)) == OP_STATE_RETRY) {
@@ -495,7 +492,7 @@ gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
 done:
     apr_thread_mutex_lock(fd->fh->lock);
     segment_lock(fd->fh->seg);
-    fd->curr_offset = t1;
+    if (fd->fh->is_special == 0) fd->curr_offset = t1;  //** A FIFO or socket has no position.  Same as a write
     fd->tally_ops[0]++;
     fd->tally_bytes[0] += size;
     _lio_dec_in_flight_and_unlock(fd, in_flight);
@@ -547,7 +544,8 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
     ex_tbx_iovec_t *iov = op->iov;
     tbx_tbuf_t *buffer = op->buffer;
     gop_op_status_t status;
-    int i, err, size, in_flight;
+    int i, err, in_flight;
+    ex_off_t size;  //** The write's at most LIO_RW_MAX so it fits in the status
     apr_time_t now;
     double dt;
     ex_off_t t1, t2;
@@ -923,7 +921,7 @@ int wq_fetch_tasks(apr_hash_t *table, tbx_que_t *que)
     n = 0;
     while (tbx_que_get(que, &t, (n == 0) ? TBX_QUE_BLOCK : 0) == 0) {
         if (t == NULL) break;
-        if (t == (void *)1) return(-(n+1));  //** Kick out
+        if (t == (void *)1) return(-(n+1));  //** Kick out.  The n tasks before the stop marker still need to be done
 
         //** Check if we need to add it to the processing list
         if (apr_hash_get(table, &(t->ctx), sizeof(t->ctx)) == NULL) {
@@ -1198,8 +1196,9 @@ void *wq_backend_thread(apr_thread_t *th, void *data)
     tbx_apr_pool_create(&mpool, NULL);
     table = apr_hash_make(mpool);
 
+    //** A negative count means the stop marker came in, maybe with tasks ahead of it.  They're done before we stop
     finished = 0;
-    while (finished != -1) {
+    while (finished >= 0) {
         finished = wq_fetch_tasks(table, wq->pipe);
         if (finished != 0) wq_process(wq, table, mpool);
     }

@@ -55,6 +55,8 @@ struct lio_unified_object_iter_t {
 #define LIO_EXCL_MODE     32
 #define LIO_RW_MODE       (LIO_READ_MODE|LIO_WRITE_MODE)
 
+#define LIO_RW_MAX  0x7ffff000LL  //** Most bytes one read or write does.  The count goes back in an int.  Same as Linux
+
 #define lio_lock(s) apr_thread_mutex_lock((s)->lock)
 #define lio_unlock(s) apr_thread_mutex_unlock((s)->lock)
 

@@ -1165,11 +1165,21 @@ int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
                 //** Get the data from the segment
                 err = _lio_adjust_data_snap(fd, new_size, &used);
                 if (err == OP_STATE_SUCCESS) {
-                    changed = 1;
-                    tbx_atomic_set(fh->modified, 1);  //** Flag it as modified
-                    fh->max_data_allocated = new_size;
-                    fh->data_size = used;
-                    gop_sync_exec(lio_segment_truncate(fh->seg, fh->lc->da, 0, fh->lc->timeout));  //** Truncate the segment
+                    //** The segment has to be emptied.  Anything left in it comes back when the file grows into the segment
+                    //** again, since nothing's copied there when the metadata's empty, and only part of it is when it isn't.
+                    //** A depot that can't release its space fails the truncate even though the size changed.  That's fine.
+                    if ((gop_sync_exec(lio_segment_truncate(fh->seg, fh->lc->da, 0, fh->lc->timeout)) != OP_STATE_SUCCESS) && (segment_size(fh->seg) != 0)) {
+                        //** Keep the data in the segment and put back the attributes the snap changed
+                        log_printf(0, "ERROR: Unable to empty the segment so the data stays there! fname=%s size=" XOT "\n", fd->path, segment_size(fh->seg));
+                        _metadata_free(fh);
+                        fh->max_data_allocated = fh->data_size = -1;
+                        if (lio_update_exnode_attrs(fd, NULL) > 1) log_printf(0, "ERROR: Unable to restore the attributes! fname=%s\n", fd->path);
+                    } else {
+                        changed = 1;
+                        tbx_atomic_set(fh->modified, 1);  //** Flag it as modified
+                        fh->max_data_allocated = new_size;
+                        fh->data_size = used;
+                    }
                 }
                 _lio_release_tier_change_flag(fh);
             }
@@ -1679,6 +1689,7 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
         fprintf(stderr, "ERROR loading exnode! fname=%s\n", op->path);
         notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
         if (fd->ofd) gop_sync_exec(os_close_object(lc->os, fd->ofd));
+        if (fd->sfd != -1) tbx_io_close(fd->sfd);  //** A FIFO or socket's local end
         tbx_free(fd);
         *op->fd = NULL;
         tbx_free(op->path);
@@ -1760,7 +1771,7 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
         log_printf(0, "ERROR: No default segment!  Aborting! fname=%s\n", fd->path);
         fprintf(stderr, "ERROR: No default segment!  Aborting! fname=%s\n", fd->path); fflush(stderr);
         _op_set_status(status, OP_STATE_FAILURE, -EIO);
-        notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%ld STATUS=EIO\n", op->path, fd->id, op->mode);
+        notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s fd=" XIDT " mode=%d STATUS=EIO\n", op->path, fd->id, op->mode);
         goto cleanup;
     }
 
@@ -1842,6 +1853,7 @@ cleanup:  //** We only make it here on a failure
     lio_exnode_destroy(fh->ex);
     lio_exnode_exchange_destroy(exp);
     if (fd->ofd) gop_sync_exec(os_close_object(lc->os, fd->ofd));
+    if (fd->sfd != -1) tbx_io_close(fd->sfd);  //** A FIFO or socket's local end
     apr_thread_cond_destroy(fh->cond);
     tbx_apr_pool_destroy(fh->mpool);
     tbx_free(fd->path);
@@ -1917,7 +1929,7 @@ gop_op_status_t lio_myclose_fn(void *arg, int id)
     //** Get the handles
     fh = fd->fh;
 
-    if (fd->sfd != -1) close(fd->sfd);  //** Go ahead close the special file handle is used
+    if (fd->sfd != -1) tbx_io_close(fd->sfd);  //** Go ahead close the special file handle is used
 
     //** We don't decrement the ref count immediately to avoid another thread from thinking they are the only user
     lio_lock(lc);
@@ -2198,10 +2210,38 @@ gop_op_generic_t *lio_read_ex_gop_wq(lio_rw_op_t *op)
 }
 
 //*************************************************************************
+// _lio_rw_too_big - A read or write does at most LIO_RW_MAX bytes since the count goes back in an int.  lio_read() and the
+//    others that take a size do that much and return the short count, like Linux.  The *_ex calls take a list of ranges
+//    and some callers only check the status, so if they ask for more they fail with EINVAL instead of doing part of it.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_rw_too_big(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov)
+{
+    gop_op_status_t status;
+    ex_off_t total;
+    int i;
+
+    total = 0;
+    for (i=0; i<n_iov; i++) {
+        total += iov[i].len;
+        if (total > LIO_RW_MAX) {
+            log_printf(1, "ERROR: More than " XOT " bytes in one read or write! fname=%s\n", (ex_off_t)LIO_RW_MAX, fd->path);
+            _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+            return(gop_dummy(status));
+        }
+    }
+
+    return(NULL);
+}
+
+//*************************************************************************
 
 gop_op_generic_t *lio_read_ex_gop(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *ex_iov, tbx_tbuf_t *buffer, ex_off_t boff, lio_segment_rw_hints_t *rw_hints)
 {
     lio_rw_op_t *op;
+    gop_op_generic_t *gop;
+
+    if ((gop = _lio_rw_too_big(fd, n_iov, ex_iov)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
 
@@ -2244,6 +2284,7 @@ gop_op_generic_t *lio_readv_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_of
         n = lio_size(fd) - offset;
         if (size > n) size = n;
     }
+    if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
     if (size <= 0) return(gop_dummy(gop_success_status));  //** Nothing to read
 
     //** The iovec has to match the size so make our own copy.  It's tacked on to the end of the op so it's freed along with it
@@ -2290,6 +2331,8 @@ int lio_readv(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_off_t size, ex_off_t
 int _lio_read_gop(lio_rw_op_t *op, lio_fd_t *fd, char *buf, ex_off_t size, off_t user_off, lio_segment_rw_hints_t *rw_hints)
 {
     ex_off_t ssize, pend, rsize, rend, dr, off, readahead;
+
+    if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
 
     //** If using WQ routines then disable readahead
     readahead = ((fd->fh->wq_ctx) || (fd->fh->is_special)) ? 0 : fd->fh->lc->readahead;
@@ -2430,6 +2473,9 @@ gop_op_generic_t *lio_write_ex_gop_wq(lio_rw_op_t *op)
 gop_op_generic_t *lio_write_ex_gop(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, lio_segment_rw_hints_t *rw_hints)
 {
     lio_rw_op_t *op;
+    gop_op_generic_t *gop;
+
+    if ((gop = _lio_rw_too_big(fd, n_iov, iov)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
 
@@ -2460,11 +2506,24 @@ int lio_write_ex(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *ex_iov, tbx_tbuf_t *bu
 gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_off_t size, ex_off_t off, lio_segment_rw_hints_t *rw_hints)
 {
     lio_rw_op_t *op;
-    ex_off_t offset;
+    tbx_iovec_t *my_iov;
+    ex_off_t offset, n;
+    int i;
 
     lio_wait_for_tier_change(fd->fh);
 
-    tbx_type_malloc_clear(op, lio_rw_op_t, 1);
+    if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
+
+    //** The iovec has to match the size so make our own copy.  It's tacked on to the end of the op so it's freed along with it
+    tbx_malloc(op, sizeof(lio_rw_op_t) + n_iov*sizeof(tbx_iovec_t));
+    memset(op, 0, sizeof(lio_rw_op_t));
+    my_iov = (tbx_iovec_t *)(op + 1);
+    n = size;
+    for (i=0; (i<n_iov) && (n>0); i++) {
+        my_iov[i] = iov[i];
+        if ((ex_off_t)my_iov[i].iov_len > n) my_iov[i].iov_len = n;
+        n -= my_iov[i].iov_len;
+    }
 
     op->fd = fd;
     op->n_iov = 1;
@@ -2473,7 +2532,7 @@ gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_o
     op->boff = 0;
     op->rw_hints = rw_hints;
 
-    tbx_tbuf_vec(&(op->buffer_dummy), size, n_iov, iov);
+    tbx_tbuf_vec(&(op->buffer_dummy), size, i, my_iov);
     offset = (off < 0) ? fd->curr_offset : off;
     op->append = ((fd->mode & LIO_APPEND_MODE) && (fd->fh->is_special == 0)) ? 1 : 0;
     ex_iovec_single(op->iov, offset, size);
@@ -2508,6 +2567,7 @@ gop_op_generic_t *lio_write_gop(lio_fd_t *fd, char *buf, ex_off_t size, off_t of
     op->boff = 0;
     op->rw_hints = rw_hints;
 
+    if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
     tbx_tbuf_single(op->buffer, size, buf);
     offset = (off < 0) ? fd->curr_offset : off;
     op->append = ((fd->mode & LIO_APPEND_MODE) && (fd->fh->is_special == 0)) ? 1 : 0;
@@ -2556,6 +2616,7 @@ gop_op_status_t local2local_real(lio_cp_fn_t *op, char *buffer, ex_off_t bufsize
     ex_off_t rpos, wpos, rlen, wlen, tlen, nbytes, got, block_size;
     ex_off_t initial_len, base_len, pplen;
     gop_op_status_t status;
+    struct stat sbuf;
     apr_time_t loop_start;
     double dt_loop;
     segment_copy_read_fn_t cp_read;
@@ -2641,6 +2702,7 @@ gop_op_status_t local2local_real(lio_cp_fn_t *op, char *buffer, ex_off_t bufsize
         err = cp_write(op->dffd, wb, wlen, -1);
     	if (err != wlen) {
             log_printf(1, "ERROR write failed! wpos=" XOT " len=" XOT " err=" XOT " errno=%d ferror=%d\n", wpos, wlen, err, errno, ferror(op->dffd));
+            status = gop_failure_status;
             goto finished;
         }
         wpos += wlen;
@@ -2655,6 +2717,7 @@ gop_op_status_t local2local_real(lio_cp_fn_t *op, char *buffer, ex_off_t bufsize
             got = cp_read(op->sffd, rb, rlen, -1);
             if (got == -1) { //** Got an error
                 log_printf(1, "ERROR read failed and not EOF! errno=%d\n", errno);
+                status = gop_failure_status;
                 goto finished;
             }
             rlen = got;
@@ -2668,9 +2731,14 @@ gop_op_status_t local2local_real(lio_cp_fn_t *op, char *buffer, ex_off_t bufsize
         log_printf(1, "dt_loop=%lf nleft=" XOT " rlen=" XOT " err=%d\n", dt_loop, nbytes, rlen, errno);
     } while (rlen > 0);
 
-    if (op->truncate == 1) {  //** Truncate if wanted
-        if (!ftruncate(fileno(op->dffd), ftell(op->dffd))) {
-            log_printf(10, "ERROR with truncate!\n");
+    if (op->truncate == 1) {  //** Truncate if wanted.  The writes go straight to the descriptor so it has the position, not the FILE
+        tlen = lseek(fileno(op->dffd), 0, SEEK_CUR);
+        if (ftruncate(fileno(op->dffd), tlen) != 0) {
+            //** A device like /dev/null can't be truncated, and doesn't need to be
+            if ((fstat(fileno(op->dffd), &sbuf) != 0) || S_ISREG(sbuf.st_mode)) {
+                log_printf(1, "ERROR with truncate! size=" XOT " errno=%d\n", tlen, errno);
+                status = gop_failure_status;
+            }
         }
     }
 
@@ -2753,6 +2821,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
 
     if (stream_drop(op->dlfd) != OP_STATE_SUCCESS) return(gop_failure_status);  //** We don't go through the stream buffer
 
+    //** We make our own buffer if we weren't given one or it's too small.  localbuf says we made it so it's freed at the end
     localbuf = 0;
     buffer = op->buffer;
     bufsize = (op->bufsize <= 0) ? LIO_COPY_BUFSIZE-1 : op->bufsize-1;
@@ -2760,7 +2829,8 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
         bufsize = lfh->lc->small_files_in_metadata_max_size;
         localbuf = 1;
     }
-    if ((buffer == NULL) || localbuf) { //** Need to make it ourself
+    if (buffer == NULL) localbuf = 1;
+    if (localbuf) { //** Need to make it ourself
         tbx_type_malloc(buffer, char, bufsize+1);
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LOCAL2LIO].submitted);
     }
@@ -2882,7 +2952,7 @@ cleanup:
     //** Clean up
     if (localbuf) {
         tbx_free(buffer);
-        TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LOCAL2LOCAL].finished);
+        TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LOCAL2LIO].finished);
     }
 
     notify_printf(op->dlfd->lc->notify, 1, op->dlfd->creds, "COPY_WRITE: fname=%s fd=" XIDT " STATUS=%s\n", op->dlfd->path, op->dlfd->id, ((status.op_status == OP_STATE_SUCCESS) ? "SUCCESS" : "FAIL"));
@@ -3271,7 +3341,11 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
     char *buffer;
     struct stat stat_link, stat_object;
 
+    //** The destination's only opened once the source is.  Opening it truncates it, so if the source can't be opened
+    //** an existing destination is left alone.
     buffer = NULL;
+    sffd = dffd = NULL;
+    slfd = dlfd = NULL;
 
     if (((cp->src_tuple.is_lio == 0) && (cp->dest_tuple.is_lio == 0)) && (cp->enable_local == 0)) {  //** Not allowed to both go to disk
         info_printf(lio_ifd, 0, "Both source(%s) and destination(%s) are local files! enable_local=%d\n", cp->src_tuple.path, cp->dest_tuple.path, cp->enable_local);
@@ -3288,11 +3362,14 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         if (cp->dest_tuple.is_lio == 1) {
             info_printf(lio_ifd, 0, "copy %s %s@%s:%s\n", cp->src_tuple.path, an_cred_get_id(cp->dest_tuple.creds, NULL), cp->dest_tuple.lc->obj_name, cp->dest_tuple.path);
             already_exists = lio_exists(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path); //** Track if the file was already there for cleanup
-            gop_sync_exec(lio_open_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, lio_fopen_flags("w"), NULL, &dlfd, 60));
+            if (sffd) gop_sync_exec(lio_open_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, lio_fopen_flags("w"), NULL, &dlfd, 60));
 
             if ((sffd == NULL) || (dlfd == NULL)) { //** Got an error
-                if (sffd == NULL) info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
-                if (dlfd == NULL) info_printf(lio_ifd, 0, "ERROR: Failed opening destination file!  path=%s\n", cp->dest_tuple.path);
+                if (sffd == NULL) {
+                    info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
+                } else {
+                    info_printf(lio_ifd, 0, "ERROR: Failed opening destination file!  path=%s\n", cp->dest_tuple.path);
+                }
                 status = gop_failure_status;
             } else {
                 tbx_malloc_align(buffer, getpagesize(), cp->bufsize);
@@ -3320,15 +3397,18 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
             if (realpath(cp->dest_tuple.path, rp_dest) == NULL) rp_dest[0] = '\0';
             same = (strcmp(rp_src, rp_dest) == 0) ? 1 : 0;
 
-            dffd = (same) ? NULL : tbx_io_fopen(cp->dest_tuple.path, "w");
+            dffd = ((same) || (sffd == NULL)) ? NULL : tbx_io_fopen(cp->dest_tuple.path, "w");
             if ((dffd) && (cp->cp_hints & LIO_COPY_DIRECT_IO_WRITE)) tbx_dio_init(dffd);
 
             if (same) {  //** Src/dest are the same
                 info_printf(lio_ifd, 0, "ERROR: Source and destination are the same! src=%s dest=%s\n", cp->src_tuple.path, cp->dest_tuple.path);
                 status = gop_failure_status;
             } else if ((sffd == NULL) || (dffd == NULL)) { //** Got an error
-                if (sffd == NULL) info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
-                if (dffd == NULL) info_printf(lio_ifd, 0, "ERROR: Failed opening destination file!  path=%s\n", cp->dest_tuple.path);
+                if (sffd == NULL) {
+                    info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
+                } else {
+                    info_printf(lio_ifd, 0, "ERROR: Failed opening destination file!  path=%s\n", cp->dest_tuple.path);
+                }
                 status = gop_failure_status;
             } else {
                 tbx_malloc_align(buffer, getpagesize(), cp->bufsize);
@@ -3350,12 +3430,15 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         ftype = lio_exists(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path); //** Get the source's type
 
         gop_sync_exec(lio_open_gop(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path, lio_fopen_flags("r"), NULL, &slfd, 60));
-        dffd = tbx_io_fopen(cp->dest_tuple.path, "w");
+        dffd = (slfd) ? tbx_io_fopen(cp->dest_tuple.path, "w") : NULL;
         if ((dffd) && (cp->cp_hints & LIO_COPY_DIRECT_IO_WRITE)) tbx_dio_init(dffd);
 
         if ((dffd == NULL) || (slfd == NULL)) { //** Got an error
-            if (slfd == NULL) info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
-            if (dffd == NULL) info_printf(lio_ifd, 0, "ERROR: Failed opening destination file!  path=%s\n", cp->dest_tuple.path);
+            if (slfd == NULL) {
+                info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
+            } else {
+                info_printf(lio_ifd, 0, "ERROR: Failed opening destination file!  path=%s\n", cp->dest_tuple.path);
+            }
             status = gop_failure_status;
         } else {
             tbx_malloc_align(buffer, getpagesize(), cp->bufsize);
@@ -3372,10 +3455,8 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
                     if (stat_object.st_mode & S_IRGRP) stat_object.st_mode |= S_IXGRP;
                     if (stat_object.st_mode & S_IROTH) stat_object.st_mode |= S_IXOTH;
                     chmod(cp->dest_tuple.path, stat_object.st_mode);
-                } else {
-                    if (stat_object.st_mode & S_IRUSR) stat_object.st_mode ^= S_IXUSR;
-                    if (stat_object.st_mode & S_IRGRP) stat_object.st_mode ^= S_IXGRP;
-                    if (stat_object.st_mode & S_IROTH) stat_object.st_mode ^= S_IXOTH;
+                } else {  //** The source isn't executable so none of the destination's exec bits should be set
+                    stat_object.st_mode &= ~(S_IXUSR|S_IXGRP|S_IXOTH);
                     chmod(cp->dest_tuple.path, stat_object.st_mode);
                 }
             }
@@ -3387,16 +3468,18 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         gop_sync_exec(lio_open_gop(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path, LIO_READ_MODE, NULL, &slfd, 60));
 
         //** Check if the src and dest are the same if so kick out.  This has to be done before opening the dest since that truncates it
-        same = (already_exists) ? _cp_same_file(&(cp->src_tuple), &(cp->dest_tuple)) : 0;
-        dlfd = NULL;
-        if (!same) gop_sync_exec(lio_open_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, lio_fopen_flags("w"), NULL, &dlfd, 60));
+        same = ((slfd) && (already_exists)) ? _cp_same_file(&(cp->src_tuple), &(cp->dest_tuple)) : 0;
+        if ((slfd) && (!same)) gop_sync_exec(lio_open_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, lio_fopen_flags("w"), NULL, &dlfd, 60));
 
         if (same) {  //** Src/dest are the same
             info_printf(lio_ifd, 0, "ERROR: Source and destination are the same! src=%s dest=%s\n", cp->src_tuple.path, cp->dest_tuple.path);
             status = gop_failure_status;
         } else if ((dlfd == NULL) || (slfd == NULL)) { //** Got an error
-            if (slfd == NULL) info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
-            if (dlfd == NULL) info_printf(lio_ifd, 0, "ERROR: Failed opening destination file!  path=%s\n", cp->dest_tuple.path);
+            if (slfd == NULL) {
+                info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
+            } else {
+                info_printf(lio_ifd, 0, "ERROR: Failed opening destination file!  path=%s\n", cp->dest_tuple.path);
+            }
             status = gop_failure_status;
         } else {
             tbx_malloc_align(buffer, getpagesize(), cp->bufsize);
@@ -3886,7 +3969,7 @@ gop_op_status_t lio_segment_tool_fn(void *arg, int id)
     gop_op_status_t status;
 
     status = gop_sync_exec_status(segment_tool(op->fd->fh->seg, op->fd->lc->da, op->sid, op->stype, op->match_section, op->args_section, op->afd, op->dryrun, op->timeout));
-    if (op->dryrun != 0) {
+    if (op->dryrun == 0) {  //** If something was changed flag the file as modified so the new exnode is stored.  A dry run doesn't change anything
         if (status.op_status == OP_STATE_SUCCESS) {
             if (status.error_code > 0) tbx_atomic_set(op->fd->fh->modified, 1);
         }
