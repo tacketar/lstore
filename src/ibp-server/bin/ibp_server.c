@@ -621,20 +621,26 @@ void cleanup_config(Config_t *cfg)
 //*****************************************************************************
 //*****************************************************************************
 
-void signal_shutdown(int sig)
+//** It's run by tbx_siginfo in a thread, not in the signal handler, so the locks and logging are safe.
+
+void signal_shutdown(void *arg, int sig)
 {
     char date[128];
     apr_ctime(date, apr_time_now());
 
     log_printf(0, "Shutdown requested on %s\n", date);
 
+    //** The wakeups are done holding shutdown_lock.  server_loop() reads shutdown_now with it, so it can't start
+    //** tearing down the network before we're done with it.  And only for the first request since after that
+    //** things are going away.
     apr_thread_mutex_lock(shutdown_lock);
-    shutdown_now = 1;
-    apr_thread_cond_broadcast(shutdown_cond);
+    if (shutdown_now == 0) {
+        shutdown_now = 1;
+        apr_thread_cond_broadcast(shutdown_cond);
+        signal_taskmgr();
+        if (global_network) tbx_network_wakeup(global_network);
+    }
     apr_thread_mutex_unlock(shutdown_lock);
-
-    signal_taskmgr();
-    tbx_network_wakeup(global_network);
 
     return;
 }
@@ -792,9 +798,8 @@ void snap_all_rids_handler(void *arg, FILE *fd)
 void configure_signals()
 {
 
-    //***Attach the signal handler for shutdown
-    apr_signal_unblock(SIGQUIT);
-    apr_signal(SIGQUIT, signal_shutdown);
+    //***Attach the handler for shutdown.  tbx_siginfo runs it in a thread
+    tbx_siginfo_signal_add(SIGQUIT, signal_shutdown, NULL);
 
     //** Want everyone to ignore SIGPIPE messages
 #ifdef SIGPIPE
@@ -916,11 +921,11 @@ int main(int argc, const char **argv)
 
     log_preamble(&config);
 
-    configure_signals();        //** Setup the signal handlers
-
-    //*** Set up the shutdown variables
+    //*** Set up the shutdown variables.  Before the signal handlers since signal_shutdown() uses them
     apr_thread_mutex_create(&shutdown_lock, APR_THREAD_MUTEX_DEFAULT, global_pool);
     apr_thread_cond_create(&shutdown_cond, global_pool);
+
+    configure_signals();        //** Setup the signal handlers
 
     init_stats(config.server.stats_size);
     lock_alloc_init();
@@ -955,6 +960,9 @@ int main(int argc, const char **argv)
     }
 
     server_loop(&config);       //***** Main processing loop ******
+
+    //** Done with shutdown requests.  This waits for signal_shutdown() if it's running
+    tbx_siginfo_signal_remove(SIGQUIT, signal_shutdown, NULL);
 
     //** Wait for the healther checker thread to complete
     apr_thread_join(&dummy, rid_check_thread);

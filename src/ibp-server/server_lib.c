@@ -815,6 +815,8 @@ void join_completed()
 
 void signal_taskmgr()
 {
+    if (taskmgr.lock == NULL) return;  //** init_tasks() hasn't been called yet
+
     apr_thread_mutex_lock(taskmgr.lock);
     apr_thread_cond_signal(taskmgr.cond);
     apr_thread_mutex_unlock(taskmgr.lock);

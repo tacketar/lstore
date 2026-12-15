@@ -188,7 +188,7 @@ IBPS_API Cmd_state_t *new_command();
 IBPS_API void free_command(Cmd_state_t *cmd);
 IBPS_API void *worker_task(apr_thread_t *ath, void *arg);
 IBPS_API void server_loop(Config_t *config);
-IBPS_API void signal_shutdown(int sig);
+IBPS_API void signal_shutdown(void *arg, int sig);  //** A tbx_siginfo_signal_add() callback
 IBPS_API int to_many_connections();
 IBPS_API void reject_close(tbx_ns_t *ns);
 IBPS_API void reject_task(tbx_ns_t *ns, int destroy_ns);
