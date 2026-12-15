@@ -167,19 +167,15 @@ void _remove_all_dentries(os_inode_lut_t *ilut, os_inode_lut_rec_t *r)
 
 void _lut_epoch_update_min(os_inode_lut_t *ilut)
 {
-    int min_epoch, i, es, slot;
+    int es, slot;
 
-    min_epoch = ilut->min_epoch;
-    for (i=0; i<ilut->n_epoch; i++) {
-        es = i + min_epoch;
+    //** No record is newer than the current epoch, so stop there.  If they're all empty the table is, and the
+    //** next record gets the current epoch.  Going past it made the min newer than the records added after.
+    for (es=ilut->min_epoch; es<ilut->epoch; es++) {
         slot = es % ilut->n_epoch;
-        if (ilut->epoch_tally[slot] > 0) {
-            ilut->min_epoch = es;
-            return;
-        }
+        if (ilut->epoch_tally[slot] > 0) break;
     }
-
-    ilut->min_epoch = (ilut->n_epoch - 1)  + min_epoch;
+    ilut->min_epoch = es;
     return;
 }
 
@@ -201,17 +197,16 @@ void _lut_epoch_rollover(os_inode_lut_t *ilut)
     new_epoch = curr_epoch_offset + ilut->n_epoch;
     depoch = ilut->epoch - new_epoch;
 
-fprintf(stderr, "_lut_epoch_rollover: old_epoch=%d new_epoch=%d depoch=%d\n", ilut->epoch, new_epoch, depoch);
+log_printf(15, "old_epoch=%d new_epoch=%d depoch=%d\n", ilut->epoch, new_epoch, depoch);
 
     //** Cycle through adjusting the record epochs
     for (hi=apr_hash_first(NULL, ilut->table); hi != NULL; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, NULL, &hlen, (void **)&r);
-fprintf(stderr, "_lut_epoch_rollover: checking r->inode=" XIDT " old epoch=%d new=%d\n", r->r.inode, r->epoch, (r->epoch - depoch));
         r->epoch = r->epoch - depoch;
     }
 
 
-fprintf(stderr, "_lut_epoch_rollover: old_min_epoch=%d new_min_epoch=%d\n", ilut->min_epoch, (ilut->min_epoch-depoch));
+log_printf(15, "old_min_epoch=%d new_min_epoch=%d\n", ilut->min_epoch, (ilut->min_epoch-depoch));
     ilut->epoch = new_epoch;
     ilut->min_epoch = ilut->min_epoch - depoch;
 //    _lut_epoch_update_min(ilut);
@@ -234,8 +229,7 @@ void _lut_epoch_shrink(os_inode_lut_t *ilut, os_inode_lut_rec_t *rkeep)
     n_cull = apr_hash_count(ilut->table) - ilut->n_lut_shrink;
 
 int n_start = apr_hash_count(ilut->table);
-fprintf(stderr, "lut_epoch_shrink: START epoch=%d n_cull=%d min_epoch=%d arp_hash_count=%d\n", ilut->epoch, n_cull, ilut->min_epoch, n_start);
-log_printf(0, "lut_epoch_shrink: START epoch=%d n_cull=%d min_epoch=%d arp_hash_count=%d\n", ilut->epoch, n_cull, ilut->min_epoch, n_start);
+log_printf(15, "START epoch=%d n_cull=%d min_epoch=%d arp_hash_count=%d\n", ilut->epoch, n_cull, ilut->min_epoch, n_start);
 
     //** See which epochs we will be dropping
     min_epoch = ilut->min_epoch;
@@ -244,7 +238,7 @@ log_printf(0, "lut_epoch_shrink: START epoch=%d n_cull=%d min_epoch=%d arp_hash_
     if (n_cull < 0) { //** Not enough entries to shrink so just renumber the epochs
         es2 = ilut->epoch-1;
         slot2 = es2 % ilut->n_epoch;
-fprintf(stderr, "_lut_epoch_shrink: switching everything epoch=%d slot=%d\n", es2, slot2);
+log_printf(15, "switching everything epoch=%d slot=%d\n", es2, slot2);
         for (hi=apr_hash_first(NULL, ilut->table); hi != NULL; hi = apr_hash_next(hi)) {
             apr_hash_this(hi, NULL, &hlen, (void **)&r);
 //            if (r == rkeep) continue;  //** Skip the current record
@@ -258,9 +252,8 @@ count++;
             ilut->epoch_tally[slot2]++;
         }
 
-fprintf(stderr, "_lut_epoch_shrink: SMALL END moved everything to the latest epoch ilut->epoch=%d count=%d\n", ilut->epoch, count);
         _lut_epoch_update_min(ilut);
-fprintf(stderr, "_lut_epoch_shrink: SMALL END OOPS cull and updated new min_epoch=%d\n", ilut->min_epoch);
+log_printf(15, "SMALL END moved everything to the latest epoch ilut->epoch=%d count=%d new min_epoch=%d\n", ilut->epoch, count, ilut->min_epoch);
         return;
     }
 
@@ -276,7 +269,6 @@ fprintf(stderr, "_lut_epoch_shrink: SMALL END OOPS cull and updated new min_epoc
         }
     }
 
-fprintf(stderr, "lut_epoch_shrink: AFTER cull loop  epoch=%d n_cull=%d min_epoch=%d new_min_epoch=%d count=%d\n", ilut->epoch, n_cull, ilut->min_epoch, new_min_epoch, count);
 
     //** See if we can have a few empty epochs we can also drop at no cost
     for (i=(new_min_epoch-min_epoch); i<ilut->n_epoch; i++) {
@@ -288,12 +280,11 @@ fprintf(stderr, "lut_epoch_shrink: AFTER cull loop  epoch=%d n_cull=%d min_epoch
         }
     }
 
-fprintf(stderr, "lut_epoch_shrink: AFTER empty check epoch=%d n_cull=%d min_epoch=%d new_min_epoch=%d\n", ilut->epoch, n_cull, ilut->min_epoch, new_min_epoch);
 
     es = ilut->epoch - new_min_epoch;
     if (es >= ilut->n_epoch) {
         new_min_epoch = ilut->epoch - ilut->n_epoch;
-fprintf(stderr, "lut_epoch_shrink: ADJUSTING epoch=%d n_cull=%d min_epoch=%d new_min_epoch=%d\n", ilut->epoch, n_cull, ilut->min_epoch, new_min_epoch);
+log_printf(15, "ADJUSTING epoch=%d n_cull=%d min_epoch=%d new_min_epoch=%d\n", ilut->epoch, n_cull, ilut->min_epoch, new_min_epoch);
     }
 
     //** Cycle through culling records until we hit our target
@@ -321,10 +312,9 @@ fprintf(stderr, "lut_epoch_shrink: ADJUSTING epoch=%d n_cull=%d min_epoch=%d new
     _lut_epoch_update_min(ilut);
 
 int n_end = apr_hash_count(ilut->table);
-log_printf(0, "_lut_epoch_shrink: END OOPS cull and updated new min_epoch=%d calculated=%d culled=%d n_start=%d n_end=%d\n", ilut->min_epoch, new_min_epoch, count, n_start, n_end);
-fprintf(stderr, "_lut_epoch_shrink: END OOPS cull and updated new min_epoch=%d calculated=%d culled=%d n_start=%d n_end=%d\n", ilut->min_epoch, new_min_epoch, count, n_start, n_end);
+log_printf(15, "END new min_epoch=%d calculated=%d culled=%d n_start=%d n_end=%d\n", ilut->min_epoch, new_min_epoch, count, n_start, n_end);
 if (ilut->min_epoch < new_min_epoch) {
- fprintf(stderr, "_lut_epoch_shrink: OOPS ERROR min_epoch=%d calculated=%d\n", ilut->min_epoch, new_min_epoch);
+ log_printf(0, "ERROR: min_epoch=%d is older than the culled epochs, calculated=%d\n", ilut->min_epoch, new_min_epoch);
 }
     return;
 }
@@ -347,7 +337,7 @@ void _lut_epoch_get(os_inode_lut_t *ilut, os_inode_lut_rec_t *r)
         ilut->epoch++;
         ilut->count = 0;
         if ((ilut->epoch - ilut->min_epoch) >= ilut->n_epoch) {
-fprintf(stderr, "_lut_epoch_get: FORCING SHRINK epoch=%d min_epoch=%d \n", ilut->epoch, ilut->min_epoch);
+log_printf(15, "FORCING SHRINK epoch=%d min_epoch=%d\n", ilut->epoch, ilut->min_epoch);
             _lut_epoch_shrink(ilut, r);
         }
 
@@ -360,7 +350,7 @@ fprintf(stderr, "_lut_epoch_get: FORCING SHRINK epoch=%d min_epoch=%d \n", ilut-
     //** See if we need to shrink things
     if ((unsigned int)ilut->n_lut_max > apr_hash_count(ilut->table)) return;
 
-fprintf(stderr, "_lut_epoch_get: normal shrink du to size \n_lut_max=%d hash_count=%d\n", ilut->n_lut_max, apr_hash_count(ilut->table));
+log_printf(15, "normal shrink due to size n_lut_max=%d hash_count=%d\n", ilut->n_lut_max, apr_hash_count(ilut->table));
 
     //** We do so shrink the table
     _lut_epoch_shrink(ilut, r);
@@ -382,7 +372,7 @@ if (ilut->epoch_tally[slot] < 0) {
   log_printf(0, "_lut_epoch_dec: ERROR: inode=" XIDT " epoch=%d tally=%d slot=%d\n", r->r.inode, r->epoch, ilut->epoch_tally[slot], slot); tbx_log_flush();
 }
     if (ilut->epoch_tally[slot] > 0) return;  //** Nothing to do
-    if (r->epoch != ilut->epoch) return;
+    if (r->epoch != ilut->min_epoch) return;  //** Only the oldest epoch emptying moves the min
 
     _lut_epoch_update_min(ilut);
 
@@ -451,22 +441,20 @@ void os_inode_lut_put(os_inode_lut_t *ilut, int do_lock, ex_id_t inode, ex_id_t 
     os_inode_lut_rec_t *r;
     os_inode_dentry_t *de;
 
-    int pchange, ichange;
-
     if (do_lock) apr_thread_mutex_lock(ilut->lock);
 
 dentry_list_dump(ilut->dentry_table, "A");
 
     //** Delete any  existing dentry in that place
     if (ilut->dentry_table) {
-log_printf(0, "deleting an old dentry new inode=" XIDT " parent=" XIDT " de=!%s!\n", inode, parent_inode, dentry);
+log_printf(15, "deleting an old dentry new inode=" XIDT " parent=" XIDT " de=!%s!\n", inode, parent_inode, dentry);
         os_inode_lut_dentry_del(ilut, 0, parent_inode, dentry);
     }
 
     //** See if it already exists
     r = apr_hash_get(ilut->table, &inode, sizeof(ex_id_t));
     if (r) {  //** An old entry exists.  See if a field used in a key changed
-log_printf(0, "Existing record inode=" XIDT " parent=" XIDT " de=!%s! hardlink=%p\n", r->r.inode, r->r.dentry.parent_inode, r->r.dentry.dentry, r->hardlink_list);
+log_printf(15, "Existing record inode=" XIDT " parent=" XIDT " de=!%s! hardlink=%p\n", r->r.inode, r->r.dentry.parent_inode, r->r.dentry.dentry, r->hardlink_list);
 //HERE        _lut_epoch_dec(ilut, r);  //** Decr the old epoch
         if ((r->r.dentry.len != len) || (strcmp(r->r.dentry.dentry, dentry) != 0)) {  //** Different dentry so add it
             if (ilut->dentry_table) {
@@ -477,7 +465,7 @@ log_printf(0, "Existing record inode=" XIDT " parent=" XIDT " de=!%s! hardlink=%
                         tbx_free(de);
                     } else {
                         //** Insert it in the record hardlink list
-log_printf(0, "HARDLINK-INSERT: A. inode=" XIDT " hardlink=%p r.dentry=%s new dentry=%s\n", inode, r->hardlink_list, r->r.dentry.dentry, de->dentry);
+log_printf(15, "HARDLINK-INSERT: A. inode=" XIDT " hardlink=%p r.dentry=%s new dentry=%s\n", inode, r->hardlink_list, r->r.dentry.dentry, de->dentry);
                         memcpy(&(de->dentry[len + 1]), &(r->hardlink_list), sizeof(os_inode_dentry_t *));
                         r->hardlink_list = de;
 
@@ -486,7 +474,7 @@ log_printf(0, "HARDLINK-INSERT: A. inode=" XIDT " hardlink=%p r.dentry=%s new de
 TBX_LIST_INSERT("A", r, de);
                     }
                 } else {  //** Hmmm We probably have an external rename that's occured so treat this as a new record
-log_printf(0, "POSSIBLE-RENAME: A. inode=" XIDT " r.dentry=%s new dentry=%s\n", inode, r->r.dentry.dentry, dentry);
+log_printf(15, "POSSIBLE-RENAME: A. inode=" XIDT " r.dentry=%s new dentry=%s\n", inode, r->r.dentry.dentry, dentry);
                     os_inode_lut_del(ilut, 0, inode);
                     r = NULL;
                     goto insert_new;
@@ -501,16 +489,21 @@ log_printf(0, "POSSIBLE-RENAME: A. inode=" XIDT " r.dentry=%s new dentry=%s\n", 
                 r = _inode_lut_rec_new(inode, parent_inode, ftype, len, dentry);
                 apr_hash_set(ilut->table, &(r->r.inode), sizeof(ex_id_t), r);
             }
-        } else if ((r->r.inode != inode) || (r->r.dentry.parent_inode != parent_inode)) { //** An inode changed so keep the record
+        } else if (r->r.dentry.parent_inode != parent_inode) { //** Same name in another directory
+            if ((ilut->dentry_table) && (r->r.dentry.parent_inode != parent_inode) && ((ftype & OS_OBJECT_HARDLINK_FLAG) == 0)) {
+                //** Same name in another directory and it's not a hardlink, so it was moved, likely by another client.
+                //** Treat it like the rename above.  Adding it as another dentry kept the old parent and name.
+                os_inode_lut_del(ilut, 0, inode);
+                r = NULL;
+                goto insert_new;
+            }
+
             //** See what changed
             _lut_epoch_dec(ilut, r);  //** Decr the old epoch
-            pchange = (r->r.dentry.parent_inode == parent_inode) ? 0 : (ilut->dentry_table ? 1 : 0);
-            ichange = (r->r.inode == inode) ? 0 : 1;
-
-            if (pchange) {
+            if (ilut->dentry_table) {  //** It's a hardlink, or it'd have been handled as a move above
                 de = _dentry_new(parent_inode, len, dentry);  //** Make the new entry
 
-log_printf(0, "HARDLINK-INSERT: B. inode=" XIDT " hardlink=%p r.dentry=%s new dentry=%s\n", inode, r->hardlink_list, r->r.dentry.dentry, de->dentry);
+log_printf(15, "HARDLINK-INSERT: B. inode=" XIDT " hardlink=%p r.dentry=%s new dentry=%s\n", inode, r->hardlink_list, r->r.dentry.dentry, de->dentry);
 
                 //** Insert it in the record hardlink list
                 memcpy(&(de->dentry[len + 1]), &(r->hardlink_list), sizeof(os_inode_dentry_t *));
@@ -522,16 +515,8 @@ TBX_LIST_INSERT("B", r, de);
             } else {  //** Hardlinks aren't supported so just change the parent
                 r->r.dentry.parent_inode = parent_inode;
             }
-            //** Remove the old entry
 
-            if (ichange) apr_hash_set(ilut->table, &(r->r.inode), sizeof(ex_id_t), NULL);
-
-            //** Change the fields. NOTE: the dentry name is the same if we are here
-            r->r.inode = inode;
-            r->r.ftype = ftype;
-
-            //**And add the new one back
-            if (ichange) apr_hash_set(ilut->table, &(r->r.inode), sizeof(ex_id_t), r);
+            r->r.ftype = ftype;  //** NOTE: the dentry name is the same if we are here
         } else {  //** Just the ftype may have changed
             _lut_epoch_dec(ilut, r);  //** Decr the old epoch
             r->r.ftype = ftype;
@@ -595,14 +580,18 @@ int os_inode_lut_dentry_get(os_inode_lut_t *ilut, int do_lock, ex_id_t parent_ta
     os_inode_lut_rec_t *r;
     os_inode_dentry_t *de;
     char buf[sizeof(os_inode_lut_rec_t) + OS_PATH_MAX + 1];
-
-    //** Make the tmp record which holds the "key"
-    de = (os_inode_dentry_t *)buf;
-    de->parent_inode = parent_target;
-    de->len = strlen(dentry_target);
-    strcpy(de->dentry, dentry_target);
+    int dlen;
 
     *parent_inode = OS_INODE_MISSING;
+
+    //** Make the tmp record which holds the "key"
+    dlen = strlen(dentry_target);
+    if (dlen >= OS_PATH_MAX) return(1);  //** Too long to be a name, so it can't be there
+    de = (os_inode_dentry_t *)buf;
+    de->parent_inode = parent_target;
+    de->len = dlen;
+    memcpy(de->dentry, dentry_target, dlen+1);
+
     if (ilut->dentry_table == NULL) return(1);  //** Without the dentry table (ilut/enable_dentry) names can't be looked up
 
     if (do_lock) apr_thread_mutex_lock(ilut->lock);
@@ -704,12 +693,15 @@ void os_inode_lut_dentry_del(os_inode_lut_t *ilut, int do_lock, ex_id_t parent, 
     os_inode_lut_rec_t *r;
     os_inode_dentry_t *de, *de2, *deprev;
     char buf[sizeof(os_inode_lut_rec_t) + OS_PATH_MAX + 1];
+    int len;
 
     //** Make the tmp record which holds the "key"
+    len = strlen(name);
+    if (len >= OS_PATH_MAX) return;  //** Too long to be a name, so it can't be there
     de = (os_inode_dentry_t *)buf;
     de->parent_inode = parent;
-    de->len = strlen(name);
-    strcpy(de->dentry, name);
+    de->len = len;
+    memcpy(de->dentry, name, len+1);
 
     if (ilut->dentry_table == NULL) return;  //** Without the dentry table (ilut/enable_dentry) there's no name to remove
 
@@ -859,9 +851,19 @@ os_inode_lut_t *os_inode_lut_load(lio_service_manager_t *ess, tbx_inip_file_t *f
 
 void os_inode_lut_print_running_config(os_inode_lut_t *ilut, FILE *fd)
 {
-    int i, slot, epoch;
+    int i, slot, epoch, curr_epoch, min_epoch, count;
     double d;
     char pp[256];
+    int *tally;
+
+    //** The counters change as the LUT is used so copy them under the lock and print the copy
+    tbx_type_malloc(tally, int, ilut->n_epoch);
+    apr_thread_mutex_lock(ilut->lock);
+    curr_epoch = ilut->epoch;
+    min_epoch = ilut->min_epoch;
+    count = apr_hash_count(ilut->table);
+    memcpy(tally, ilut->epoch_tally, sizeof(int)*ilut->n_epoch);
+    apr_thread_mutex_unlock(ilut->lock);
 
     d = ilut->n_lut_max;
     d = (1.0*ilut->n_lut_shrink)/d;
@@ -872,16 +874,17 @@ void os_inode_lut_print_running_config(os_inode_lut_t *ilut, FILE *fd)
     fprintf(fd, "enable_dentry = %d\n", ((ilut->dentry_table) ? 1 : 0));
     fprintf(fd, "shrink_fraction = %s\n", tbx_stk_pretty_print_double_with_scale(1000, d, pp));
     fprintf(fd, "\n");
-    fprintf(fd, "# Current epoch = %s\n", tbx_stk_pretty_print_int_with_scale(ilut->epoch, pp));
-    fprintf(fd, "# Min epoch = %s\n", tbx_stk_pretty_print_int_with_scale(ilut->min_epoch, pp));
-    fprintf(fd, "# count = %s\n", tbx_stk_pretty_print_int_with_scale(apr_hash_count(ilut->table), pp));
+    fprintf(fd, "# Current epoch = %s\n", tbx_stk_pretty_print_int_with_scale(curr_epoch, pp));
+    fprintf(fd, "# Min epoch = %s\n", tbx_stk_pretty_print_int_with_scale(min_epoch, pp));
+    fprintf(fd, "# count = %s\n", tbx_stk_pretty_print_int_with_scale(count, pp));
     fprintf(fd, "# epoch  count\n");
     for (i=0; i<ilut->n_epoch; i++) {
-        epoch = i + ilut->min_epoch;
+        epoch = i + min_epoch;
         slot = epoch % ilut->n_epoch;
-        fprintf(fd, " %d  %s\n", epoch, tbx_stk_pretty_print_int_with_scale(ilut->epoch_tally[slot], pp));
+        fprintf(fd, " %d  %s\n", epoch, tbx_stk_pretty_print_int_with_scale(tally[slot], pp));
     }
     fprintf(fd, "\n");
 
+    tbx_free(tally);
     return;
 }
