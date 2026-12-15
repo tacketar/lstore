@@ -28,7 +28,7 @@ for n in "${names[@]}"; do
     [ -f "$src" ] || { echo "No $src"; nbad=$((nbad+1)); continue; }
     lfs="-D_FILE_OFFSET_BITS=64"; [[ "$PLAIN" == *" $n "* ]] && lfs=""
     if gcc $CFLAGS $lfs $EXTRA $INC -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 && \
-       gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS -lapr-1 -laprutil-1 -lpthread -lm >> "$HT_OUT/build_$n.out" 2>&1; then
+       gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
         rm -f "$HT_BIN/$n.o"; echo "built $n"
     else
         nbad=$((nbad+1)); echo "FAILED $n:"; grep -E "error|undefined" "$HT_OUT/build_$n.out" | head -5

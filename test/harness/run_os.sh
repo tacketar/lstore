@@ -12,7 +12,16 @@
 #**   inode_race  inode_race: a merge racing the server's own DB updates, made deterministic.  A rename is made at the
 #**             racy moment, with the DB update the server makes for it landing before the merge writes and after.  The
 #**             merge used to remove the renamed directory's entries, store an object with parent 0, or store an
-#**             object's old name over the server's new one
+#**             object's old name over the server's new one.  Then another thread renames or removes an object right
+#**             after a DB read: a LUT refill used to put the old entry back in the LUT, and an exec-modify's ftype
+#**             update used to put back the old name.  Last, every lookup under a directory fails as on a timeout
+#**             while the merge checks an object below it.  The merge used to take that as gone and remove the entry.
+#**             And a merge entry for a removed directory used to leave it in the dir DB.  Then a merge through a
+#**             directory without a system.inode used to store OS_INODE_MISSING as its inode, which the server then gave
+#**             new objects as their record.  FUSE's LUT kept the old parent after another client's same-name move.  A
+#**             failed DB read used to be taken as missing, so the merge removed the entry.  And a DB parent loop used to
+#**             look up as success with 32k entries.  The LUT's epochs, a short record, a failed delete, a too long
+#**             changelog entry
 #**   create    create_test: lio_mkpath_gop() with an id, one level and several, and a create with an exnode given.  Then
 #**             lio_touch -ex and lio_mkdir -ex.  The exnode used to be freed twice, or before it was used
 #**   inode_live  The live server's inode DB.  First system.inode is set to shorter values than it had, which used to
@@ -348,6 +357,16 @@ inode_live() {
     x=9${v:1:18}; ino=8${v:5:10}; ht_lio lio_setattr -as "system.inode=$x" -as "system.inode=$ino" "@:$T/s3" > /dev/null 2>&1
     set_is s3 "$ino" "setting a long then a short inode with no parent, in one request" "$ino${x:${#ino}}"
     ht_lio lio_rm "@:$T/s1" "@:$T/s2" "@:$T/s3" > /dev/null 2>&1
+    #** An inode another object already has is replaced with a new one, or both would share one DB record and the
+    #** set took it over.  Setting an object's own inode again keeps it
+    ht_lio lio_touch "@:$T/s4" "@:$T/s5" > /dev/null 2>&1
+    x=$(iof s4); ht_lio lio_setattr -as "system.inode=$x" "@:$T/s4" > /dev/null 2>&1
+    check "$([ -n "$x" ] && [ "$(iof s4)" = "$x" ] && echo ok)" "setting s4's own inode $x again changed it to $(iof s4)"
+    old=$(iof s5); ht_lio lio_setattr -as "system.inode=$x" "@:$T/s5" > /dev/null 2>&1; ino=$(iof s5)
+    check "$([ -n "$ino" ] && [ "$ino" != "$x" ] && [ "$ino" != "$old" ] && echo ok)" "setting s5 to s4's inode $x gave it $ino, and it should be a new one"
+    set_is s4 "$x" "after s5 was set to s4's inode"
+    set_is s5 "$ino" "s5's new inode, after it was set to s4's"
+    ht_lio lio_rm "@:$T/s4" "@:$T/s5" > /dev/null 2>&1
     "$(dirname "$0")/fuse.sh" start low inode_live > "$W/fuse.out" 2>&1 < /dev/null
     M=$(ht_mnt inode_live)
     mountpoint -q "$M" || { check no "the FUSE mount: $(tail -1 "$W/fuse.out")"; printf "$bad"; echo "RESULT inode live: FAIL"; return; }
