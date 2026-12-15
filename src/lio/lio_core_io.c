@@ -1242,6 +1242,50 @@ void _lio_dec_in_flight_and_unlock(lio_fd_t *fd, int in_flight)
 }
 
 //*************************************************************************
+// _lio_segment_hold - Keeps the data in the segment while it's used without the
+//    fh lock.  It's the same in_flight count a read or write uses.  Returns 1 if the
+//    data's in the segment and is now held there.  Otherwise it's in the metadata
+//    and 0 is returned.  Release a hold with lio_segment_release.
+//
+//    NOTE: The fh lock is held.  A tier change waits for the holds to go, so don't
+//       ask for one on a file you have a hold on.
+//*************************************************************************
+
+static int _lio_segment_hold(lio_file_handle_t *fh)
+{
+    if (fh->data_size != -1) return(0);
+    fh->in_flight++;
+    return(1);
+}
+
+//*************************************************************************
+// lio_segment_hold_tier - Moves the data to the segment if needed and holds it there
+//*************************************************************************
+
+static int lio_segment_hold_tier(lio_fd_t *fd)
+{
+    int err;
+
+    apr_thread_mutex_lock(fd->fh->lock);
+    err = _lio_set_data_tier(fd, fd->fh->lc->small_files_in_metadata_max_size+1);
+    if (err == OP_STATE_SUCCESS) _lio_segment_hold(fd->fh);  //** It's in the segment or we'd have gotten an error
+    apr_thread_mutex_unlock(fd->fh->lock);
+
+    return(err);
+}
+
+//*************************************************************************
+// lio_segment_release - Releases a hold made by _lio_segment_hold
+//*************************************************************************
+
+static void lio_segment_release(lio_fd_t *fd)
+{
+    apr_thread_mutex_lock(fd->fh->lock);
+    segment_lock(fd->fh->seg);
+    _lio_dec_in_flight_and_unlock(fd, 1);
+}
+
+//*************************************************************************
 // lio_tier_check_and_handle - checks if the data tier needs to be adjusted
 //     If so it will do that and also handle the request if the tier
 //     is in the metadata
@@ -1758,7 +1802,18 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     *op->fd = fd;
 
     if ((op->mode & LIO_WRITE_MODE) > 0) {  //** For write mode we check for a few more flags
-        if ((op->mode & LIO_TRUNCATE_MODE) > 0) _lio_open_truncate(fd); //** See if they want the file truncated also
+        if ((op->mode & LIO_TRUNCATE_MODE) > 0) { //** See if they want the file truncated also
+            if (_lio_open_truncate(fd) != OP_STATE_SUCCESS) {  //** It still has the old data so we can't use it
+                apr_thread_mutex_unlock(fh->lock);
+                lio_exnode_exchange_destroy(exp);
+                notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
+                gop_sync_exec(lio_close_gop(fd));  //** This also frees the path
+                *op->fd = NULL;
+                _op_set_status(status, OP_STATE_FAILURE, -EIO);
+                return(status);
+            }
+            fsize = _lio_append_offset(fh);  //** The size from before the truncate would move the emptied file back to the segment
+        }
 
         if ((op->mode & LIO_APPEND_MODE) > 0) { //** Append to the end of the file
             segment_lock(fh->seg);
@@ -2686,11 +2741,11 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
     lio_cp_fn_t *op = (lio_cp_fn_t *)arg;
     gop_op_status_t status = gop_success_status;
     char *buffer;
-    ex_off_t bufsize, len, got, off, len2, max_eof;
+    ex_off_t bufsize, len, got, off;
     lio_file_handle_t *lfh = op->dlfd->fh;
     tbx_tbuf_t tbuf;
     ex_tbx_iovec_t iov;
-    int nfd, localbuf;
+    int nfd, localbuf, held;
     FILE *ffd = op->sffd;
     segment_copy_read_fn_t cp_read;
 
@@ -2713,96 +2768,116 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
     tbx_tbuf_single(&tbuf, bufsize, buffer);
 
     //** See if we have a pipe or a normal file
-    max_eof = -1;
     len = 0;
     if (op->len == -1) {
         nfd = fileno(ffd);
         len = lseek(nfd, 0, SEEK_CUR);  //** Get the current position
         if (len != -1) {
             op->len = lseek(nfd, 0, SEEK_END) - len;
-            max_eof = op->len;
+            if (op->len < 0) op->len = 0;  //** We're past the end so there's nothing to copy
             lseek(nfd, len, SEEK_SET);
         }
     }
 
-    //** Read the initial block to determine where the data goes metadata vs depot
+    //** Read the initial block to determine where the data goes metadata vs depot.  Whenever the data goes in the segment
+    //** it's held there until it's written.  Otherwise a truncate could move what's there to the metadata and empty the
+    //** segment while we're writing to it.
     got = (op->len != -1) ? op->len + op->offset : op->offset;
     if (got > lfh->lc->small_files_in_metadata_max_size) {  //** Goes in the segment
-        if (lio_set_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
+        if (lio_segment_hold_tier(op->dlfd) != OP_STATE_SUCCESS) {
             status = gop_failure_status;
             goto cleanup;
         }
         status = gop_sync_exec_status(segment_put_gop(lfh->lc->tpc_unlimited, lfh->lc->da, op->rw_hints, cp_read, ffd, lfh->seg, op->offset, op->len, bufsize, buffer, op->truncate, 3600));
+        lio_segment_release(op->dlfd);
         goto cleanup;
     }
 
-    //** Let's read the initial block
+    //** Let's read the initial block.  If we know the length we read all of it.  It fits in the buffer since it ends
+    //** before the metadata limit, which the buffer's at least as big as.  Otherwise we read what would fill the metadata
+    //** to see if it all fits, or the whole buffer if nothing goes in the metadata.
     if (op->len == -1) {
-        len = (lfh->lc->small_files_in_metadata_max_size > 0) ? lfh->lc->small_files_in_metadata_max_size-op->offset : op->bufsize;
+        len = (lfh->lc->small_files_in_metadata_max_size > 0) ? lfh->lc->small_files_in_metadata_max_size-op->offset : bufsize;
     } else {
-        len = op->len-op->offset;
+        len = op->len;
     }
 
     got = cp_read(ffd, buffer, len, -1);
-    if ((got != len) || (max_eof == got)) { //** Hit the EOF so we can figure out how big things are
+    if (got < 0) {  //** Read error
+        status = gop_failure_status;
+        goto cleanup;
+    }
+    if ((got != len) || (op->len != -1)) { //** We have all the data, either it's all that was asked for or we hit the EOF
         off = got + op->offset;
+        held = 0;
         if (off <= lfh->lc->small_files_in_metadata_max_size) { //** Fits in the metadata
+            //** The tier is checked and the data stored with the lock held.  Otherwise a write or truncate could move the
+            //** data to the segment, freeing the buffer, or resize it while we copy into it.
+            apr_thread_mutex_lock(lfh->lock);
             if (lfh->data_size != -1) { //** Already in metadata so just update
                 if (off > lfh->max_data_allocated) { //** Need to grow the space
                     _metadata_grow(lfh, off);
                 }
-                lfh->modified = 1;
-                lfh->mtime_is_set = 0;  //** Copying into it changes the modify time
-                memcpy(lfh->data + op->offset, buffer, got);
-                if ((op->offset+got) > lfh->data_size) lfh->data_size = op->offset + got;
-            } else { //** Stored in the segment currently
-                if (op->truncate) {  //** We can truncate so switch tiers and store the data
-                    if (lio_set_data_tier(op->dlfd, off) != OP_STATE_SUCCESS) {
-                        status = gop_failure_status;
-                        goto cleanup;
-                    }
-                    memcpy(lfh->data + op->offset, buffer, got);
-                    if ((op->offset+got) > lfh->data_size) lfh->data_size = op->offset + got;
-                } else { //** Dump it in the segment
-                    iov.offset = op->offset; iov.len = got;
-                    status = gop_sync_exec_status(segment_write(lfh->seg, lfh->lc->da, NULL, 1, &iov, &tbuf, 0, lfh->lc->timeout));
+                if (got > 0) memcpy(lfh->data + op->offset, buffer, got);
+                if (op->truncate || (off > lfh->data_size)) {  //** The copy sets the size if it truncates or grows the file
+                    if (lfh->data_size > off) memset(lfh->data + off, 0, lfh->data_size - off);  //** Keep what's past the end zeroed
+                    lfh->data_size = off;
                 }
+            } else if (op->truncate) {  //** Stored in the segment currently.  We can truncate so switch tiers and store the data
+                if (_lio_set_data_tier(op->dlfd, off) == OP_STATE_SUCCESS) {  //** This leaves no more than off bytes
+                    if (got > 0) memcpy(lfh->data + op->offset, buffer, got);
+                    lfh->data_size = off;
+                } else {
+                    status = gop_failure_status;
+                }
+            } else { //** Dump it in the segment
+                held = _lio_segment_hold(lfh);
             }
+            apr_thread_mutex_unlock(lfh->lock);
         } else { //** To big so dump in segment
-            if (op->truncate) {
-                len2 = off;
+            if (lio_segment_hold_tier(op->dlfd) == OP_STATE_SUCCESS) {
+                held = 1;
             } else {
-                len2 = lio_size_fh(lfh);
-                if (len2 < off) len2 = off;
-            }
-            if (lio_set_data_tier(op->dlfd, len2) != OP_STATE_SUCCESS) {
                 status = gop_failure_status;
-                goto cleanup;
             }
-            iov.offset = op->offset; iov.len = got;
-            status = gop_sync_exec_status(segment_write(lfh->seg, lfh->lc->da, NULL, 1, &iov, &tbuf, 0, lfh->lc->timeout));
+        }
+
+        if (held) {
+            if (got > 0) {
+                iov.offset = op->offset; iov.len = got;
+                status = gop_sync_exec_status(segment_write(lfh->seg, lfh->lc->da, NULL, 1, &iov, &tbuf, 0, lfh->lc->timeout));
+            }
+            if ((status.op_status == OP_STATE_SUCCESS) && (op->truncate)) {  //** Drop anything past the end of what we copied
+                status = gop_sync_exec_status(lio_segment_truncate(lfh->seg, lfh->lc->da, off, lfh->lc->timeout));
+            }
+            lio_segment_release(op->dlfd);
         }
 
         goto cleanup;
     }
 
     //** Force it to be in the segment
-    if (lio_set_data_tier(op->dlfd, lfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
+    if (lio_segment_hold_tier(op->dlfd) != OP_STATE_SUCCESS) {
         status = gop_failure_status;
         goto cleanup;
     }
-    iov.offset = op->offset; iov.len = got;
-    status = gop_sync_exec_status(segment_write(lfh->seg, lfh->lc->da, NULL, 1, &iov, &tbuf, 0, lfh->lc->timeout));
+    if (got > 0) {
+        iov.offset = op->offset; iov.len = got;
+        status = gop_sync_exec_status(segment_write(lfh->seg, lfh->lc->da, NULL, 1, &iov, &tbuf, 0, lfh->lc->timeout));
+    }
     if (status.op_status == OP_STATE_SUCCESS) {
         if (op->len != -1) op->len -= got;
         op->offset += got;
         status = gop_sync_exec_status(segment_put_gop(lfh->lc->tpc_unlimited, lfh->lc->da, op->rw_hints, cp_read, ffd, lfh->seg, op->offset, op->len, bufsize, buffer, op->truncate, 3600));
     }
+    lio_segment_release(op->dlfd);
 
 cleanup:
     stream_drop(op->dlfd);  //** Someone could have loaded the old data
+    apr_thread_mutex_lock(lfh->lock);
     tbx_atomic_set(lfh->modified, 1); //** Flag it as modified so the new exnode gets stored
     lfh->mtime_is_set = 0;  //** Copying into it changes the modify time
+    apr_thread_mutex_unlock(lfh->lock);
 
     //** Clean up
     if (localbuf) {
@@ -2842,17 +2917,28 @@ gop_op_generic_t *lio_cp_local2lio_gop(FILE *sfd, lio_fd_t *dfd, ex_off_t bufsiz
 //       metadata to a local file
 //***********************************************************************
 
-gop_op_status_t metadata_lio2local(lio_cp_fn_t *op, segment_copy_write_fn_t cp_write)
+gop_op_status_t _metadata_lio2local(lio_cp_fn_t *op, segment_copy_write_fn_t cp_write)
 {
     gop_op_status_t status = gop_success_status;
     ex_off_t got;
     lio_file_handle_t *lfh = op->slfd->fh;
     FILE *ffd = op->dffd;
+    char *buffer;
 
+    //** NOTE: The fh lock is held on entry and released here.  The data's copied first since the lock can't be held while
+    //**    writing the local file, and once it's released the buffer can be resized or freed.
     if (op->len == -1) op->len = lfh->data_size - op->offset;
-    if ((op->offset > lfh->data_size) || ((op->offset + op->len) > lfh->data_size)) return(gop_failure_status);
-    got = cp_write(ffd, lfh->data + op->offset, op->len, -1);
+    if ((op->offset > lfh->data_size) || ((op->offset + op->len) > lfh->data_size)) {
+        apr_thread_mutex_unlock(lfh->lock);
+        return(gop_failure_status);
+    }
+    tbx_type_malloc(buffer, char, op->len+1);
+    if (op->len > 0) memcpy(buffer, lfh->data + op->offset, op->len);
+    apr_thread_mutex_unlock(lfh->lock);
+
+    got = cp_write(ffd, buffer, op->len, -1);
     if (got != op->len) status = gop_failure_status;
+    tbx_free(buffer);
     return(status);
 }
 
@@ -2874,7 +2960,9 @@ gop_op_status_t lio_cp_lio2local_fn(void *arg, int id)
 
     if (stream_flush(op->slfd) != OP_STATE_SUCCESS) return(gop_failure_status);  //** We don't go through the stream buffer
 
-    if (lfh->data_size == -1) {   //** Data stored in the segment
+    apr_thread_mutex_lock(lfh->lock);
+    if (_lio_segment_hold(lfh)) {   //** Data stored in the segment.  It's held there until we're done.
+        apr_thread_mutex_unlock(lfh->lock);
         buffer = op->buffer;
         bufsize = (op->bufsize <= 0) ? LIO_COPY_BUFSIZE-1 : op->bufsize-1;
         if (buffer == NULL) { //** Need to make it ourself
@@ -2883,6 +2971,7 @@ gop_op_status_t lio_cp_lio2local_fn(void *arg, int id)
         }
 
         status = gop_sync_exec_status(segment_get_gop(lfh->lc->tpc_unlimited, lfh->lc->da, op->rw_hints, lfh->seg, cp_write, ffd, op->offset, op->len, bufsize, buffer, 3600));
+        lio_segment_release(op->slfd);
 
         //** Clean up
         if (op->buffer == NULL) {
@@ -2890,7 +2979,7 @@ gop_op_status_t lio_cp_lio2local_fn(void *arg, int id)
             TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LIO2LOCAL].finished);
         }
     } else {  //** Stored as metadata
-        status = metadata_lio2local(op, cp_write);
+        status = _metadata_lio2local(op, cp_write);  //** This releases the lock
     }
 
 
@@ -2920,94 +3009,78 @@ gop_op_generic_t *lio_cp_lio2local_gop(lio_fd_t *sfd, FILE *dfd, ex_off_t bufsiz
 }
 
 //***********************************************************************
-// cp_md2seg - Copies the data from between metadata buffers
+// cp_seg2buffer - Reads what's being copied from the source's segment into a buffer.
+//     The data's held in the segment on entry and released here, before the destination's touched.
+//     They could be the same file, and storing the data can change the destination's tier, which waits for the holds to go.
 //***********************************************************************
 
-gop_op_status_t cp_md2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
+static gop_op_status_t cp_seg2buffer(lio_cp_fn_t *op, char *buf)
 {
     lio_file_handle_t *sfh = op->slfd->fh;
-    lio_file_handle_t *dfh = op->dlfd->fh;
-    ex_off_t dfinal, send;
-
-    //**Check that the source range is good
-    send = op->offset + op->len;
-    if (send > sfh->data_size) return(gop_failure_status);
-
-    //** Make sure the destination is in the metadata tier
-    dfinal = (dend > dsize) ? dend : dsize;
-    if (lio_set_data_tier(op->dlfd, dfinal) != OP_STATE_SUCCESS) return(gop_failure_status);
-
-    //** Now do the copy
-    memcpy(dfh->data + op->offset2, sfh->data + op->offset, op->len);
-    if (dend > dfh->data_size) dfh->data_size = dend;
-    tbx_atomic_set(dfh->modified, 1);
-    dfh->mtime_is_set = 0;  //** Copying into it changes the modify time
-
-    return(gop_success_status);
-}
-
-//***********************************************************************
-// cp_md2seg - Copies the data from the metadata to a segment
-//***********************************************************************
-
-gop_op_status_t cp_md2seg(lio_cp_fn_t *op, ex_off_t dsize)
-{
     gop_op_status_t status = gop_success_status;
-    lio_file_handle_t *sfh = op->slfd->fh;
-    lio_file_handle_t *dfh = op->dlfd->fh;
-    ex_off_t send;
     tbx_tbuf_t tbuf;
     ex_tbx_iovec_t iov;
 
-    //**Check that the source range is good
-    send = op->offset + op->len;
-    if (send > sfh->data_size) return(gop_failure_status);
-
-    //** Make sure the destination is in the segment tier
-    if (lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) return(gop_failure_status);
-
-    //** Setup the buffer for the write
-    tbx_tbuf_single(&tbuf, op->len, sfh->data + op->offset);
-    iov.len = op->len; iov.offset = op->offset2;
-
-    //** And dump the data
-    status = gop_sync_exec_status(segment_write(dfh->seg, dfh->lc->da, NULL, 1, &iov, &tbuf, 0, dfh->lc->timeout));
-    if (status.op_status == OP_STATE_SUCCESS) {
-        if (op->truncate == 1) gop_sync_exec(lio_segment_truncate(dfh->seg, dfh->lc->da, dsize, dfh->lc->timeout));  //** Truncate the segment
-        tbx_atomic_set(dfh->modified, 1);
-        dfh->mtime_is_set = 0;  //** Copying into it changes the modify time
+    if ((op->offset + op->len) > lio_size(op->slfd)) {  //** Check that the source range is good
+        status = gop_failure_status;
+    } else if (op->len > 0) {
+        tbx_tbuf_single(&tbuf, op->len, buf);
+        iov.len = op->len; iov.offset = op->offset;
+        status = gop_sync_exec_status(segment_read(sfh->seg, sfh->lc->da, NULL, 1, &iov, &tbuf, 0, sfh->lc->timeout));
     }
+    lio_segment_release(op->slfd);
 
     return(status);
 }
 
 //***********************************************************************
-// cp_seg2md - Copies the data from a segment to metadata
+// cp_put_buffer - Stores the data for a copy that's in a buffer in the destination.  If the destination's data is in the
+//     metadata and it'll still fit, it goes there.  Otherwise it goes in the segment, like a write would.  That's decided
+//     with the lock held, since a write or truncate can move the data or resize the buffer at any time.
 //***********************************************************************
 
-gop_op_status_t cp_seg2md(lio_cp_fn_t *op, ex_off_t dend, ex_off_t dsize)
+static gop_op_status_t cp_put_buffer(lio_cp_fn_t *op, char *buf, ex_off_t dend)
 {
-    gop_op_status_t status = gop_success_status;
-    lio_file_handle_t *sfh = op->slfd->fh;
     lio_file_handle_t *dfh = op->dlfd->fh;
-    ex_off_t dfinal, send;
+    gop_op_status_t status = gop_success_status;
     tbx_tbuf_t tbuf;
     ex_tbx_iovec_t iov;
+    ex_off_t dsize;
 
-    //**Check that the source range is good.  The source is in the segment so its data_size is -1.  Use the segment's size.
-    send = op->offset + op->len;
-    if (send > lio_size(op->slfd)) return(gop_failure_status);
+    apr_thread_mutex_lock(dfh->lock);
+    dsize = ((op->truncate == 1) || (dend > dfh->data_size)) ? dend : dfh->data_size;  //** The size when we're done
+    if ((dfh->data_size != -1) && (dsize < dfh->lc->small_files_in_metadata_max_size)) {  //** It goes in the metadata
+        if (dsize > dfh->max_data_allocated) _metadata_grow(dfh, dsize);
+        if (op->len > 0) memcpy(dfh->data + op->offset2, buf, op->len);
+        if (dfh->data_size > dsize) memset(dfh->data + dsize, 0, dfh->data_size - dsize);  //** Truncated so keep what's past the end zeroed
+        dfh->data_size = dsize;
+        tbx_atomic_set(dfh->modified, 1);
+        dfh->mtime_is_set = 0;  //** Copying into it changes the modify time
+        apr_thread_mutex_unlock(dfh->lock);
+        return(status);
+    }
 
-    //** Make sure the destination is in the metadata tier
-    dfinal = (dend > dsize) ? dend : dsize;
-    if (lio_set_data_tier(op->dlfd, dfinal) != OP_STATE_SUCCESS) return(gop_failure_status);
+    //** It goes in the segment
+    if (_lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {
+        apr_thread_mutex_unlock(dfh->lock);
+        return(gop_failure_status);
+    }
+    _lio_segment_hold(dfh);
+    apr_thread_mutex_unlock(dfh->lock);
 
-    //** Get the data from the segment and dump it in the dest
-    tbx_tbuf_single(&tbuf, op->len, dfh->data + op->offset2);
-    iov.len = op->len; iov.offset = op->offset;
-    status = gop_sync_exec_status(segment_read(sfh->seg, sfh->lc->da, NULL, 1, &iov, &tbuf, 0, sfh->lc->timeout));
-    if (status.op_status == OP_STATE_SUCCESS) { tbx_atomic_set(dfh->modified, 1); dfh->mtime_is_set = 0; }
-    if (dend > dfh->data_size) dfh->data_size = dend;
+    if (op->len > 0) {
+        tbx_tbuf_single(&tbuf, op->len, buf);
+        iov.len = op->len; iov.offset = op->offset2;
+        status = gop_sync_exec_status(segment_write(dfh->seg, dfh->lc->da, NULL, 1, &iov, &tbuf, 0, dfh->lc->timeout));
+    }
+    if ((status.op_status == OP_STATE_SUCCESS) && (op->truncate == 1)) {  //** Truncate the segment
+        //** A depot that couldn't release its space fails the truncate even though the size changed.  That's fine.
+        if ((gop_sync_exec(lio_segment_truncate(dfh->seg, dfh->lc->da, dsize, dfh->lc->timeout)) != OP_STATE_SUCCESS) && (segment_size(dfh->seg) != dsize)) {
+            log_printf(0, "ERROR truncating the destination! fname=%s size=" XOT "\n", op->dlfd->path, dsize);
+            status = gop_failure_status;
+        }
+    }
+    lio_segment_release(op->dlfd);
 
     return(status);
 }
@@ -3022,10 +3095,10 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     gop_op_status_t status;
     lio_file_handle_t *sfh = op->slfd->fh;
     lio_file_handle_t *dfh = op->dlfd->fh;
-    char *buffer;
+    char *buffer, *sbuf;
     ex_off_t bufsize;
     ex_off_t dend, dsize, ssize;
-    int used, dmd;
+    int used, sheld;
     const int sigsize = 10*1024;
     char sig1[sigsize], sig2[sigsize];
 
@@ -3047,23 +3120,45 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     dsize = lio_size(op->dlfd);
     if ((op->truncate == 1) || (dend > dsize)) dsize = dend;
 
-    //** This tells us where the data should reside after the operation completes.  It goes by the destination's
-    //** final size, so a small range copied into a big file leaves the file in the segment.
-    dmd = (dsize < dfh->lc->small_files_in_metadata_max_size) ? 1 : 0;
-    if (sfh->data_size != -1) { //** Source is MD
-        if (dmd) { //** Dest is MD
-            status = cp_md2md(op, dend, dsize);
-        } else {
-            status = cp_md2seg(op, dsize);
-        }
-        goto finished;
-    } else if (dmd) {  //** Source is segment and dest is MD
-        status = cp_seg2md(op, dend, dsize);
+    //** See where the source data is.  If it's in the metadata we copy what's needed, since the buffer can be resized
+    //** or freed once the lock's released.  Otherwise it's held in the segment until we're done with it.
+    sbuf = NULL;
+    apr_thread_mutex_lock(sfh->lock);
+    sheld = _lio_segment_hold(sfh);
+    if ((sheld == 0) && ((op->offset + op->len) <= sfh->data_size)) {
+        tbx_type_malloc(sbuf, char, op->len+1);
+        if (op->len > 0) memcpy(sbuf, sfh->data + op->offset, op->len);
+    }
+    apr_thread_mutex_unlock(sfh->lock);
+    if ((sheld == 0) && (sbuf == NULL)) {  //** The source range is bad
+        status = gop_failure_status;
         goto finished;
     }
 
-    //** If we made it there then both source and dest should be in the segment
-    if (lio_set_data_tier(op->dlfd, dfh->lc->small_files_in_metadata_max_size+1) != OP_STATE_SUCCESS) {  //** Make sure the destintation is in the segment tier
+    //** The destination's final size tells us where its data should go, so a small range copied into a big file leaves
+    //** the file in the segment.  If it's small enough for the metadata the source data is read into a buffer first.  The
+    //** size is just a guide since the destination can change.  cp_put_buffer works out where it goes with the lock held.
+    if ((sheld == 1) && (dsize < dfh->lc->small_files_in_metadata_max_size)) {
+        tbx_type_malloc(sbuf, char, op->len+1);
+        sheld = 0;
+        status = cp_seg2buffer(op, sbuf);  //** This releases the source
+        if (status.op_status != OP_STATE_SUCCESS) {
+            tbx_free(sbuf);
+            goto finished;
+        }
+    }
+
+    if (sbuf) {  //** The data's in a buffer so store it
+        status = cp_put_buffer(op, sbuf, dend);
+        tbx_free(sbuf);
+        goto finished;
+    }
+
+    //** If we made it there then both source and dest should be in the segment.  The source is already held there.
+    //** Holding the destination can move it to the segment, which doesn't wait for the source's hold.  If they're the
+    //** same file the data's already in the segment, so there's nothing to move.
+    if (lio_segment_hold_tier(op->dlfd) != OP_STATE_SUCCESS) {  //** Make sure the destintation is in the segment tier
+        lio_segment_release(op->slfd);
         status = gop_failure_status;
         goto finished;
     }
@@ -3102,6 +3197,8 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
             TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LIO2LIO].finished);
         }
     }
+    lio_segment_release(op->dlfd);
+    lio_segment_release(op->slfd);
 
 finished:
     stream_drop(op->dlfd);  //** Someone could have loaded the old data
@@ -3109,8 +3206,10 @@ finished:
     notify_printf(op->slfd->lc->notify, 1, op->slfd->creds, "COPY_READ: fname=%s fd=" XIDT " STATUS=%s\n", op->slfd->path, op->slfd->id, ((status.op_status == OP_STATE_SUCCESS) ? "SUCCESS" : "FAIL"));
     notify_printf(op->dlfd->lc->notify, 1, op->dlfd->creds, "COPY_WRITE: fname=%s fd=" XIDT " STATUS=%s\n", op->dlfd->path, op->dlfd->id, ((status.op_status == OP_STATE_SUCCESS) ? "SUCCESS" : "FAIL"));
 
+    apr_thread_mutex_lock(dfh->lock);
     tbx_atomic_set(dfh->modified, 1); //** Flag it as modified so the new exnode gets stored
     dfh->mtime_is_set = 0;  //** Copying into it changes the modify time
+    apr_thread_mutex_unlock(dfh->lock);
 
     return(status);
 }
@@ -3533,11 +3632,12 @@ ex_off_t lio_seek(lio_fd_t *fd, ex_off_t offset, int whence)
     case (SEEK_SET) :
         moveto = offset;
         break;
-    case (SEEK_CUR) :
+    case (SEEK_CUR) :  //** The position is read and moved with the lock held so a move made in between isn't lost
         segment_lock(fd->fh->seg);
         moveto = offset + fd->curr_offset;
+        if (moveto >= 0) fd->curr_offset = moveto;
         segment_unlock(fd->fh->seg);
-        break;
+        return((moveto < 0) ? -ERANGE : moveto);
     case (SEEK_END) :  //** Small files are kept in the metadata so the segment can be empty.  lio_size() handles that
         moveto = lio_size(fd) + offset;
         break;
@@ -3750,12 +3850,8 @@ gop_op_status_t lio_truncate_fn(void *arg, int id)
         if (op->which_align) apr_thread_mutex_unlock(fh->lock);
     }
 
-    //** Adjust the file position
-    segment_lock(fh->seg);
+    //** The file position is left alone, like ftruncate() does
     tbx_atomic_set(fh->modified, 1);
-    op->slfd->curr_offset = op->bufsize;
-//    _lio_dec_in_flight_and_unlock(op->slfd);
-    segment_unlock(fh->seg);
 
     return(status);
 }

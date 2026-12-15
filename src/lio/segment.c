@@ -231,11 +231,14 @@ gop_op_status_t lio_segment_copy_gop_func(void *arg, int id)
     //** len, which copies too much and leaves nbytes negative, so the loop reads on past the end of the source.
     nbytes = segment_size(sc->src) - sc->src_offset;
     if ((sc->len != -1) && (sc->len < nbytes)) nbytes = sc->len;
-    if (nbytes < 0) {
-        rlen = bufsize;
-    } else {
-        rlen = (nbytes > bufsize) ? bufsize : nbytes;
-    }
+    if (nbytes < 0) nbytes = 0;  //** The range starts past the end of the source
+    rpos = sc->src_offset;
+    wpos = sc->dest_offset;
+
+    //** With nothing to copy go straight to the truncate.  A 0 byte read or write is an error, and reserving the space
+    //** would be a truncate to dest_offset, which is a real truncate when that's 0.
+    if (nbytes == 0) goto no_data;
+    rlen = (nbytes > bufsize) ? bufsize : nbytes;
 
     //** Go ahead and reserve the space in the destintaion
     dend = sc->dest_offset + nbytes;
@@ -243,8 +246,6 @@ gop_op_status_t lio_segment_copy_gop_func(void *arg, int id)
     gop_sync_exec(lio_segment_truncate(sc->dest, sc->da, -dend, sc->timeout));
 
     //** Read the initial block
-    rpos = sc->src_offset;
-    wpos = sc->dest_offset;
     wlen = 0;
     ex_iovec_single(&rex, rpos, rlen);
     rpos += rlen;
@@ -277,11 +278,7 @@ gop_op_status_t lio_segment_copy_gop_func(void *arg, int id)
         gop_opque_add(q, wgop);
 
         //** Read in the next block
-        if (nbytes < 0) {
-            rlen = bufsize;
-        } else {
-            rlen = (nbytes > bufsize) ? bufsize : nbytes;
-        }
+        rlen = (nbytes > bufsize) ? bufsize : nbytes;
         if (rlen > 0) {
             ex_iovec_single(&rex, rpos, rlen);
             rpos += rlen;
@@ -300,8 +297,13 @@ gop_op_status_t lio_segment_copy_gop_func(void *arg, int id)
 
     gop_opque_free(q, OP_DESTROY);
 
-    if (sc->truncate == 1) {  //** Truncate if wanted
-        gop_sync_exec(lio_segment_truncate(sc->dest, sc->da, wpos, sc->timeout));
+no_data:
+    //** Truncate if wanted.  A depot that couldn't release its space fails the truncate even though the size changed.  That's fine.
+    if (sc->truncate == 1) {
+        if ((gop_sync_exec(lio_segment_truncate(sc->dest, sc->da, wpos, sc->timeout)) != OP_STATE_SUCCESS) && (segment_size(sc->dest) != wpos)) {
+            log_printf(0, "ERROR truncating the destination! dest=" XIDT " size=" XOT "\n", segment_id(sc->dest), wpos);
+            return(gop_failure_status);
+        }
     }
 
     status = gop_success_status;
@@ -591,6 +593,7 @@ gop_op_status_t segment_put_gop_func(void *arg, int id)
         goto finished;
     }
     rlen = got;
+    if (rlen == 0) goto no_data;  //** There's nothing to store.  A 0 byte write is an error so skip straight to the truncate
 
     bufsize = base_len;  //** Everything else uses the base_len
 
@@ -654,8 +657,13 @@ gop_op_status_t segment_put_gop_func(void *arg, int id)
         gop_free(gop, OP_DESTROY);
     } while (rlen > 0);
 
-    if (sc->truncate == 1) {  //** Truncate if wanted
-        gop_sync_exec(lio_segment_truncate(sc->dest, sc->da, wpos, sc->timeout));
+no_data:
+    //** Truncate if wanted.  A depot that couldn't release its space fails the truncate even though the size changed.  That's fine.
+    if (sc->truncate == 1) {
+        if ((gop_sync_exec(lio_segment_truncate(sc->dest, sc->da, wpos, sc->timeout)) != OP_STATE_SUCCESS) && (segment_size(sc->dest) != wpos)) {
+            log_printf(0, "ERROR truncating the destination! dest=" XIDT " size=" XOT "\n", segment_id(sc->dest), wpos);
+            status = gop_failure_status;
+        }
     }
 
 finished:
