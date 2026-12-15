@@ -161,6 +161,11 @@ int ll_inode2path_from_ilut(lio_fuse_t *lfs, ex_id_t inode_target, char *path, i
             log_printf(0, "ERROR: Failed to recurse to root!  inode_target=" XIDT " ndirs=%d\n", inode_target, n_dirs);
             notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "ERROR: ll_inode2path_from_ilut: Failed to recurse to root!  inode_target=" XIDT " ndirs=%d\n", inode_target, n_dirs);
             for (i=0; i<n_dirs; i++) {
+                if (i == 16) {  //** A loop has 32k entries and they just repeat, so stop at the start of the chain
+                    log_printf(0, "ERROR: ilut and %d more entries\n", n_dirs - i);
+                    notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "ERROR: ilut and %d more entries\n", n_dirs - i);
+                    break;
+                }
                 log_printf(0, "ERROR: ilut i=%d inode=" XIDT " de=%s\n", i, inode_table[i], dentry[i]);
                 notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "ERROR: ilut i=%d inode=" XIDT " de=%s\n", i, inode_table[i], dentry[i]);
             }
