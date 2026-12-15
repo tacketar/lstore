@@ -28,6 +28,7 @@ extern "C" {
 
 #include <lio/visibility.h>
 #include <rocksdb/c.h>
+#include <stdint.h>
 #include <apr_pools.h>
 #include <apr_thread_mutex.h>
 
@@ -58,24 +59,28 @@ typedef struct {
     rocksdb_readoptions_t  *ropt;
 } os_inode_shard_t;
 
+typedef struct os_inode_ctx_s os_inode_ctx_t;
+
 typedef struct {  //** LStore Inode DB. Has sharding and inode and directory DB info
     int n_shards;           //** Number of shards
     char *prefix;           //** Directory prefix containing the the Inode DB
     os_inode_shard_t **shard;  //** List of shards
+    os_inode_ctx_t *ctx;    //** Context it's part of.  Its lock and write count go with the LUT refills
 } os_inode_db_t;
 
-typedef struct {  //** LStore Inode DB. Has sharding and inode and directory DB info
+struct os_inode_ctx_s {  //** LStore Inode DB. Has sharding and inode and directory DB info
     char *prefix;        //** Location containing the DBs as subdirectories
     rocksdb_comparator_t *inode_cmp;  //** inode comparison op. Note the modulo sharding is done in the os_inode_db_t structure
     os_inode_db_t *inode;   //** DB containing all Inodes
     os_inode_db_t *dir;     //** DB containing only directory Inodes
     apr_pool_t *mpool;
-    apr_thread_mutex_t *lock;  //** Held for updates so a merge's update can't land between another's check and write
+    apr_thread_mutex_t *lock;  //** Held for updates, which change the DB and LUT together, so nothing lands in between
+    uint64_t n_writes;      //** Count of DB updates.  A LUT refill is only kept if there were none since its DB read
     int watching;           //** A merge entry is being processed so record the inodes os_inode_put/del() change
     int n_changed;          //** Inodes changed since the merge entry started
     int max_changed;
     ex_id_t *changed;
-} os_inode_ctx_t;
+};
 
 typedef struct {  //** Inode dentry structure
     ex_id_t parent_inode;
@@ -94,6 +99,9 @@ typedef struct os_inode_lut_s os_inode_lut_t;
 LIO_API os_inode_ctx_t *os_inode_open_ctx(const char *prefix, int mode, int n_shards);
 LIO_API void os_inode_close_ctx(os_inode_ctx_t *ctx);
 LIO_API int os_inode_compare_shard_count(os_inode_ctx_t *ctx1, os_inode_ctx_t *ctx2);
+//** OS_INODE_MISSING isn't an inode so the puts refuse it and the gets never find it.  The gets and lookups return 0 if
+//** found, 1 if missing, and -1 if a DB read failed, which says nothing about whether it's there.  A lookup whose chain
+//** loops instead of reaching the root returns 1, like a missing entry.
 LIO_API int os_inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry);
 LIO_API int os_inode_put_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry);
 LIO_API int os_inode_get(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t *parent_inode, int *ftype, int *len, char **dentry);
@@ -105,6 +113,7 @@ LIO_API int os_inode_shard_get(os_inode_shard_t *db, ex_id_t inode, ex_id_t *par
 LIO_API int os_inode_db_del(os_inode_db_t *db, ex_id_t inode);
 LIO_API int os_inode_del(os_inode_ctx_t *ctx, ex_id_t inode, int ftype);
 LIO_API int os_inode_del_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, int ftype);
+LIO_API int os_inode_set_ftype(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, int ftype);
 LIO_API int os_inode_lookup_path_db(os_inode_db_t *db, ex_id_t inode_target, ex_id_t *inode, int *ftype, char **dentry, int *n_dirs);
 LIO_API int os_inode_lookup_path_db_wth_lut(os_inode_db_t *db, os_inode_lut_t *ilut, ex_id_t inode_target, ex_id_t *inode, int *ftype, char **dentry, int *n_dirs);
 LIO_API int os_inode_lookup_path(os_inode_ctx_t *ctx, ex_id_t inode_target, ex_id_t *inode, int *ftype, char **dentry, int *n_dirs);
@@ -114,7 +123,8 @@ LIO_API void os_inode_lookup2path(char *path, int n, ex_id_t *inode, char **dent
 //** Updates made by a merge.  The merge checks the namespace and then updates the DB, while the server changes the
 //** namespace and then updates the DB itself.  So a merge's update is skipped for an inode that os_inode_put() or
 //** os_inode_del() changed since os_inode_merge_begin(), since what the merge read may be older.  They return 1 if
-//** the update was skipped and 0 otherwise.  Only one merge at a time per ctx.
+//** the update was skipped and 0 otherwise, and os_inode_merge_del() returns -1 if a delete failed.  Only one merge
+//** at a time per ctx.
 void os_inode_merge_begin(os_inode_ctx_t *ctx);
 void os_inode_merge_end(os_inode_ctx_t *ctx);
 int os_inode_merge_put(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry);
@@ -127,6 +137,8 @@ typedef void (*walk_destroy_fn_t)(void *arg);
 //**   2 if the entry's inode or its parent's is unknown and set to OS_INODE_MISSING, or
 //**   3 if the entry is a directory the walk couldn't open, so its contents are missing.
 typedef int (*walk_next_fn_t)(void *arg, char **fname, ex_id_t *inode, int *ftype, ex_id_t *parent, int *prefix_len, int *len);
+//** walk_info returns 0 if the object is there, 1 if it doesn't exist, and -1 if the lookup failed, which says
+//**   nothing about whether it's there.  It's also -1 if the object has no usable system.inode, since it can't be stored
 typedef int (*walk_object_info_t)(void *arg, char *fname, ex_id_t *inode, int *ftype);
 
 LIO_API extern walk_create_fn_t walk_create;

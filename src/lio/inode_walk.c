@@ -25,6 +25,7 @@
 #include "inode_lut.h"
 #include "inode.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -70,33 +71,48 @@ typedef struct {
 
 //*************************************************************************
 
+//*************************************************************************
+// walk_lio_info - Gets the inode and type of the object.  Returns 0 if it's there,
+//    1 if it doesn't exist, and -1 if the lookup failed, ie a timeout or no access.
+//    Then it says nothing about the object, so it must not be taken as gone.
+//    It's also -1 if the object has no usable system.inode.  The server returns
+//    OS_INODE_MISSING for one without it, and that's not an inode so it can't be stored.
+//*************************************************************************
+
 int walk_lio_info(void *arg, char *fname, ex_id_t *inode, int *ftype)
 {
     char *val[2];
     int v_size[2];
     int err;
+    gop_op_status_t status;
 
 //fprintf(stderr, "walk_lio_info: START fname=%s lio_gc=%p, lio_gc->creds=%p\n", fname, lio_gc, lio_gc->creds);
     err = 0;
     val[0] = val[1] = NULL;
     v_size[0] = v_size[1] = -lio_gc->max_attr;
-    lio_get_multiple_attrs(lio_gc, lio_gc->creds, fname, NULL, _lio_info_keys, (void **)val, v_size, 2, 0);
+    status = gop_sync_exec_status(os_get_multiple_attrs_immediate(lio_gc->os, lio_gc->creds, fname, _lio_info_keys, (void **)val, v_size, 2));
 
 //fprintf(stderr, "walk_lio_info: fname=%s inode=%s ftype=%s\n", fname, val[0], val[1]); fflush(stderr);
 
     if (val[0] != NULL) {
-        sscanf(val[0], XIDT, inode);
+        if ((sscanf(val[0], XIDT, inode) != 1) || (*inode == OS_INODE_MISSING)) {
+            err = -1;   //** It's there but it has no inode
+            *inode = OS_INODE_MISSING;
+        }
     } else {
-        err = 1;
+        err = -1;   //** It's there but we didn't get its inode
         *inode = 0;
     }
 
     if (val[1] != NULL) {
         sscanf(val[1], "%d", ftype);
     } else {
-        err = 1;
+        err = -1;
         *ftype = 0;
     }
+
+    //** Only the server saying it doesn't exist means it's gone
+    if (status.op_status != OP_STATE_SUCCESS) err = (status.error_code == ENOENT) ? 1 : -1;
 
 //fprintf(stderr, "walk_lio_info: fname=%s inode=" XIDT " ftype=%d err=%d\n", fname, *inode, *ftype, err);
 
@@ -609,7 +625,7 @@ int walk_local_info(void *arg, char *fname, ex_id_t *inode, int *ftype)
 
     *ftype = os_local_filetype_stat(fname, &link_stat, &obj_stat);
 //fprintf(stderr, "walk_local_info: fname=%s ftype=%d lino=" XIDT " oino=" XIDT "\n", fname, *ftype, link_stat.st_ino, obj_stat.st_ino);
-    if (*ftype == 0) return(1);
+    if (*ftype == 0) return(((errno == ENOENT) || (errno == ENOTDIR)) ? 1 : -1);  //** Same as walk_lio_info().  Only missing is gone
     if ((*ftype & OS_OBJECT_SYMLINK_FLAG) == 0) {
         *inode = obj_stat.st_ino;  //** This is the stat for the fname be it a symlink or a normal object
     } else {
@@ -652,11 +668,12 @@ void os_inode_walk_setup(int is_lio)
 //    and if it was removed they are orphans, which are removed when their own
 //    entries are checked.  A rename the server makes while the merge looks also
 //    shows up as a break, and the server only updates the renamed entry.
+//    If a lookup fails nothing more is removed and -1 is returned, otherwise 0.
 //*************************************************************************
 
-void repair_inode2path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, int use_dir, ex_id_t *inode, int *ft, char **de, int n_dirs, FILE *fdout)
+int repair_inode2path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, int use_dir, ex_id_t *inode, int *ft, char **de, int n_dirs, FILE *fdout)
 {
-    int i, offset, len, ftype;
+    int i, offset, len, ftype, err;
     ex_id_t ino;
     os_inode_db_t *db;
     char fname[OS_PATH_MAX];
@@ -666,6 +683,10 @@ void repair_inode2path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, int use_dir, e
     offset = 0;
     for (i=n_dirs-1; i>=0; i--) {
         len = strlen(de[i]);
+        if ((offset + len + 2) > OS_PATH_MAX) {  //** Longer than any real path so the chain is bogus.  Leave it alone
+            fprintf(fdout, "repair_inode2path: SKIPPING inode=" XIDT " de=%s The path is too long\n", inode[i], de[i]);
+            return(-1);
+        }
         if (i<(n_dirs-2)) {
             fname[offset] = '/';
             offset++;
@@ -673,24 +694,33 @@ void repair_inode2path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, int use_dir, e
         strcpy(fname + offset, de[i]);
         offset += len;
 
-        if (walk_info(walk_arg, fname, &ino, &ftype) != 0) {  //** Stat failed:(
-            if (os_inode_merge_del(ctx, ilut, db, inode[i], 0) == 0) {
+        err = walk_info(walk_arg, fname, &ino, &ftype);
+        if (err < 0) {  //** We can't tell if it's there so leave it alone
+            fprintf(fdout, "repair_inode2path: SKIPPING inode=" XIDT " de=%s The lookup of %s failed or it has no system.inode\n", inode[i], de[i], fname);
+            return(-1);
+        } else if (err != 0) {  //** It's gone
+            err = os_inode_merge_del(ctx, ilut, db, inode[i], 0);
+            if (err == 0) {
                 fprintf(fdout, "repair_inode2path: A. REMOVING inode=" XIDT " de=%s\n", inode[i], de[i]);
-            } else {
+            } else if (err > 0) {
                 fprintf(fdout, "repair_inode2path: SKIPPING inode=" XIDT " de=%s It was changed during the merge\n", inode[i], de[i]);
+            } else {  //** The DB still has it, so leave the rest alone too
+                fprintf(fdout, "repair_inode2path: ERROR removing inode=" XIDT " de=%s The delete failed\n", inode[i], de[i]);
+                return(-1);
             }
             break;
         }
     }
 
-    return;
+    return(0);
 }
 
 //*************************************************************************
 //  repair_path2inode - Takes an OS path that exists and makes sure all the
 //      inode and dir entries exist and are correct.  If something on the path
 //      is gone when it's walked, the path changed after it was checked, so
-//      nothing is stored and 1 is returned.  Otherwise 0 is returned.
+//      nothing is stored and 1 is returned.  If a lookup fails nothing is
+//      stored either and -1 is returned.  Otherwise 0 is returned.
 //*************************************************************************
 
 int repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, int ftype, FILE *fdout)
@@ -718,12 +748,16 @@ int repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, int
     }
 
     if (err != 0) {  //** Something on the path is gone.  What was read can't be trusted, and storing a partial path would make its top entry the root
-        fprintf(fdout, "repair_path2inode: SKIPPING path=%s It changed during the merge.  %s is gone\n", path, (old) ? old : path);
+        if (err < 0) {
+            fprintf(fdout, "repair_path2inode: SKIPPING path=%s The lookup of %s failed or it has no system.inode\n", path, (old) ? old : path);
+        } else {
+            fprintf(fdout, "repair_path2inode: SKIPPING path=%s It changed during the merge.  %s is gone\n", path, (old) ? old : path);
+        }
         for (n_dir=0; n_dir<i; n_dir++) tbx_free(de[n_dir]);
         if (base) tbx_free(base);
         if (dir) tbx_free(dir);
         if (old) tbx_free(old);
-        return(1);
+        return((err < 0) ? -1 : 1);
     }
 
     if (dir) tbx_free(dir);
@@ -752,12 +786,13 @@ int repair_path2inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, int
 //*************************************************************************
 // inode_fsck_path - Checks and makes any corrections needed to find the fname
 //    in the inode DB's.  If the path doesn't resolve then 1 is returned
-//    otherwise 0 and the inode of the path object is returned
+//    otherwise 0 and the inode of the path object is returned.  If a lookup
+//    fails -1 is returned and the rest of the checks are skipped.
 //*************************************************************************
 
 static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path, ex_id_t *path_inode, FILE *fdout)
 {
-    int ftype, n, start, ftype2, len, i, changed;
+    int ftype, n, start, ftype2, len, i, changed, err;
     int ft[OS_PATH_MAX];
     ex_id_t inode[OS_PATH_MAX];
     ex_id_t parent_inode, pino;
@@ -769,7 +804,13 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
     changed = 0;
 
     //** See if the path exists
-    if (walk_info(walk_arg, path, path_inode, &ftype) != 0) return(1);
+    err = walk_info(walk_arg, path, path_inode, &ftype);
+    if (err < 0) {
+        fprintf(fdout, "inode_fsck_path: SKIPPING path=%s The lookup failed or it has no system.inode\n", path);
+        return(-1);
+    } else if (err != 0) {
+        return(1);
+    }
 
 //fprintf(stderr, "inode_fsck_path: after walk_info path=%s inode=" XIDT " ftype=%d\n", path, *path_inode, ftype); fflush(stderr);
     n = 0;
@@ -779,16 +820,24 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
     //** Check the inode 1st since it will have the terminal if it's a file
 //fprintf(stderr, "inode_fsck_path: AAAAAAA\n");
 
-    if (os_inode_lookup_path_db(ctx->inode, *path_inode, inode, ft, de, &n) == 0) {
+    err = os_inode_lookup_path_db(ctx->inode, *path_inode, inode, ft, de, &n);
+    if (err < 0) {  //** A DB read failed so we can't tell what's there
+        fprintf(fdout, "inode_fsck_path: SKIPPING path=%s Reading the inode DB failed\n", path);
+        return(-1);
+    } else if (err == 0) {
 //fprintf(stderr, "inode_fsck_path: BBBBB\n");
         os_inode_lookup2path(fname, n, inode, de);
 //fprintf(stderr, "inode_fsck_path: strcmp path=%s fname=%s ftype=%d ft[0]=%d\n", path, fname, ftype, ft[0]);
         if (strcmp(fname, path) != 0) { //** Path mismatch
             //** Remove the stale entries 1st.  That goes by inode, and the path can still use some of the same inodes,
             //** ie the object itself or the directories above it if it was moved.  Removing them 2nd would undo the repair.
-            repair_inode2path(ctx, ilut, 0, inode, ft, de, n, fdout);  //** Remove orphans
-            if (repair_path2inode(ctx, ilut, path, ftype, fdout) != 0) {   //** And add the missing entries
-                changed = 1;  //** The path changed while we were looking so it's no longer the object's
+            if (repair_inode2path(ctx, ilut, 0, inode, ft, de, n, fdout) < 0) {  //** Remove orphans
+                changed = -1;  //** A lookup failed so leave the rest alone
+                goto finished;
+            }
+            err = repair_path2inode(ctx, ilut, path, ftype, fdout);   //** And add the missing entries
+            if (err != 0) {
+                changed = err;  //** The path changed while we were looking so it's no longer the object's, or a lookup failed
                 goto finished;
             }
         } else if (ftype != ft[0]) { //** ftype mismatch
@@ -800,8 +849,9 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
             }
         }
     } else {  //** We failed the inode lookup but we know the path exists so add it
-        if (repair_path2inode(ctx, ilut, path, ftype, fdout) != 0) {   //** This will add missing entries
-            changed = 1;  //** n is 0 so nothing to clean up
+        err = repair_path2inode(ctx, ilut, path, ftype, fdout);   //** This will add missing entries
+        if (err != 0) {
+            changed = err;  //** n is 0 so nothing to clean up
             goto finished;
         }
 
@@ -842,8 +892,12 @@ static int inode_fsck_path(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *path
         n = n + start;  //** Adjust the number of entries
         os_inode_lookup2path(fname, n, inode, de);
         if (strcmp(fname, path) != 0) { //** Mismatch which needs to be corrected.  Same order as above
-            repair_inode2path(ctx, ilut, 1, inode, ft, de, n, fdout);
-            if (repair_path2inode(ctx, ilut, path, ftype, fdout) != 0) changed = 1;
+            if (repair_inode2path(ctx, ilut, 1, inode, ft, de, n, fdout) < 0) {
+                changed = -1;
+            } else {
+                err = repair_path2inode(ctx, ilut, path, ftype, fdout);
+                if (err != 0) changed = err;
+            }
         }
     } else {
         n = start;
@@ -865,7 +919,7 @@ finished:
 
 static int inode_fsck_inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t changelog_inode, int ftype, FILE *fdout)
 {
-    int n, ftype2, len, i;
+    int n, ftype2, len, i, err, path_ftype;
     int ft[OS_PATH_MAX];
     ex_id_t inode[OS_PATH_MAX];
     ex_id_t parent_inode, path_inode;
@@ -874,25 +928,38 @@ static int inode_fsck_inode(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t c
     char fname[OS_PATH_MAX];
 
     //** See if we have an entry
-    if (os_inode_get(ctx, changelog_inode, &parent_inode, &ftype2, &len, &dentry) != 0) {
-        goto check_dir;
-    }
+    err = os_inode_get(ctx, changelog_inode, &parent_inode, &ftype2, &len, &dentry);
+    if (err < 0) goto read_failed;
+    if (err != 0) goto check_dir;
 
     //** We have an entry so convert it to a path just using the inode DB
-    if (os_inode_lookup_path_db(ctx->inode, changelog_inode, inode, ft, de, &n) != 0) {
-        os_inode_merge_del(ctx, ilut, NULL, changelog_inode, ftype);  //** It failed so remove it unless the server just changed it
+    err = os_inode_lookup_path_db(ctx->inode, changelog_inode, inode, ft, de, &n);
+    if (err < 0) {
+        if (dentry) tbx_free(dentry);
+        goto read_failed;
+    } else if (err != 0) {
+        if (os_inode_merge_del(ctx, ilut, NULL, changelog_inode, ftype) < 0) {  //** It doesn't reach the root so remove it unless the server just changed it
+            fprintf(fdout, "inode_fsck_inode: ERROR removing inode=" XIDT " The delete failed\n", changelog_inode);
+        }
         goto check_dir;
     }
 
     //** See if the object exists
     os_inode_lookup2path(fname, n, inode, de);
-    if (walk_info(walk_arg, fname, &path_inode, &ftype) != 0) { //** It's broken
-        repair_inode2path(ctx, ilut, 0, inode, ft, de, n, fdout);  //** And remove orphans
+    err = walk_info(walk_arg, fname, &path_inode, &path_ftype);  //** Not ftype.  That's for the dir DB check below and a missing object sets it to 0
+    if (err < 0) {  //** We can't tell so leave it and the dir DB alone
+        fprintf(fdout, "inode_fsck_inode: SKIPPING inode=" XIDT " path=%s The lookup failed or it has no system.inode\n", changelog_inode, fname);
+    } else if (err != 0) { //** It's broken
+        if (repair_inode2path(ctx, ilut, 0, inode, ft, de, n, fdout) < 0) err = -1;  //** And remove orphans
     }
 
     //** Clean up the old dentry strings
     for (i=0; i<n; i++) {
         if (de[i]) tbx_free(de[i]);
+    }
+    if (err < 0) {
+        if (dentry) tbx_free(dentry);
+        return(-1);
     }
 
 check_dir:
@@ -904,20 +971,28 @@ check_dir:
     if (!OS_INODE_IS_DIR(ftype)) return(0);
 
     //** See if we have an entry.  Only whether it's there matters
-    if (os_inode_db_get(ctx->dir, changelog_inode, &parent_inode, &ftype2, &len, &dentry) != 0) {
-        return(0);
-    }
+    err = os_inode_db_get(ctx->dir, changelog_inode, &parent_inode, &ftype2, &len, &dentry);
     if (dentry) tbx_free(dentry);
+    if (err < 0) goto read_failed;
+    if (err != 0) return(0);
 
     //** We have an entry so convert it to a path just using the dir DB
-    if (os_inode_lookup_path_db(ctx->dir, changelog_inode, inode, ft, de, &n) != 0) {
-        os_inode_merge_del(ctx, ilut, NULL, changelog_inode, ftype);  //** It failed so remove it unless the server just changed it
+    err = os_inode_lookup_path_db(ctx->dir, changelog_inode, inode, ft, de, &n);
+    if (err < 0) {
+        goto read_failed;
+    } else if (err != 0) {
+        if (os_inode_merge_del(ctx, ilut, NULL, changelog_inode, ftype) < 0) {  //** It doesn't reach the root so remove it unless the server just changed it
+            fprintf(fdout, "inode_fsck_inode: ERROR removing inode=" XIDT " from the dir DB The delete failed\n", changelog_inode);
+        }
         return(0);
     }
 
     //** See if the object exists
     os_inode_lookup2path(fname, n, inode, de);
-    if (walk_info(walk_arg, fname, &path_inode, &ftype) != 0) { //** It's broken
+    err = walk_info(walk_arg, fname, &path_inode, &path_ftype);
+    if (err < 0) {  //** We can't tell so leave it alone
+        fprintf(fdout, "inode_fsck_inode: SKIPPING inode=" XIDT " path=%s The lookup failed or it has no system.inode\n", changelog_inode, fname);
+    } else if (err != 0) { //** It's broken
         repair_inode2path(ctx, ilut, 1, inode, ft, de, n, fdout);  //** And remove orphans
     }
 
@@ -927,19 +1002,27 @@ check_dir:
     }
 
     return(0);
+
+read_failed:  //** A DB read failed so we can't tell what's right.  Leave it alone
+    fprintf(fdout, "inode_fsck_inode: SKIPPING inode=" XIDT " Reading the DB failed\n", changelog_inode);
+    return(-1);
 }
 
 //*************************************************************************
 // parse_inode_entry - Parses the changelog entry
-//   fname and msg are preallocated buffers which upon return contains the
-//   changelog msg and the fname.
-//   If no errors are encountered 0 is returned otherwise 1.
+//   fname and msg are preallocated buffers of OS_PATH_MAX which upon return contain the
+//   changelog msg and the fname.  A longer entry is malformed, since it wouldn't fit.
+//   If no errors are encountered 0 is returned otherwise 1, or 2 if it's malformed.
 //*************************************************************************
 
 int parse_inode_entry(FILE *fd, char *entry, char *msg, ex_id_t *inode, int *ftype, char *fname)
 {
     int n;
     msg[0] = fname[0] = '\0';
+    if (strlen(entry) >= OS_PATH_MAX) {  //** Then no field can overflow msg or fname
+        fprintf(fd, "MALFORMED-ENTRY: Longer than %d bytes\n", OS_PATH_MAX-1);
+        return(2);
+    }
     n = sscanf(entry, "%s " XIDT " %d %[^\n]s\n", msg, inode, ftype, fname);
     if (strcmp(msg, "ERROR-LUT") == 0) {         //** These we skip
         fprintf(fd, "SKIPPING: %s\n", msg);
@@ -961,7 +1044,7 @@ static void _process_entry(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *entr
 {
     char msg[OS_PATH_MAX], fname[OS_PATH_MAX];
     ex_id_t inode, path_inode;
-    int ftype;
+    int ftype, err;
 
     //** Parse entry
     if (parse_inode_entry(fdout, entry, msg, &inode, &ftype, fname) != 0) return;
@@ -971,10 +1054,13 @@ static void _process_entry(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *entr
         fprintf(fdout, "process_entry: %s " XIDT " %s\n", OS_MSG_NO_INODE, inode, fname);
     }
     if (strcmp(msg, OS_MSG_DELETE_INODE) == 0) {
-        if (os_inode_merge_del(ctx, ilut, NULL, inode, 0) == 0) {
+        err = os_inode_merge_del(ctx, ilut, NULL, inode, 0);
+        if (err == 0) {
             fprintf(fdout, "process_entry: %s " XIDT "\n", OS_MSG_DELETE_INODE, inode);
-        } else {
+        } else if (err > 0) {
             fprintf(fdout, "process_entry: SKIPPING %s " XIDT " It was changed during the merge\n", OS_MSG_DELETE_INODE, inode);
+        } else {
+            fprintf(fdout, "process_entry: ERROR %s " XIDT " The delete failed\n", OS_MSG_DELETE_INODE, inode);
         }
         return;
     }
@@ -982,15 +1068,9 @@ static void _process_entry(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, char *entr
 //fprintf(stderr, "process_entry: before fsck_path fname=%s inode=" XIDT " ftype=%d\n", fname, inode, ftype); fflush(stderr);
 
     //** Check the fname is good
-    if (inode_fsck_path(ctx, ilut, fname, &path_inode, fdout) == 0) {
-//        if (path_inode == inode) return;  //*If the path and entry inode are the same then nothing left
-//FIXME or KEEPME???
-if (path_inode == inode) {
-    fprintf(stderr, "process_entry: END A fname=%s inode=" XIDT " ftype=%d\n", fname, inode, ftype); fflush(stderr);
-    return;
-}
-
-    }
+    err = inode_fsck_path(ctx, ilut, fname, &path_inode, fdout);
+    if (err < 0) return;  //** A lookup failed so we can't tell what's right.  Nothing more is changed for the entry
+    if ((err == 0) && (path_inode == inode)) return;  //** The path is the entry's object and it checked out, so nothing's left
 
 //fprintf(stderr, "process_entry: before fsck_inode fname=%s inode=" XIDT " ftype=%d\n", fname, inode, ftype); fflush(stderr);
     inode_fsck_inode(ctx, ilut, inode, ftype, fdout);

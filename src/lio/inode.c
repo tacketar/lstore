@@ -352,6 +352,9 @@ os_inode_ctx_t *os_inode_open_ctx(const char *prefix, int mode, int n_shards)
         return(NULL);
     }
 
+    ctx->inode->ctx = ctx;
+    ctx->dir->ctx = ctx;
+
     return(ctx);
 }
 
@@ -519,10 +522,25 @@ static int _inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, 
 
 int os_inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry)
 {
+    return(os_inode_put_with_lut(ctx, NULL, inode, parent_inode, ftype, len, dentry));
+}
+
+//****************************************************************************
+// os_inode_put_with_lut - Same as os_inode_put but also updates the LUT.
+//    Both are changed under the lock so no other update can land between them.
+//****************************************************************************
+
+int os_inode_put_with_lut(os_inode_ctx_t *ctx,  os_inode_lut_t *ilut, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry)
+{
     int err;
+
+    //** OS_INODE_MISSING marks an object without a system.inode.  It's not an inode, and a record for it would be shared by all of them
+    if (inode == OS_INODE_MISSING) return(1);
 
     apr_thread_mutex_lock(ctx->lock);
     err = _inode_put(ctx, inode, parent_inode, ftype, len, dentry);
+    ctx->n_writes++;
+    if (ilut) os_inode_lut_put(ilut, 1, inode, parent_inode, ftype, len, dentry);
     _changed_add(ctx, inode);
     apr_thread_mutex_unlock(ctx->lock);
 
@@ -530,14 +548,33 @@ int os_inode_put(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t parent_inode, int f
 }
 
 //****************************************************************************
-// os_inode_put_with_lut - Same as os_inode_put but also updates the LUT
+// os_inode_set_ftype - Changes just the ftype of an existing record, keeping its
+//    parent and dentry.  The read and write are done under the lock so an update
+//    landing in between isn't undone.  Returns 1 if the inode isn't in the DB and -1
+//    if the read failed.  Then nothing is changed.  It's also 1 if a write failed.
+//    The dir DB follows if the ftype changes to or from a directory.
 //****************************************************************************
 
-int os_inode_put_with_lut(os_inode_ctx_t *ctx,  os_inode_lut_t *ilut, ex_id_t inode, ex_id_t parent_inode, int ftype, int len, const char *dentry)
+int os_inode_set_ftype(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, int ftype)
 {
-    os_inode_put(ctx, inode, parent_inode, ftype, len, dentry);
-    os_inode_lut_put(ilut, 1, inode, parent_inode, ftype, len, dentry);
-    return(0);
+    ex_id_t parent;
+    int err, ft, len;
+    char *dentry;
+
+    apr_thread_mutex_lock(ctx->lock);
+    dentry = NULL;
+    err = os_inode_get(ctx, inode, &parent, &ft, &len, &dentry);
+    if (err == 0) {
+        err = _inode_put(ctx, inode, parent, ftype, len, dentry);
+        if (OS_INODE_IS_DIR(ft) && !OS_INODE_IS_DIR(ftype)) err |= os_inode_db_del(ctx->dir, inode);  //** The put only adds directories
+        ctx->n_writes++;
+        if (ilut) os_inode_lut_put(ilut, 1, inode, parent, ftype, len, dentry);
+        _changed_add(ctx, inode);
+    }
+    apr_thread_mutex_unlock(ctx->lock);
+
+    if (dentry) tbx_free(dentry);
+    return(err);
 }
 
 //****************************************************************************
@@ -552,13 +589,27 @@ int os_inode_shard_get(os_inode_shard_t *s, ex_id_t inode, ex_id_t *parent_inode
     char *buf;
 
     nbytes = 0;
-    *dentry = NULL;
+    if (dentry) *dentry = NULL;
     *parent_inode = OS_INODE_MISSING;
+    if (inode == OS_INODE_MISSING) return(1);  //** Not an inode so never found.  Older code could store one, and it's ignored
+
     buf = (char *)rocksdb_get(s->db, s->ropt, (const char *)&inode, sizeof(ex_id_t), &nbytes, &errstr);
+    if (errstr != NULL) {  //** The read failed, which says nothing about whether it's there
+        log_printf(0, "ERROR: Reading inode=" XIDT " err=%s\n", inode, errstr);
+        free(errstr);
+        if (buf) free(buf);
+        return(-1);
+    }
     if (nbytes == 0) {
         return(1);
     }
     r = (os_inode_rec_t *)buf;
+    if ((nbytes < sizeof(os_inode_rec_t) + 1) || (r->dentry.len < 0) || (sizeof(os_inode_rec_t) + r->dentry.len + 1 > nbytes) ||
+        (r->dentry.dentry[r->dentry.len] != '\0')) {  //** Too short for what it says it holds, so it's unusable.  A put replaces it.
+        log_printf(0, "ERROR: Corrupt record inode=" XIDT " nbytes=%zu\n", inode, nbytes);
+        free(buf);
+        return(1);
+    }
     *ftype = r->ftype;
     *parent_inode = r->dentry.parent_inode;
     *len = r->dentry.len;
@@ -578,7 +629,8 @@ int os_inode_shard_get(os_inode_shard_t *s, ex_id_t inode, ex_id_t *parent_inode
 //            IF dentry == NULL then no dentry is returned.
 //
 //  Return values
-//    If the inode is found 0 is returned otherwise 1 is returned if missing
+//    If the inode is found 0 is returned, 1 if it's missing, and -1 if the read failed.
+//    OS_INODE_MISSING is never found.
 //****************************************************************************
 
 int os_inode_db_get(os_inode_db_t *db, ex_id_t inode, ex_id_t *parent_inode, int *ftype, int *len, char **dentry)
@@ -595,14 +647,36 @@ int os_inode_db_get(os_inode_db_t *db, ex_id_t inode, ex_id_t *parent_inode, int
 
 int os_inode_db_get_with_lut(os_inode_db_t *db, os_inode_lut_t *ilut, ex_id_t inode, ex_id_t *parent_inode, int *ftype, int *len, char **dentry)
 {
+    os_inode_ctx_t *ctx = db->ctx;
+    uint64_t n_writes = 0;
     int err;
+    char *de_local = NULL;
+
+    if (dentry == NULL) dentry = &de_local;  //** The LUT refill below needs the name even if the caller doesn't
 
     if (os_inode_lut_get(ilut, 1, inode, parent_inode, ftype, len, dentry) != 0) {
+        //** An update can land between our DB read and the LUT refill.  It changes the LUT before
+        //** we do so our older copy would replace it.  So only refill if there were no updates since the read.
+        if (ctx) {
+            apr_thread_mutex_lock(ctx->lock);
+            n_writes = ctx->n_writes;
+            apr_thread_mutex_unlock(ctx->lock);
+        }
+
         err = os_inode_db_get(db, inode, parent_inode, ftype, len, dentry);
-        if (err != 0) return(1);  //** If not found kick out
-        os_inode_lut_put(ilut, 1, inode, *parent_inode, *ftype, *len, *dentry); //** Got it from DD so add it to the LUT
+        if (err != 0) return(err);  //** If not found, or the read failed, kick out
+
+        //** Got it from DB so add it to the LUT
+        if (ctx) {
+            apr_thread_mutex_lock(ctx->lock);
+            if (n_writes == ctx->n_writes) os_inode_lut_put(ilut, 1, inode, *parent_inode, *ftype, *len, *dentry);
+            apr_thread_mutex_unlock(ctx->lock);
+        } else {
+            os_inode_lut_put(ilut, 1, inode, *parent_inode, *ftype, *len, *dentry);
+        }
     }
 
+    if (de_local) tbx_free(de_local);
     return(0);
 }
 
@@ -621,15 +695,7 @@ int os_inode_get(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t *parent_inode, int 
 
 int os_inode_get_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, ex_id_t *parent_inode, int *ftype, int *len, char **dentry)
 {
-    int err;
-
-    if (os_inode_lut_get(ilut, 1, inode, parent_inode, ftype, len, dentry) != 0) {
-        err = os_inode_get(ctx, inode, parent_inode, ftype, len, dentry);
-        if (err != 0) return(1);  //** If not found kick out
-        os_inode_lut_put(ilut, 1, inode, *parent_inode, *ftype, *len, *dentry); //** Got it from DD so add it to the LUT
-    }
-
-    return(0);
+    return(os_inode_db_get_with_lut(ctx->inode, ilut, inode, parent_inode, ftype, len, dentry));
 }
 
 
@@ -647,7 +713,7 @@ int os_inode_dir_get(os_inode_ctx_t *ctx, ex_id_t inode, ex_id_t *parent_inode, 
 //   inode - Inode to remove
 //
 // Return value
-//   On success 0 is returned otherwise 1 is returned if missing
+//   On success 0 is returned and 1 if the delete failed.  A missing inode isn't an error.
 //****************************************************************************
 
 int os_inode_db_del(os_inode_db_t *db, ex_id_t inode)
@@ -660,7 +726,11 @@ int os_inode_db_del(os_inode_db_t *db, ex_id_t inode)
     n = inode % db->n_shards;
     s = db->shard[n];
     rocksdb_delete(s->db, s->wopt, (const char *)&inode, sizeof(ex_id_t), &errstr);
-    if (errstr) free(errstr);
+    if (errstr) {
+        log_printf(0, "ERROR: Deleting inode=" XIDT " prefix=%s shard=%d err=%s\n", inode, db->prefix, n, errstr);
+        free(errstr);
+        return(1);
+    }
 
     return(0);
 }
@@ -671,37 +741,39 @@ int os_inode_db_del(os_inode_db_t *db, ex_id_t inode)
 //   ftype - inode type if known and 0 otherwise.
 //
 // Return value
-//   On success 0 is returned otherwise 1 is returned if missing
+//   On success 0 is returned and 1 if a delete failed.  A missing inode isn't an error.
 //****************************************************************************
 
 int os_inode_del(os_inode_ctx_t *ctx, ex_id_t inode, int ftype)
 {
-    apr_thread_mutex_lock(ctx->lock);
-
-    //** Remove it from the inode DB
-    os_inode_db_del(ctx->inode, inode);
-
-    //** See if we also need to delete from the dir DB
-    if ((ftype == 0) || OS_INODE_IS_DIR(ftype)) { //** Unknown type of a dir so purge from the dir DB
-        os_inode_db_del(ctx->dir, inode);
-    }
-
-    _changed_add(ctx, inode);
-    apr_thread_mutex_unlock(ctx->lock);
-
-    return(0);
+    return(os_inode_del_with_lut(ctx, NULL, inode, ftype));
 }
 
 //****************************************************************************
-// os_inode_del_with_lut - Same as os_inode_del but with a LUT in front of it
+// os_inode_del_with_lut - Same as os_inode_del but with a LUT in front of it.
+//    Both are changed under the lock so no other update can land between them.
 //****************************************************************************
 
 int os_inode_del_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode, int ftype)
 {
-    os_inode_lut_del(ilut, 1, inode);
-    os_inode_del(ctx, inode, ftype);
+    int err;
 
-    return(0);
+    apr_thread_mutex_lock(ctx->lock);
+
+    //** Remove it from the inode DB
+    err = os_inode_db_del(ctx->inode, inode);
+
+    //** See if we also need to delete from the dir DB
+    if ((ftype == 0) || OS_INODE_IS_DIR(ftype)) { //** Unknown type of a dir so purge from the dir DB
+        err |= os_inode_db_del(ctx->dir, inode);
+    }
+    ctx->n_writes++;
+
+    if (ilut) os_inode_lut_del(ilut, 1, inode);  //** Even if the delete failed.  The DB is what's used to refill it
+    _changed_add(ctx, inode);
+    apr_thread_mutex_unlock(ctx->lock);
+
+    return(err);
 }
 
 //****************************************************************************
@@ -739,10 +811,13 @@ int os_inode_merge_put(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode,
 {
     int skip;
 
+    if (inode == OS_INODE_MISSING) return(1);  //** Never stored.  See os_inode_put_with_lut()
+
     apr_thread_mutex_lock(ctx->lock);
     skip = _changed(ctx, inode);
     if (skip == 0) {
         _inode_put(ctx, inode, parent_inode, ftype, len, dentry);
+        ctx->n_writes++;
         if (ilut) os_inode_lut_put(ilut, 1, inode, parent_inode, ftype, len, dentry);
     }
     apr_thread_mutex_unlock(ctx->lock);
@@ -755,22 +830,25 @@ int os_inode_merge_put(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode,
 //    the merge entry started.  Then 1 is returned and the record is left alone.
 //    If db is given it's only removed from it.  Otherwise it's removed from the
 //    inode DB and also the dir DB unless ftype says it isn't a directory.
+//    If a delete failed -1 is returned, and otherwise 0.
 //****************************************************************************
 
 int os_inode_merge_del(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, os_inode_db_t *db, ex_id_t inode, int ftype)
 {
-    int skip;
+    int skip, err;
 
     apr_thread_mutex_lock(ctx->lock);
     skip = _changed(ctx, inode);
     if (skip == 0) {
         if (db) {
-            os_inode_db_del(db, inode);
+            err = os_inode_db_del(db, inode);
         } else {
-            os_inode_db_del(ctx->inode, inode);
-            if ((ftype == 0) || OS_INODE_IS_DIR(ftype)) os_inode_db_del(ctx->dir, inode);
+            err = os_inode_db_del(ctx->inode, inode);
+            if ((ftype == 0) || OS_INODE_IS_DIR(ftype)) err |= os_inode_db_del(ctx->dir, inode);
         }
+        ctx->n_writes++;
         if (ilut) os_inode_lut_del(ilut, 1, inode);
+        if (err) skip = -1;
     }
     apr_thread_mutex_unlock(ctx->lock);
 
@@ -809,7 +887,7 @@ void os_inode_lookup2path(char *path, int n, ex_id_t *inode, char **dentry)
 //
 //    NOTE: The entries are in reverse order!!!!!
 //
-//    If the inode is missing the 1 is returned otherwise 0
+//    Returns 0 if the path reaches the root, 1 if an entry is missing or it loops, and -1 if a read failed
 //****************************************************************************
 
 int os_inode_lookup_path_db(os_inode_db_t *db, ex_id_t inode_target, ex_id_t *inode, int *ftype, char **dentry, int *n_dirs)
@@ -830,8 +908,9 @@ int os_inode_lookup_path_db(os_inode_db_t *db, ex_id_t inode_target, ex_id_t *in
         i++;
 
         if (parent == 0) break;  //** We've reached the root directory
-        if (i == OS_PATH_MAX-1) {  //** We have a loop so flag it
+        if (i == OS_PATH_MAX-1) {  //** We have a loop.  The chain never reaches the root so it's as broken as a missing entry
             fprintf(stderr, "ERROR: Hit recursion max! inode_target=" XIDT " curr_inode=" XIDT " curr_parent=" XIDT " cuff_ftype=%d curr_dentry=%s\n", inode_target, inode[i-1], parent, f, de);
+            err = 1;
             break;
         }
     }
@@ -847,7 +926,7 @@ int os_inode_lookup_path_db(os_inode_db_t *db, ex_id_t inode_target, ex_id_t *in
         }
 
         *n_dirs = 0;
-        return(1);
+        return((err < 0) ? -1 : 1);
     }
 
     return(0);
@@ -875,8 +954,9 @@ int os_inode_lookup_path_db_with_lut(os_inode_db_t *db, os_inode_lut_t *ilut, ex
         i++;
 
         if (parent == 0) break;  //** We've reached the root directory
-        if (i == OS_PATH_MAX-1) {  //** We have a loop so flag it
+        if (i == OS_PATH_MAX-1) {  //** We have a loop.  The chain never reaches the root so it's as broken as a missing entry
             fprintf(stderr, "ERROR: Hit recursion max! inode_target=" XIDT " curr_inode=" XIDT " curr_parent=" XIDT " cuff_ftype=%d curr_dentry=%s\n", inode_target,  inode[i-1], parent, f, de);
+            err = 1;
             break;
         }
     }
@@ -892,7 +972,7 @@ int os_inode_lookup_path_db_with_lut(os_inode_db_t *db, os_inode_lut_t *ilut, ex
         }
 
         *n_dirs = 0;
-        return(1);
+        return((err < 0) ? -1 : 1);
     }
 
     return(0);
@@ -906,17 +986,17 @@ int os_inode_lookup_path_db_with_lut(os_inode_db_t *db, os_inode_lut_t *ilut, ex
 //
 //    NOTE: The entries are in reverse order!!!!!
 //
-//    If the inode is missing the 1 is returned otherwise 0
+//    Returns 0 if the path reaches the root, 1 if an entry is missing or it loops, and -1 if a read failed
 //****************************************************************************
 
 int os_inode_lookup_path(os_inode_ctx_t *ctx, ex_id_t inode_target, ex_id_t *inode, int *ftype, char **dentry, int *n_dirs)
 {
     ex_id_t parent;
-    int f, len;
+    int f, len, err;
     char *de;
 
     //** Get the terminal from the inode
-    if (os_inode_db_get(ctx->inode, inode_target, &parent, &f, &len, &de) == 0) {
+    if ((err = os_inode_db_get(ctx->inode, inode_target, &parent, &f, &len, &de)) == 0) {
         //** The rest of the entries can come from the smaller dir DB
         inode[0] = inode_target;
         ftype[0] = f;
@@ -925,15 +1005,15 @@ int os_inode_lookup_path(os_inode_ctx_t *ctx, ex_id_t inode_target, ex_id_t *ino
             *n_dirs = 1;
             return(0);
         }
-        if (os_inode_lookup_path_db(ctx->dir, parent, inode + 1, ftype + 1, dentry + 1, n_dirs) != 0) {
+        if ((err = os_inode_lookup_path_db(ctx->dir, parent, inode + 1, ftype + 1, dentry + 1, n_dirs)) != 0) {
             if (de) tbx_free(de);
             *n_dirs = 0;
-            return(1);
+            return(err);
         }
         (*n_dirs)++;  //** This accounts for the initial entry, ie 0.
     } else {
         *n_dirs = 0;
-        return(1);
+        return(err);
     }
 
     return(0);
@@ -949,13 +1029,13 @@ int os_inode_lookup_path(os_inode_ctx_t *ctx, ex_id_t inode_target, ex_id_t *ino
 int os_inode_lookup_path_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_id_t inode_target, ex_id_t *inode, int *ftype, char **dentry, int *n_dirs)
 {
     ex_id_t parent;
-    int f, len;
+    int f, len, err;
     char *de;
 
     *n_dirs = 0;
 
     //** Get the terminal from the inode
-    if (os_inode_db_get_with_lut(ctx->inode, ilut, inode_target, &parent, &f, &len, &de) == 0) {
+    if ((err = os_inode_db_get_with_lut(ctx->inode, ilut, inode_target, &parent, &f, &len, &de)) == 0) {
         //** The rest of the entries can come from the smaller dir DB
         inode[0] = inode_target;
         ftype[0] = f;
@@ -964,14 +1044,14 @@ int os_inode_lookup_path_with_lut(os_inode_ctx_t *ctx, os_inode_lut_t *ilut, ex_
             *n_dirs = 1;
             return(0);
         }
-        if (os_inode_lookup_path_db_with_lut(ctx->dir, ilut, parent, inode + 1, ftype + 1, dentry + 1, n_dirs) != 0) {
+        if ((err = os_inode_lookup_path_db_with_lut(ctx->dir, ilut, parent, inode + 1, ftype + 1, dentry + 1, n_dirs)) != 0) {
             if (de) tbx_free(de);
             *n_dirs = 0;
-            return(1);
+            return(err);
         }
         (*n_dirs)++;  //** This accounts for the initial entry, ie 0.
     } else {
-        return(1);
+        return(err);
     }
 
     return(0);
