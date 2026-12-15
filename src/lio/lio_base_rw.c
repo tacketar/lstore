@@ -774,8 +774,8 @@ wq_context_t *wq_context_create(lio_fd_t *fd, int max_tasks)
     tbx_type_malloc_clear(ctx, wq_context_t, 1);
 
     //** We need an FD that will persist for as long as the CTX is in use.
-    //** All the FD fields will peresist as long as an FD is using the CTX.
-    //** The only field that's transient is the path so it's duped.
+    //** The shared FD fields will peresist as long as an FD is using the CTX.
+    //** The path and the OS FD belong to the FD that made the CTX, so the path is duped and the OS FD dropped.
     tbx_type_malloc(ctx->fd, lio_fd_t, 1);
     *ctx->fd = *fd;
     ctx->fd->id = 1;  //** This flags that the work is being done by a WQ vs normail I/O for reporting
@@ -783,6 +783,10 @@ wq_context_t *wq_context_create(lio_fd_t *fd, int max_tasks)
     //** read only handle opened first makes everyone's writes fail.  Each handle's own mode is checked when it queues a write.
     ctx->fd->mode |= LIO_WRITE_MODE;
     ctx->fd->path = tbx_stk_strdup(fd->path);
+    //** The OS FD isn't ours.  It's closed with the handle it belongs to, which can happen while the others still use the CTX.
+    //** Without one the attributes are stored by the file's name, which doesn't wait on the handles' locks.
+    ctx->fd->ofd = NULL;
+    ctx->fd->fs_fop = NULL;
 
     ctx->max_tasks = (max_tasks <= 0) ? IN_FLIGHT_MAX : max_tasks;
     wq_ctx_init(ctx);
@@ -810,6 +814,7 @@ void _wqp_op_free(gop_op_generic_t *gop, int mode)
 
     gop_generic_free(gop, OP_FINALIZE);  //** I free the actual op
     if (mode == OP_DESTROY) {
+        if (op->iov) tbx_free(op->iov);
         tbx_free(op->rw);
         tbx_free(gop->free_ptr);
     }
@@ -823,18 +828,39 @@ gop_op_generic_t *wq_op_new(wq_context_t *ctx, lio_rw_op_t *rw_op, int rw_mode)
     gop_op_generic_t *gop;
     tbx_tbuf_var_t tv;
     gop_op_status_t default_status = {OP_STATE_ERROR, -3000};
+    ex_off_t pos, left, before;
+    int i, n_max;
 
     tbx_type_malloc_clear(op, wq_op_t, 1);
     op->ctx = ctx;
     op->rw = rw_op;
     op->rw_mode = rw_mode;
 
-    //** These are sanity checked and gracefully handled earlier
-    tbx_tbuf_var_init(&tv);
-    tv.nbytes = tbx_tbuf_size(rw_op->buffer) - rw_op->boff;
-    FATAL_UNLESS(tbx_tbuf_next(rw_op->buffer, rw_op->boff, &tv) == TBUFFER_OK);
-    op->n_iov = tv.n_iov;
-    op->iov = tv.buffer;
+    //** Make our own list of the buffer's pieces for the I/O.  tbx_tbuf_next() can hand back an iovec that's kept in tv,
+    //** which is gone once we return, and the pieces can run past the end of the I/O.  Those extra bytes would end up
+    //** in front of the next task's data when the tasks are merged.  The buffer's sanity checked and gracefully handled
+    //** earlier, so it has all the bytes.
+    pos = rw_op->boff;
+    left = rw_op->iov->len;
+    n_max = 0;
+    while (left > 0) {
+        tbx_tbuf_var_init(&tv);
+        tv.nbytes = left;
+        FATAL_UNLESS(tbx_tbuf_next(rw_op->buffer, pos, &tv) == TBUFFER_OK);
+        before = left;
+        for (i=0; (i<tv.n_iov) && (left > 0); i++) {
+            if (op->n_iov == n_max) {
+                n_max += 4;
+                tbx_type_realloc(op->iov, tbx_iovec_t, n_max);
+            }
+            op->iov[op->n_iov] = tv.buffer[i];
+            if ((ex_off_t)op->iov[op->n_iov].iov_len > left) op->iov[op->n_iov].iov_len = left;
+            pos += op->iov[op->n_iov].iov_len;
+            left -= op->iov[op->n_iov].iov_len;
+            op->n_iov++;
+        }
+        FATAL_UNLESS(left < before);  //** The buffer ran out
+    }
 
     //** Now munge the pointers
     gop = &(op->gop);
@@ -1131,20 +1157,23 @@ void wq_process(wq_global_t *wq, apr_hash_t *table, apr_pool_t *mpool)
     wq_context_t *ctx;
     gop_opque_t *q;
     gop_op_generic_t *gop;
-    int n;
+    int n, n_max;
 
     q = gop_opque_new();
     n = 0;
+    n_max = (wq->n_parallel > 0) ? wq->n_parallel : 1;  //** How many files can have their tasks run at once
     for (hi=apr_hash_first(mpool, table); hi; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, NULL, NULL, (void **)&ctx);
         apr_hash_set(table, &ctx, sizeof(ctx), NULL);
 
-        if (n > wq->n_parallel) {
+        if (n >= n_max) {  //** Wait for one to finish before starting another
             gop = opque_waitany(q);
             gop_free(gop, OP_DESTROY);
+            n--;
         }
 
         gop_opque_add(q, gop_tp_op_new(lio_gc->tpc_unlimited, NULL, wq_ctx_process_fn, (void *)ctx, NULL, 0));
+        n++;
     }
 
     opque_waitall(q);
