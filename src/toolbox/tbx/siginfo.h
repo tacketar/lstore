@@ -29,6 +29,7 @@ extern "C" {
 #define TBX_SIGINFO_ENABLE  "_SIGINFO_ENABLE_"   //** Special filename to trap the signal but don't override any fname associated with it
 
 typedef void (*tbx_siginfo_fn_t)(void *arg, FILE *fd);
+typedef void (*tbx_siginfo_signal_fn_t)(void *arg, int signal);  //** For tbx_siginfo_signal_add()
 
 // Functions
 TBX_API void tbx_siginfo_trigger(int signal, const char *fname);
@@ -36,6 +37,12 @@ TBX_API void tbx_siginfo_handler_add(int signal, tbx_siginfo_fn_t fn, void *arg)
 TBX_API void tbx_siginfo_handler_remove(int signal, tbx_siginfo_fn_t fn, void *arg);
 TBX_API void tbx_siginfo_install(char *fname, int signal);
 TBX_API void tbx_siginfo_shutdown();
+
+//** Runs fn(arg, signal) in a thread of ours when the signal arrives, so unlike a signal handler it can take locks
+//** and log.  It's a different thread from the dumps so a slow or stuck dump doesn't hold it up.  fn can't call
+//** tbx_siginfo_signal_add() or tbx_siginfo_signal_remove().  Remove waits for fn if it's running.
+TBX_API void tbx_siginfo_signal_add(int signal, tbx_siginfo_signal_fn_t fn, void *arg);
+TBX_API void tbx_siginfo_signal_remove(int signal, tbx_siginfo_signal_fn_t fn, void *arg);
 
 #ifdef __cplusplus
 }
