@@ -191,6 +191,12 @@ const char *lio_client_version();
 char *lio_get_shortcut_user(char *label);
 
 void lio_wq_shutdown();
+
+//** Hooks run at the start of lio_shutdown(), before anything is torn down.  For stopping background work that uses lio_gc.
+//** They're run holding the hook lock so a hook can't add or remove one.
+typedef void (*lio_shutdown_hook_fn_t)(void *arg);
+void lio_shutdown_hook_add(lio_shutdown_hook_fn_t fn, void *arg);
+void lio_shutdown_hook_remove(lio_shutdown_hook_fn_t fn, void *arg);
 void lio_wq_startup(int n_parallel);
 
 #ifdef __cplusplus

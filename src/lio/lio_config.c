@@ -133,6 +133,14 @@ lfs_mount_t *lfs_mount = NULL;
 
 apr_pool_t *_lc_mpool = NULL;
 apr_thread_mutex_t *_lc_lock = NULL;
+
+//** Shutdown hooks.  They have their own lock since services add them while _lc_lock is held creating them
+typedef struct {
+    lio_shutdown_hook_fn_t fn;
+    void *arg;
+} lio_shutdown_hook_t;
+apr_thread_mutex_t *_shutdown_hook_lock = NULL;
+tbx_stack_t *_shutdown_hooks = NULL;
 tbx_list_t *_lc_object_list = NULL;
 
 lio_config_t *lio_create_nl(tbx_inip_file_t *ifd, char *section, char *user, char *obj_name, char *exe_name, int make_monitor, lio_path_tuple_t **lc_tuple);
@@ -1184,6 +1192,12 @@ void lio_destroy_nl(lio_config_t *lio)
         return;
     }
 
+    //** Remove ourselves from the info handler 1st.  The dumps print the services destroyed below.  The remove waits
+    //** for a dump that's running to finish.
+    tbx_siginfo_handler_remove(SIGUSR1, lio_open_files_info_fn, lio);
+    tbx_siginfo_handler_remove(SIGUSR1, lio_dump_running_config_fn, lio);
+    tbx_siginfo_handler_remove(SIGUSR1, lio_monitor_fn, lio);
+
     //** If we're a server stop taking requests and shut down the ongoing server before any of the services.  Shutting
     //** it down closes whatever the clients still have open, and those closes go to the services (os, authn) that
     //** registered them.  The services that have their own address do the same thing for their own portal.
@@ -1286,11 +1300,6 @@ void lio_destroy_nl(lio_config_t *lio)
 
     //** Table of open files
     tbx_list_destroy(lio->open_index);
-
-    //** Remove ourselves from the info handler
-    tbx_siginfo_handler_remove(SIGUSR1, lio_open_files_info_fn, lio);
-    tbx_siginfo_handler_remove(SIGUSR1, lio_dump_running_config_fn, lio);
-    tbx_siginfo_handler_remove(SIGUSR1, lio_monitor_fn, lio);
 
     //** Blacklist if used
     if (lio->blacklist != NULL) {
@@ -1955,6 +1964,8 @@ int lio_init(int *argc, char ***argvp)
     tbx_apr_pool_create(&_lc_mpool, NULL);
     apr_thread_mutex_create(&_lc_lock, APR_THREAD_MUTEX_DEFAULT, _lc_mpool);
     _lc_object_list = tbx_list_create(0, &tbx_list_string_compare, NULL, tbx_list_no_key_free, tbx_list_no_data_free);
+    apr_thread_mutex_create(&_shutdown_hook_lock, APR_THREAD_MUTEX_DEFAULT, _lc_mpool);
+    _shutdown_hooks = tbx_stack_new();
 
     //** Grab the exe name
     //** Determine the preferred environment variable based on the calling name to use for the args
@@ -2300,6 +2311,47 @@ no_args:
 //  lio_shutdown - Shuts down the LIO system
 //***************************************************************
 
+//***************************************************************
+// lio_shutdown_hook_add - Adds a routine run at the start of lio_shutdown(), before anything
+//     is torn down.  It's for stopping background work that uses lio_gc.
+//***************************************************************
+
+void lio_shutdown_hook_add(lio_shutdown_hook_fn_t fn, void *arg)
+{
+    lio_shutdown_hook_t *h;
+
+    if (_shutdown_hook_lock == NULL) return;  //** No lio_init() so no lio_shutdown() to run it
+    tbx_type_malloc(h, lio_shutdown_hook_t, 1);
+    h->fn = fn;
+    h->arg = arg;
+    apr_thread_mutex_lock(_shutdown_hook_lock);
+    tbx_stack_push(_shutdown_hooks, h);
+    apr_thread_mutex_unlock(_shutdown_hook_lock);
+}
+
+//***************************************************************
+// lio_shutdown_hook_remove - Removes a shutdown hook
+//***************************************************************
+
+void lio_shutdown_hook_remove(lio_shutdown_hook_fn_t fn, void *arg)
+{
+    lio_shutdown_hook_t *h;
+
+    if (_shutdown_hook_lock == NULL) return;
+    apr_thread_mutex_lock(_shutdown_hook_lock);
+    tbx_stack_move_to_top(_shutdown_hooks);
+    while ((h = tbx_stack_get_current_data(_shutdown_hooks)) != NULL) {
+        if ((h->fn == fn) && (h->arg == arg)) {
+            tbx_stack_delete_current(_shutdown_hooks, 0, 1);
+            break;
+        }
+        tbx_stack_move_down(_shutdown_hooks);
+    }
+    apr_thread_mutex_unlock(_shutdown_hook_lock);
+}
+
+//***************************************************************
+
 int lio_shutdown()
 {
     log_printf(1, "SHUTDOWN started\n");
@@ -2308,6 +2360,22 @@ int lio_shutdown()
     if(NULL != lio_gc && lio_gc->ref_cnt > 0) {
         return 0;
     }
+
+    //** lio_gc's state dump prints the remote config and LUN state destroyed below, before lio_destroy() gets
+    //** to removing the handlers, so do it now.  The remove waits for a dump that's running to finish.
+    tbx_siginfo_handler_remove(SIGUSR1, lio_open_files_info_fn, lio_gc);
+    tbx_siginfo_handler_remove(SIGUSR1, lio_dump_running_config_fn, lio_gc);
+    tbx_siginfo_handler_remove(SIGUSR1, lio_monitor_fn, lio_gc);
+
+    //** Stop any background work using lio_gc before we start tearing it down
+    lio_shutdown_hook_t *h;
+    apr_thread_mutex_lock(_shutdown_hook_lock);
+    tbx_stack_move_to_top(_shutdown_hooks);
+    while ((h = tbx_stack_get_current_data(_shutdown_hooks)) != NULL) {
+        h->fn(h->arg);
+        tbx_stack_move_down(_shutdown_hooks);
+    }
+    apr_thread_mutex_unlock(_shutdown_hook_lock);
 
     rc_server_destroy();
     if (lio_gc->rc_section) tbx_free(lio_gc->rc_section);
@@ -2339,9 +2407,13 @@ int lio_shutdown()
     tbx_list_destroy(_lc_object_list);
 
     apr_thread_mutex_destroy(_lc_lock);
+    apr_thread_mutex_destroy(_shutdown_hook_lock);
+    tbx_stack_free(_shutdown_hooks, 1);  //** The services remove theirs when destroyed so this should be empty
     tbx_apr_pool_destroy(_lc_mpool);
     _lc_mpool = NULL;
     _lc_lock  = NULL;
+    _shutdown_hook_lock = NULL;
+    _shutdown_hooks = NULL;
 
     lio_find_lfs_mounts_free();
 
