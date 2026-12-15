@@ -29,6 +29,7 @@
 #include <string.h>
 #include <tbx/assert_result.h>
 #include <tbx/log.h>
+#include <tbx/siginfo.h>
 #include <unistd.h>
 
 #include <lio/lio.h>
@@ -39,7 +40,9 @@ apr_thread_cond_t *shutdown_cond;
 apr_pool_t *mpool;
 
 
-void signal_shutdown(int sig)
+//** It's run by tbx_siginfo in a thread, not in the signal handler, so the lock and logging are safe
+
+void signal_shutdown(void *arg, int sig)
 {
     char date[128];
     apr_ctime(date, apr_time_now());
@@ -122,10 +125,6 @@ int main(int argc, char **argv)
     }
 
 
-    //***Attach the signal handler for shutdown
-    apr_signal_unblock(SIGQUIT);
-    apr_signal(SIGQUIT, signal_shutdown);
-
     //** Want everyone to ignore SIGPIPE messages
 #ifdef SIGPIPE
     apr_signal_block(SIGPIPE);
@@ -136,6 +135,9 @@ int main(int argc, char **argv)
     apr_thread_mutex_create(&shutdown_lock, APR_THREAD_MUTEX_DEFAULT, mpool);
     apr_thread_cond_create(&shutdown_cond, mpool);
 
+    //***Attach the handler for shutdown, now that what it uses is made
+    tbx_siginfo_signal_add(SIGQUIT, signal_shutdown, NULL);
+
     //** Wait until a shutdown request is received
     apr_thread_mutex_lock(shutdown_lock);
     while (shutdown_now == 0) {
@@ -143,7 +145,8 @@ int main(int argc, char **argv)
     }
     apr_thread_mutex_unlock(shutdown_lock);
 
-    //** Cleanup
+    //** Cleanup.  Removing the handler waits for it if it's running
+    tbx_siginfo_signal_remove(SIGQUIT, signal_shutdown, NULL);
     tbx_apr_pool_destroy(mpool);
 
     lio_shutdown();

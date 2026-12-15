@@ -42,6 +42,7 @@
 #include <tbx/iniparse.h>
 #include <tbx/list.h>
 #include <tbx/log.h>
+#include <tbx/siginfo.h>
 #include <tbx/type_malloc.h>
 #include <tbx/stack.h>
 #include <tbx/stdinarray_iter.h>
@@ -84,7 +85,7 @@ typedef struct {
 //  signal_shutdown - QUIT signal handler
 //*************************************************************************
 
-void signal_shutdown(int sig)
+void signal_shutdown(void *arg, int sig)
 {
     char date[128];
     apr_ctime(date, apr_time_now());
@@ -111,8 +112,7 @@ void install_signal_handler()
 
     //***Attach the signal handler for shutdown
     shutdown_now = 0;
-    apr_signal_unblock(SIGQUIT);
-    apr_signal(SIGQUIT, signal_shutdown);
+    tbx_siginfo_signal_add(SIGQUIT, signal_shutdown, NULL);  //** Runs it in a thread, not the signal handler
 }
 
 //*************************************************************************
@@ -442,6 +442,7 @@ int main(int argc, char **argv)
 
     gop_opque_free(q, OP_DESTROY);
 
+    tbx_siginfo_signal_remove(SIGQUIT, signal_shutdown, NULL);  //** Waits for it if it's running
     apr_thread_mutex_destroy(shutdown_lock);
     tbx_apr_pool_destroy(shutdown_mpool);
 
