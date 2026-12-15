@@ -7,7 +7,11 @@
 #**             the stream buffer on and off, flushes, the write queue with read only handles, after the handle that
 #**             started it closes, with I/O from the middle of longer buffers and how many files it works on at once
 #**             (wq_n), copies of small files racing tier changes, segment copies with nothing to copy, seeking from the
-#**             end, SEEK_CUR from many threads and the position after a truncate
+#**             end, SEEK_CUR from many threads and the position after a truncate, file copies whose source can't be
+#**             opened, local copies that fail, copies without a buffer, the exec bits a copy to a local file gets,
+#**             segment tool changes, truncates that can't empty the segment, I/O over 2G in one call, transfer buffers
+#**             past 2G, the position of a FIFO, FIFO reads and opens that fail, lio_shutdown() with writes still queued
+#**             or dirty data in a file left open
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
 #**   open      open_test: opening with truncate while it's open or not, failed I/O; cpself.sh in both areas; tools.sh
 #**             (the LIO tools with no paths or bad input)
@@ -23,6 +27,7 @@ H=$HT_HOME
 TC="--ini-hint-replace lio/os=os_timecache --ini-hint-add os_timecache/type=os_timecache --ini-hint-add os_timecache/os_child=os_remote_client --ini-hint-add os_timecache/entry_timeout=60 --ini-hint-add os_timecache/cleanup_interval=120"
 ON="--ini-hint-replace lio/stream_buffer_max_size=1048576"     #** Turns the stream buffer on
 WQ1="--ini-hint-replace lio/wq_n=1"                            #** The write queue works on one file at a time
+SP="--ini-hint-add lio/special_file_prefix=$HT_WORK/lfs_special."   #** Where the local ends of FIFOs go
 DIRECT="--ini-hint-replace lio/cache=cache-direct"
 F=@:$HT_NORMAL/race_test_$HT_TAG.dat; E=@:$HT_ENCRYPTED/race_test_$HT_TAG.dat
 HT_RW_PARAMS=${HT_RW_PARAMS:-$HT_BUILD/rw_params.cfg}
@@ -64,7 +69,14 @@ race() {
     echo "=== segment copies with nothing to copy"; r $F copyempty; r $E copyempty
     echo "=== seeking from the end"; r $F seekend; r $E seekend; r $ON $F seekend
     echo "=== SEEK_CUR from many threads, the position after a truncate"; r $F seekcur; r $E seekcur; r $ON $F seekcur
-    ht_lio lio_rm $F $F.2 $E $E.2 > /dev/null 2>&1
+    echo "=== file copies whose source can't be opened, local copies that fail"; r $F cpsrc; r $E cpsrc; r $F l2lerr
+    echo "=== copies without a buffer, the exec bits a copy to a local file gets"; r $F cpleak; r $E cpleak; r $F cpexec; r $E cpexec
+    echo "=== truncates that can't empty the segment"; r $F tiertrunc; r $E tiertrunc; r $ON $F tiertrunc
+    echo "=== I/O over 2G in one call, transfer buffers past 2G, segment tool changes"; r $F bigio; r $E bigio; r $F tbufbig; r $F segtool
+    echo "=== the position of a FIFO, FIFO reads and opens that fail"; r $SP $F fifopos; r $SP $F fifoerr; r $SP $F fifoopen
+    echo "=== lio_shutdown() with writes still queued or dirty data in a file left open"; r $F wqshut; r $WQ1 $F wqshut; r $F shutdirty; r $E shutdirty
+    ht_lio lio_rm $F $F.2 $F.nosrc $F.nodst $F.fifo $E $E.2 $E.nosrc $E.nodst > /dev/null 2>&1
+    rm -f "$HT_WORK"/cpsrc_*.dat "$HT_WORK"/l2l_*.dat "$HT_WORK"/cpleak_*.dat "$HT_WORK"/cpexec_*.dat "$HT_WORK"/lfs_special.*
 }
 append() {
     A=@:$HT_NORMAL/append_test_$HT_TAG.dat; AE=@:$HT_ENCRYPTED/append_test_$HT_TAG.dat
