@@ -90,6 +90,7 @@ struct lio_osfile_priv_t {
     int rebalance_count;
     int rebalance_path_len;
     int running_merge;
+    int merge_shutdown;     //** Set when shutting down so a state dump won't start or clean up a merge
     double delta_fraction;
     tbx_atomic_int_t hardlink_count;
     os_inode_ctx_t *inode_ctx;

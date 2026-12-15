@@ -66,6 +66,7 @@
 #include "ex3/system.h"
 #include "ex3/types.h"
 #include "misc_stats.h"
+#include "lio.h"
 #include "os.h"
 #include "os/file.h"
 #include "osaz/fake.h"
@@ -626,8 +627,12 @@ int va_inode_get_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
 }
 
 //***********************************************************************
-// va_inode_set_attr - Set the inode for the object.  Enforces that the inode
-//      is unique.  this means it WILL CHANGE the value stored if needed!
+// va_inode_set_attr - Set the inode for the object.  The value is the inode,
+//      optionally followed by the parent's inode.  A value that isn't an inode is
+//      rejected.  OS_INODE_MISSING isn't one either, it marks an object without
+//      a system.inode.  So for it, or an inode another object already has, a new
+//      inode nothing else uses is made and stored instead.  This means it WILL
+//      CHANGE the value stored if needed!
 //***********************************************************************
 
 int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, lio_creds_t *creds, os_fd_t *ofd, char *fullkey, void *val, int v_size, int *atype)
@@ -635,13 +640,14 @@ int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     osfile_fd_t *fd = (osfile_fd_t *)ofd;
     FILE *afd;
-    ex_id_t ino, parent;
+    ex_id_t ino, parent, vparent, p2;
     char inode[64], pinode[64];
-    int n, ftype, ilen, plen, len, at2, simple_change, got_parent;
+    int n, ftype, ilen, plen, len, at2, simple_change, got_parent, got_pino, err;
     char *dentry, *dir, *file, *iptr;
     char fname[OS_PATH_MAX];
 
     simple_change = 0;
+    parent = OS_INODE_MISSING;
     if (fd->object_name == NULL) { *atype = OS_OBJECT_VIRTUAL_FLAG; return(1); }
     if (v_size <= 0) return(1);  //** We don't support wiping it
     if (v_size >= (int)sizeof(inode)) {  //** Too long to be an inode and its parent, and it wouldn't fit below
@@ -649,79 +655,106 @@ int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
         return(1);
     }
 
-    //** Fetch the current inode value if available and remove it from the InodeDB and LUT
+    //** Parse the new value 1st so a bad one changes nothing.
+    //** The value isn't NULL terminated, and the buffer can have whatever earlier calls left past it.  So terminate it,
+    //** or sscanf() keeps going into those digits and stores the entry under the wrong inode or parent
+    memcpy(inode, val, v_size);
+    inode[v_size] = '\0';
+    ino = OS_INODE_MISSING;
+    got_parent = sscanf(inode, XIDT " " XIDT, &ino, &vparent);
+    if (got_parent < 1) {
+        notify_printf(osf->olog, 1, creds, "ERROR: OSF_SET_ATTR system.inode value isn't an inode fname=%s\n", fd->opath);
+        return(1);
+    }
+
+    //** Fetch the current inode value if available and remove it from the InodeDB and LUT.  An object that doesn't
+    //** have one yet gets OS_INODE_MISSING, which is never in the DB.
     at2 = 0;
     dentry = NULL;
     ilen = sizeof(inode);
     iptr = inode;
-    osf->inode_va.get(&(osf->inode_va), os, creds, ofd, "system.inode", (void **)&iptr, &ilen, &at2);
-    if (ilen > 0) { //** Got something
+    if ((osf->inode_va.get(&(osf->inode_va), os, creds, ofd, "system.inode", (void **)&iptr, &ilen, &at2) == 0) && (ilen > 0)) { //** Got something
         //** Fetch the record so we don't have to look up the parent
         if (osf_inode_ctx_get(os, inode, ilen, &parent, &ftype, &len, &dentry) == 0) {
             simple_change = 1;
         }
         osf_inode_ctx_remove(os, creds, fd->object_name, 0, inode, ilen);
-        if (dentry) tbx_free(dentry);
+        if (dentry) { tbx_free(dentry); dentry = NULL; }
+    }
+    if (got_parent == 2) parent = vparent;  //** The supplied parent wins
+
+    //** Get the object's name, and its parent if we don't have it yet.  Use the original path which has the ACTUAL
+    //** parent dir if we have a symlink.
+    dir = file = NULL;
+    lio_os_path_split(fd->opath, &dir, &file);
+    got_pino = (simple_change || (got_parent == 2)) ? 1 : 0;
+    if (got_pino == 0) {
+        plen = sizeof(pinode);
+        osf_get_inode(os, creds, dir, OS_OBJECT_DIR_FLAG, pinode, &plen);
+        if ((plen > 0) && (sscanf(pinode, XIDT, &parent) == 1)) got_pino = 1;
     }
 
-    //** Loop until we get a unique value
-    //** The value isn't NULL terminated, and the buffer still has the current inode and whatever earlier calls left past
-    //** it.  So terminate it, or sscanf() keeps going into those digits and stores the entry under the wrong inode or parent
-    memcpy(inode, val, v_size);
-    inode[v_size] = '\0';
-    ilen = v_size;
-    ino = OS_INODE_MISSING;
-    got_parent = sscanf(inode, XIDT " " XIDT, &ino, &parent);
-    while ((ino == OS_INODE_MISSING) && (osf_inode_ctx_get(os, inode, ilen, &parent, &ftype, &len, &dentry) == 0)) {
-        generate_ex_id(&ino);
+    //** An inode another object already has is replaced, like the marker below.  Our own record was removed above,
+    //** so one that's still there is another object's.  Unless it's at our name and parent: then the attribute was
+    //** lost and is being put back.  Hardlinks share the inode but the DB has only one record, which was ours.
+    if (ino != OS_INODE_MISSING) {
         ilen = snprintf(inode, sizeof(inode), XIDT, ino);
+        if (osf_inode_ctx_get(os, inode, ilen, &p2, &ftype, &len, &dentry) == 0) {
+            if (!(got_pino && (p2 == parent) && dentry && (strcmp(dentry, file) == 0))) {
+                notify_printf(osf->olog, 1, creds, "ERROR: OSF_SET_ATTR system.inode=" XIDT " is already another object's so a new one is made fname=%s\n", ino, fd->opath);
+                ino = OS_INODE_MISSING;
+            }
+        }
+        if (dentry) { tbx_free(dentry); dentry = NULL; }
     }
-    if (got_parent == 2) {  //** if they supplied the parent we need to reformat the inode string
-        ilen = sprintf(inode, XIDT, ino);
+
+    //** The marker isn't an inode so make one nothing else uses.  The check has its own parent variable so the one above is kept.
+    if (ino == OS_INODE_MISSING) {
+        do {
+            if (dentry) { tbx_free(dentry); dentry = NULL; }
+            generate_ex_id(&ino);
+            ilen = snprintf(inode, sizeof(inode), XIDT, ino);
+        } while ((ino == OS_INODE_MISSING) || (osf_inode_ctx_get(os, inode, ilen, &p2, &ftype, &len, &dentry) == 0));
+        if (dentry) { tbx_free(dentry); dentry = NULL; }
     }
+
+    //** Only the inode is stored in the attribute.  The parent just goes in the DB.
+    ilen = snprintf(inode, sizeof(inode), XIDT, ino);
 
     //** Store it
+    err = 0;
     n = osf_resolve_attr_path(os, fd->attr_dir, fname, fd->object_name, "system.inode", fd->ftype, atype, 20);
     if (n != 0) {
         log_printf(15, "ERROR resolving path: fname=%s object_name=%s attr=%s\n", fname, fd->opath, "system.inode");
         notify_printf(osf->olog, 1, NULL, "ERROR: OSF_SET_ATTR Unable to resolve attr_path fname=%s attr=%s atype=%d\n", fd->opath, "system.inode", *atype);
-        return(1);
+        err = 1;
+        goto failed;
     }
 
     *atype |= OS_OBJECT_VIRTUAL_FLAG;
     afd = tbx_io_fopen(fname, "w");
-    if (afd == NULL) { log_printf(0, "ERROR opening attr file attr=%s val=%p v_size=%d fname=%s\n", "system.inode", inode, ilen, fname); };
-    if (afd == NULL) return(-1);
+    if (afd == NULL) {
+        log_printf(0, "ERROR opening attr file attr=%s val=%p v_size=%d fname=%s\n", "system.inode", inode, ilen, fname);
+        err = -1;
+        goto failed;
+    }
     tbx_io_fwrite(inode, ilen, 1, afd);
     tbx_io_fclose(afd);
 
-    dir = file = NULL;
-    lio_os_path_split(fd->opath, &dir, &file);  //** Use the original path which has the ACTUAL parent dir if we have a symlink
-    if ( !(simple_change || (got_parent==2))) {
-        //** If we made it here then we have a new object and the parent was supplied so we have to fetch the parent inode
-        plen = sizeof(pinode);
-        osf_get_inode(os, creds, dir, OS_OBJECT_DIR_FLAG, pinode, &plen);
-        if (plen <= 0) {  //** Error getting the parent
-            goto failed;
+    //** Now we have all the bits to do the update.  Without the parent the DB is left alone
+    if (got_pino) {
+        if (osf->ilut) {
+            os_inode_put_with_lut(osf->inode_ctx, osf->ilut, ino, parent, fd->ftype, strlen(file), file);
+        } else if (osf->inode_ctx) {
+            os_inode_put(osf->inode_ctx, ino, parent, fd->ftype, strlen(file), file);
         }
-
-        //** Get the parent inode
-        parent = OS_INODE_MISSING;
-        if (sscanf(pinode, XIDT, &parent) != 1) { goto failed; }
-    }
-
-    //** Now we have all the bits to do the update
-    if (osf->ilut) {
-        os_inode_put_with_lut(osf->inode_ctx, osf->ilut, ino, parent, fd->ftype, strlen(file), file);
-    } else if (osf->inode_ctx) {
-        os_inode_put(osf->inode_ctx, ino, parent, fd->ftype, strlen(file), file);
     }
 
 failed:
     if (dir) tbx_free(dir);
     if (file) tbx_free(file);
 
-    return(0);
+    return(err);
 }
 
 //***********************************************************************
@@ -773,7 +806,8 @@ int _inode_lookup_text(char *buf, int bufsize, int n, char **dentry, ex_id_t *in
 
 //***********************************************************************
 // _inode_lookup_binary - Converts the inode lookup information to a portable binary string
-//    The return value is the number of characters stored
+//    The return value is the number of characters stored, or -1 if it doesn't fit.
+//    The dentries are freed either way.
 //***********************************************************************
 
 int _inode_lookup_binary(char *buf, int bufsize, int n, char **dentry, ex_id_t *inode, int *ftype)
@@ -785,6 +819,14 @@ int _inode_lookup_binary(char *buf, int bufsize, int n, char **dentry, ex_id_t *
 
     //** Now store each entry in reverse order.  It makes it easier to decode
     for (i=n-1; i>=0; i--) {
+        len = (dentry[i]) ? strlen(dentry[i]) + 1 : 1;
+        if ((used + 3*10 + len) > bufsize) {  //** The 3 zigzags take at most 10 bytes each.  It doesn't fit so drop it all
+            log_printf(0, "ERROR: The lookup is too big for the buffer! n=%d bufsize=%d\n", n, bufsize);
+            for (; i>=0; i--) {
+                if (dentry[i]) { tbx_free(dentry[i]); dentry[i] = NULL; }
+            }
+            return(-1);
+        }
         used += tbx_zigzag_encode(inode[i], (unsigned char *)buf + used);
         used += tbx_zigzag_encode(ftype[i], (unsigned char *)buf + used);
         if (dentry[i] != NULL) {
@@ -888,6 +930,11 @@ int va_inode_lookup_get_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t 
     //** Store the attribute
     if (is_binary == 1) {
         used = _inode_lookup_binary(buf, sizeof(buf), n, dentry, inode, ftype);
+        if (used < 0) {  //** Too big, so treat it like no entry
+            *atype |= OS_OBJECT_VIRTUAL_FLAG;
+            *v_size = 0;
+            return(0);
+        }
     } else {
         used = _inode_lookup_text(buf, sizeof(buf), n, dentry, inode, ftype);
     }
@@ -920,9 +967,9 @@ void *perform_inode_merge_thread(apr_thread_t *th, void *data)
 
     //** Open the changelog
     fdin = fopen(osf->changelog_name, "r");
-    if (fdout == NULL) {
-        fprintf(fdout, "ERROR: Unable to open input changelog! fname=%s errno=%d\n", osf->mergelog_name, errno);
-        fclose(fdin);
+    if (fdin == NULL) {
+        fprintf(fdout, "ERROR: Unable to open input changelog! fname=%s errno=%d\n", osf->changelog_name, errno);
+        fclose(fdout);
         goto done;
     }
 
@@ -973,6 +1020,33 @@ done:
     apr_thread_mutex_unlock(osf->merge_lock);
 
     return(NULL);
+}
+
+//*************************************************************
+// osf_inode_merge_stop - Stops any inode merge and waits for it to finish.  No other
+//    is started after this.  It's a shutdown hook since the merge uses lio_gc, so it has to
+//    stop before lio_shutdown() starts tearing that down.  osfile_destroy() runs it too.
+//*************************************************************
+
+void osf_inode_merge_stop(void *arg)
+{
+    lio_object_service_fn_t *os = arg;
+    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
+    apr_status_t value;
+    int merge;
+
+    apr_thread_mutex_lock(osf->merge_lock);
+    osf->merge_shutdown = 1;  //** The state dump leaves the merge alone from now on
+    merge = osf->running_merge;
+    if (merge == 1) osf->running_merge = -1;  //** Tell it to abort.  It checks after each entry
+    apr_thread_mutex_unlock(osf->merge_lock);
+
+    if (merge != 0) {  //** Running, aborting, or finished but not joined
+        apr_thread_join(&value, osf->inode_merge_thread);
+        apr_thread_mutex_lock(osf->merge_lock);
+        osf->running_merge = 0;
+        apr_thread_mutex_unlock(osf->merge_lock);
+    }
 }
 
 //*************************************************************
@@ -3978,9 +4052,9 @@ gop_op_status_t osfile_object_exec_modify_fn(void *arg, int id)
     char rp[OS_PATH_MAX];
     gop_op_status_t status;
     apr_thread_mutex_t *lock;
-    ex_id_t ino, parent;
-    int ftype, ft2, ilen, delen;
-    char istr[64], *de;
+    ex_id_t ino;
+    int ftype, ilen;
+    char istr[64];
 
     if (osaz_object_access(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->src_path, rp, 1), OS_MODE_READ_IMMEDIATE) == 0)  return(gop_failure_status);
     snprintf(fname, OS_PATH_MAX, "%s%s", osf->file_path, op->src_path);
@@ -3999,19 +4073,8 @@ gop_op_status_t osfile_object_exec_modify_fn(void *arg, int id)
 
             if (ilen > 0) {
                 ino = OS_INODE_MISSING;
-                if (sscanf(istr, XIDT, &ino) == 1) {
-                    de = NULL;
-                    if (osf->ilut) {
-                        if (os_inode_get_with_lut(osf->inode_ctx, osf->ilut, ino, &parent, &ft2, &delen, &de) == 0) {
-                            os_inode_put_with_lut(osf->inode_ctx, osf->ilut, ino, parent, ftype, delen, de);
-                        }
-                    } else if (osf->inode_ctx) {
-                        if (os_inode_get(osf->inode_ctx, ino, &parent, &ft2, &delen, &de) == 0) {
-                            os_inode_put(osf->inode_ctx, ino, parent, ftype, delen, de);
-                        }
-                    }
-
-                    if (de) tbx_free(de);
+                if (sscanf(istr, XIDT, &ino) == 1) {  //** The read and write are done together so a merge update can't land in between
+                    os_inode_set_ftype(osf->inode_ctx, osf->ilut, ino, ftype);
                 }
             }
         }
@@ -5471,6 +5534,13 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
     }
 
 fail:
+    //** Update the inode DB while we still hold the locks.  Otherwise an update on the new path, like an
+    //** exec-modify, can read the old record first and then write it back over ours.
+    if ((err == 0) && (osf->inode_ctx)) {
+        if (swapped) osf_inode_ctx_move(os, creds, drpath, trpath, dtype);
+        osf_inode_ctx_move(os, creds, srpath, drpath, ftype);
+    }
+
     if (dolock == 1) {
         if (err == 0) {
             if (*stashed) {  //** What was in the dest is now at the stash so its open FDs and locks go with it
@@ -5511,10 +5581,6 @@ fail:
 
     if (!err) {
         status = gop_success_status;
-        if (osf->inode_ctx) {
-            if (swapped) osf_inode_ctx_move(os, creds, drpath, trpath, dtype);
-            osf_inode_ctx_move(os, creds, srpath, drpath, ftype);
-        }
     } else {
         status = gop_failure_status;
         status.error_code = rename_errno;
@@ -8848,36 +8914,33 @@ void osfile_print_running_config(lio_object_service_fn_t *os, FILE *fd, int prin
 
     //** Print the Inode info
     if (osf->inode_ctx) {
-        //** Get the current merge state
+        //** Get the current merge state.  The changes are made holding the lock so they don't
+        //** cross with osf_inode_merge_stop(), and once that's run the merge is left alone.
         apr_thread_mutex_lock(osf->merge_lock);
         i = osf->running_merge;
-        apr_thread_mutex_unlock(osf->merge_lock);
-        if (i == -2) { //** Need to join an old thread
-            apr_thread_join(&value, osf->inode_merge_thread);
-            apr_thread_mutex_lock(osf->merge_lock);
-            osf->running_merge = 0;
-            apr_thread_mutex_unlock(osf->merge_lock);
-        }
+        if (osf->merge_shutdown == 0) {
+            if (i == -2) { //** Need to join an old thread.  It's done with the lock so it's safe to hold it
+                apr_thread_join(&value, osf->inode_merge_thread);
+                osf->running_merge = 0;
+            }
 
-        //** See if we start/stop a merge
-        if (i == 0) {  //** Nothing running so see if we kick one off
-            snprintf(fname, sizeof(fname)-1, "%s.enable", osf->mergelog_name);
-            if (lio_os_local_filetype(fname) != 0) { //** Got the flag
-                remove(fname);
-                apr_thread_mutex_lock(osf->merge_lock);
-                osf->running_merge = 1;
-                apr_thread_mutex_unlock(osf->merge_lock);
-                tbx_thread_create_assert(&(osf->inode_merge_thread), NULL, perform_inode_merge_thread, (void *)os, osf->mpool);
-            }
-        } else if (osf->running_merge == 1) {  //** Already running so see if we stop
-            snprintf(fname, sizeof(fname)-1, "%s.disable", osf->mergelog_name);
-            if (lio_os_local_filetype(fname) != 0) { //** Got the flag
-                remove(fname);
-                apr_thread_mutex_lock(osf->merge_lock);
-                osf->running_merge = -1;
-                apr_thread_mutex_unlock(osf->merge_lock);
+            //** See if we start/stop a merge
+            if (i == 0) {  //** Nothing running so see if we kick one off
+                snprintf(fname, sizeof(fname)-1, "%s.enable", osf->mergelog_name);
+                if (lio_os_local_filetype(fname) != 0) { //** Got the flag
+                    remove(fname);
+                    osf->running_merge = 1;
+                    tbx_thread_create_assert(&(osf->inode_merge_thread), NULL, perform_inode_merge_thread, (void *)os, osf->mpool);
+                }
+            } else if (osf->running_merge == 1) {  //** Already running so see if we stop
+                snprintf(fname, sizeof(fname)-1, "%s.disable", osf->mergelog_name);
+                if (lio_os_local_filetype(fname) != 0) { //** Got the flag
+                    remove(fname);
+                    osf->running_merge = -1;
+                }
             }
         }
+        apr_thread_mutex_unlock(osf->merge_lock);
 
         fprintf(fd, "inode_path = %s\n", osf->inode_path);
         fprintf(fd, "changelog_name = %s  # Changelog to process for merges\n", osf->changelog_name);
@@ -8920,6 +8983,13 @@ void osfile_destroy(lio_object_service_fn_t *os)
     if (osf->rebalance_thread) {  //** See if we need to clear up an old run
         apr_thread_join(&value, osf->rebalance_thread);
         osf->rebalance_thread = NULL;
+    }
+
+    //** Stop any inode merge.  It uses the inode DB and LUT that are torn down below.  On a shutdown the
+    //** hook has already stopped it, but we can also be destroyed without one.
+    if (osf->merge_lock) {
+        lio_shutdown_hook_remove(osf_inode_merge_stop, os);
+        osf_inode_merge_stop(os);
     }
 
     for (i=0; i<osf->internal_lock_size; i++) {
@@ -9135,6 +9205,7 @@ fprintf(stderr, "INODE_PATH=%s\n", osf->inode_path);
             osf->changelog_name = tbx_inip_get_string(fd, section, "changelog_name", osf_default_options.changelog_name);
             osf->mergelog_name = tbx_inip_get_string(fd, section, "mergelog_name", osf_default_options.mergelog_name);
             apr_thread_mutex_create(&(osf->merge_lock), APR_THREAD_MUTEX_DEFAULT, osf->mpool);
+            lio_shutdown_hook_add(osf_inode_merge_stop, os);  //** The merge has to stop before lio_gc is torn down
         }
     }
 
