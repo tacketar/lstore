@@ -269,6 +269,7 @@ struct lio_cache_fn_t {
     int (*s_pages_release)(lio_cache_t *c, lio_cache_page_t **p, int n_pages);
     lio_cache_t *(*get_handle)(lio_cache_t *);
     int (*destroy)(lio_cache_t *c);
+    void (*stop)(lio_cache_t *c);   //** Stops any background threads.  Optional.  The cache can still be used but nothing's flushed in the background
 };
 
 struct lio_cache_t {
@@ -300,6 +301,7 @@ extern tbx_atomic_int_t _cache_count;
 #define cache_unlock(c) apr_thread_mutex_unlock((c)->lock)
 #define cache_get_handle(c) (c)->fn.get_handle(c)
 #define cache_destroy(c) (c)->fn.destroy(c)
+#define cache_stop(c) do { if ((c)->fn.stop) (c)->fn.stop(c); } while (0)
 #define cache_print_running_config(c, fd, psh) (c)->fn.print_running_config(c, fd, psh)
 
 lio_cache_t *cache_base_handle(lio_cache_t *);

@@ -2381,6 +2381,13 @@ int lio_shutdown()
     if (lio_gc->rc_section) tbx_free(lio_gc->rc_section);
 
     lio_wq_shutdown();
+
+    //** The cache's flush thread uses the thread pools and data service lio_destroy() frees, so it's stopped now.  It
+    //** flushes what's dirty on its way out, even in files left open, but those are never closed so their exnode and size
+    //** aren't updated.  The cache itself goes after since lio_destroy() destroys the recovery segment, whose cache
+    //** segments are still attached to it.  That segment's only a template that's cloned for each file so it never has
+    //** any data to flush.
+    if (_lio_cache) cache_stop(_lio_cache);
     lun_global_state_destroy();
 
     lio_destroy(lio_gc);

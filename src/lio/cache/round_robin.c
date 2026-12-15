@@ -78,6 +78,20 @@ void rr_print_running_config(lio_cache_t *c, FILE *fd, int print_section_heading
 }
 
 //*************************************************************************
+// rr_cache_stop - Stops the background threads of all the caches
+//*************************************************************************
+
+void rr_cache_stop(lio_cache_t *c)
+{
+    int i;
+    cache_rr_t *cp = (cache_rr_t *)c->fn.priv;
+
+    for (i=0; i<cp->n_cache; i++) {
+        cache_stop(cp->child[i]);
+    }
+}
+
+//*************************************************************************
 // rr_cache_destroy - Destroys the cache structure.
 //     NOTE: Data is not flushed!
 //*************************************************************************
@@ -127,6 +141,7 @@ lio_cache_t *round_robin_cache_create(void *arg, data_attr_t *da, int timeout)
     cache_base_create(cache, da, timeout);
 
     cache->fn.destroy = rr_cache_destroy;
+    cache->fn.stop = rr_cache_stop;
     cache->fn.get_handle = rr_get_handle;
     cache->fn.print_running_config = rr_print_running_config;
     c->section = tbx_stk_strdup(rr_default_options.section);

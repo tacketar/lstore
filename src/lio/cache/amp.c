@@ -1474,13 +1474,40 @@ void amp_print_running_config(lio_cache_t *c, FILE *fd, int print_section_headin
 }
 
 //*************************************************************************
+// amp_cache_stop - Stops the dirty thread.  It makes one more pass on its way out, which flushes what's dirty, and
+//     waits for the flushes to finish.  This has to be done while the thread pools and data service the flushes use
+//     are still there, so lio_shutdown() does it before tearing those down.  The cache's destroyed after them since
+//     segments using it can still be destroyed.
+//*************************************************************************
+
+void amp_cache_stop(lio_cache_t *c)
+{
+    apr_status_t value;
+    lio_cache_amp_t *cp = (lio_cache_amp_t *)c->fn.priv;
+
+    cache_lock(c);
+    if (cp->dirty_thread == NULL) {  //** Already stopped
+        cache_unlock(c);
+        return;
+    }
+    c->shutdown_request = 1;
+    apr_thread_cond_signal(cp->dirty_trigger);
+    cache_unlock(c);
+
+    apr_thread_join(&value, cp->dirty_thread);  //** Wait for it to complete
+    cp->dirty_thread = NULL;
+
+    log_printf(15, "Dirty thread has completed\n");
+    tbx_log_flush();
+}
+
+//*************************************************************************
 // amp_cache_destroy - Destroys the cache structure.
 //     NOTE: Data is not flushed!
 //*************************************************************************
 
 int amp_cache_destroy(lio_cache_t *c)
 {
-    apr_status_t value;
     lio_cache_page_t *p;
     tbx_stack_ele_t *ele;
     int n;
@@ -1493,16 +1520,8 @@ int amp_cache_destroy(lio_cache_t *c)
     //** Remove ourselves from the info handler
     tbx_siginfo_handler_remove(SIGUSR1, amp_cache_info_fn, c);
 
-    //** Shutdown the dirty thread
-    cache_lock(c);
-    c->shutdown_request = 1;
-    apr_thread_cond_signal(cp->dirty_trigger);
-    cache_unlock(c);
-
-    apr_thread_join(&value, cp->dirty_thread);  //** Wait for it to complete
-
-    log_printf(15, "Dirty thread has completed\n");
-    tbx_log_flush();
+    //** Shutdown the dirty thread if it's still running
+    amp_cache_stop(c);
 
     cache_base_destroy(c);
 
@@ -1589,6 +1608,7 @@ lio_cache_t *amp_cache_create(void *arg, data_attr_t *da, int timeout)
     cache->fn.s_page_access = _amp_page_access;
     cache->fn.s_pages_release = _amp_pages_release;
     cache->fn.destroy = amp_cache_destroy;
+    cache->fn.stop = amp_cache_stop;
     cache->fn.adding_segment = amp_adding_segment;
     cache->fn.removing_segment = amp_removing_segment;
     cache->fn.get_handle = cache_base_handle;
