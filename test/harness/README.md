@@ -178,12 +178,12 @@ minutes of it `lio_rw_test`.
 | Section | What runs |
 |---|---|
 | `symlinks` | `sym_test` in both areas with five setups (default, stream buffer, `cache-direct`, attribute cache, write merging), `sym_test lock` with lock modes 1 and 2, `psym.sh` |
-| `race` | `race_test`: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends, the stream buffer on and off, flushes, the write queue with read only handles (`wqmode`), seeking from the end (`seekend`) |
+| `race` | `race_test`: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends, the stream buffer on and off, flushes, the write queue with read only handles (`wqmode`), after the handle that started it closes (`wqofd`), with I/O from the middle of longer buffers (`wqboff`) and how many files it works on at once (`wqlimit`, with the default `wq_n` and 1), copies of small files racing tier changes (`copymd`), segment copies with nothing to copy (`copyempty`), seeking from the end (`seekend`), `SEEK_CUR` from many threads and the position after a truncate (`seekcur`) |
 | `append` | `append_test`: appends, `readv`, `writev`, appends racing truncates, reopening |
 | `open` | `open_test` in five setups, `cpself.sh` in both areas, then `tools.sh`: 58 runs of the LIO tools with no paths, only options, an option missing its value, or bad input (an unknown option value, a file that can't be opened or is empty, an exnode with no default segment). Each should say what's wrong, never crash, hang or abort |
 | `wrapper` | `posix_test` (`trunc`, `append`, `readonly`, `seekend`) and `wrap_test` through the wrapper |
 | `fuse` | `posix_test` (the same 4 modes) on both FUSE APIs |
-| `cache` | `size_test`, `trunc_test`, `sysstats_test`, `clone_test`, `fscopy_test`, `fsrange_test`, `conc_test`, `leak_test`, `stats_test`, every `range_test` case, `copy_test.sh` |
+| `cache` | `size_test`, `trunc_test`, `sysstats_test`, `clone_test`, `fscopy_test`, `fsrange_test`, `conc_test`, `leak_test`, `stats_test`, every `range_test` case, `copy_test.sh`, `put_test.sh` in both areas |
 | `counters` | `hit_test`, `ppage_test`, `user_test` |
 | `rw` | `lio_rw_test` with the write queue and with aio, if `HT_RW_PARAMS` (default `$HT_BUILD/rw_params.cfg`) exists |
 
@@ -383,9 +383,9 @@ wait. Then it logs out with them still waiting, or sleeps to be killed.
 
 | Program | What it tests |
 |---|---|
-| `race_test` | Races in `lio_base_rw.c` and the stream buffer. Modes: `paths`, `stress`, `stream`, `truncread`, `flush`, `flushempty`, `wqclose`, `wqmode`, `wqboff`, `seekend`, `trunc`, `truncz`, `starve`, `copystress`, `copyfail`, `pastend`, `fail`, `tierfail`, `deleted`, `append`, `appfail`, `apptrunc`. Hung runs exit with code 3, and `trunc` saves a backtrace in `$HT_WORK/trunc_bt.txt` |
+| `race_test` | Races in `lio_base_rw.c`, `lio_core_io.c` and the stream buffer. Modes: `paths`, `stress`, `stream`, `truncread`, `flush`, `flushempty`, `wqclose`, `wqmode`, `wqofd`, `wqboff`, `wqlimit`, `seekend`, `seekcur`, `trunc`, `truncz`, `starve`, `copystress`, `copymd`, `copyempty`, `copyfail`, `pastend`, `fail`, `tierfail`, `deleted`, `append`, `appfail`, `apptrunc`. Hung runs exit with code 3, and `trunc` saves a backtrace in `$HT_WORK/trunc_bt.txt` |
 | `append_test` | Appends from many threads, `readv`, `writev`, appends racing truncates, reopening. Modes: `appends`, `readv`, `writev`, `vec`, `truncs`, `reopen` |
-| `open_test` | Opening with truncate while the file's open (`otrunc`, `race`), what failed I/O returns (`ioerr`), and a truncate on open that can't be done (`failtrunc`) |
+| `open_test` | Opening with truncate while the file's open (`otrunc`, `race`) or not, where the emptied file's data should be in the metadata (`otier`), what failed I/O returns (`ioerr`), and a truncate on open that can't be done, with the file already open or not (`failtrunc`) |
 | `posix_test` | Plain POSIX: `O_TRUNC` on an open file, `O_APPEND` through `fcntl`, failed writes, `lseek` from the end and writing there. Modes `trunc`, `append`, `readonly`, `seekend`. For FUSE or the wrapper |
 | `wrap_test` | Through the wrapper (`wrap_test FILE SIZE`): writes a file, appends with `writev` and `O_APPEND`, and reads it back with `readv` and `preadv` |
 | `psym_test` | Plain POSIX symlink checks (`psym.sh` runs it on a local disk and through the wrapper) |
@@ -394,6 +394,7 @@ wait. Then it logs out with them still waiting, or sleeps to be killed.
 | `trunc_test` | Shrinking a file to the middle of a page and growing it again. The grown part has to read back as zeros |
 | `clone_test` | Copying a file whose newest data is still dirty in this process's cache |
 | `copy_test` | Copying a range of one LStore file into another (`lio_cp_lio2lio_gop`) with `copy_file_range` semantics. `copy_test.sh` runs every case |
+| `put_test.sh` | `lio_put` (`lio_cp_local2lio`) of part of a local file into an LStore file, read from the file, a pipe, or a stdin positioned past its end, with and without truncating, into files whose data is in the metadata or the segment, and puts with no data at an offset past the metadata limit. Checks the size and data. `run_io.sh` shows only the cases that fail and the summary |
 | `range_test` | Copying a range into a new file |
 | `fscopy_test` | `lio_fs_copy_lio2lio`: into a new file, and into a bigger file at an offset |
 | `fsrange_test` | `lio_fs_copy_file_range`, which FUSE uses, and `lio_fs_copy_local2lio` |

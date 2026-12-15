@@ -4,14 +4,17 @@
 #** usage: run_io.sh [section ...]      Default: all of them, in this order
 #**   symlinks  sym_test in both areas with five setups, sym_test lock with lock modes 1 and 2, psym.sh
 #**   race      race_test: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends,
-#**             the stream buffer on and off, flushes, the write queue with read only handles, seeking from the end
+#**             the stream buffer on and off, flushes, the write queue with read only handles, after the handle that
+#**             started it closes, with I/O from the middle of longer buffers and how many files it works on at once
+#**             (wq_n), copies of small files racing tier changes, segment copies with nothing to copy, seeking from the
+#**             end, SEEK_CUR from many threads and the position after a truncate
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
-#**   open      open_test: opening with truncate while it's open, failed I/O; cpself.sh in both areas; tools.sh (the LIO
-#**             tools with no paths or bad input)
+#**   open      open_test: opening with truncate while it's open or not, failed I/O; cpself.sh in both areas; tools.sh
+#**             (the LIO tools with no paths or bad input)
 #**   wrapper   posix_test and wrap_test through the LD_PRELOAD wrapper
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
-#**             stats_test, every range_test case, copy_test.sh
+#**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas
 #**   counters  hit_test, ppage_test, user_test
 #**   rw        lio_rw_test with the write queue and with aio, if $HT_RW_PARAMS exists (default $HT_BUILD/rw_params.cfg)
 . "$(dirname "$0")/env.sh"
@@ -19,6 +22,7 @@ H=$HT_HOME
 
 TC="--ini-hint-replace lio/os=os_timecache --ini-hint-add os_timecache/type=os_timecache --ini-hint-add os_timecache/os_child=os_remote_client --ini-hint-add os_timecache/entry_timeout=60 --ini-hint-add os_timecache/cleanup_interval=120"
 ON="--ini-hint-replace lio/stream_buffer_max_size=1048576"     #** Turns the stream buffer on
+WQ1="--ini-hint-replace lio/wq_n=1"                            #** The write queue works on one file at a time
 DIRECT="--ini-hint-replace lio/cache=cache-direct"
 F=@:$HT_NORMAL/race_test_$HT_TAG.dat; E=@:$HT_ENCRYPTED/race_test_$HT_TAG.dat
 HT_RW_PARAMS=${HT_RW_PARAMS:-$HT_BUILD/rw_params.cfg}
@@ -53,7 +57,13 @@ race() {
     echo "=== stream buffer off"; r $F paths; r $F stress 10
     echo "=== flush"; r $F flush 60; r $F flushempty 20
     echo "=== the write queue and handles opened read only"; r $F wqmode; r $E wqmode; r $ON $F wqmode
+    echo "=== the write queue after the handle that started it closes"; r $F wqofd; r $E wqofd; r $WQ1 $F wqofd
+    echo "=== the write queue with I/O from the middle of longer buffers, tasks merged"; r $F wqboff; r $E wqboff; r $ON $F wqboff; r $WQ1 $F wqboff
+    echo "=== how many files the write queue works on at once (wq_n)"; r $F wqlimit; r $WQ1 $F wqlimit
+    echo "=== copies of small files racing tier changes"; r $F copymd 20; r $ON $F copymd 15; r $E copymd 15
+    echo "=== segment copies with nothing to copy"; r $F copyempty; r $E copyempty
     echo "=== seeking from the end"; r $F seekend; r $E seekend; r $ON $F seekend
+    echo "=== SEEK_CUR from many threads, the position after a truncate"; r $F seekcur; r $E seekcur; r $ON $F seekcur
     ht_lio lio_rm $F $F.2 $E $E.2 > /dev/null 2>&1
 }
 append() {
@@ -68,7 +78,7 @@ append() {
 open() {
     echo "=== open with truncate, failed I/O"
     OT=@:$HT_NORMAL/open_test_$HT_TAG.dat; OE=@:$HT_ENCRYPTED/open_test_$HT_TAG.dat
-    for x in "$OT" "$OE" "$ON $OT" "$ON $OE" "$DIRECT $OT"; do for m in "otrunc" "race 5" "ioerr" "failtrunc"; do
+    for x in "$OT" "$OE" "$ON $OT" "$ON $OE" "$DIRECT $OT"; do for m in "otrunc" "otier" "race 5" "ioerr" "failtrunc"; do
         "$H/open_test.sh" $x $m | grep -aE 'rc=|WRONG|RESULT|Sanitizer' | tr '\n' '|'; echo
     done; done
     ht_lio lio_rm $OT $OE > /dev/null 2>&1
@@ -108,6 +118,7 @@ cache() {
     done
     ht_lio lio_rm $n/range_test_$t.src $n/range_test_$t.dst > /dev/null 2>&1
     echo "=== copy cases"; "$H/copy_test.sh" normal
+    echo "=== puts of local data"; "$H/put_test.sh" normal | grep -vw ok; "$H/put_test.sh" encrypted | grep -vw ok
 }
 counters() {
     echo "=== cache counters"

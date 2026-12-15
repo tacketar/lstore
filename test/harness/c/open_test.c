@@ -1,4 +1,4 @@
-//** Tests opening with truncate while it's already open, and what failed I/O returns.   usage: open_test LIO_COMMON_OPTIONS path MODE [n]
+//** Tests opening with truncate while it's already open or not, and what failed I/O returns.   usage: open_test LIO_COMMON_OPTIONS path MODE [n]
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <apr_time.h>
 #include <gop/gop.h>
 #include <gop/opque.h>
@@ -120,7 +121,47 @@ static void ioerr()
     rm_file(); free(b);
 }
 //** --- An open with truncate where the truncate can't be done.   Needs the stream buffer
-static void failtrunc()
+//** --- A truncating open of a file nothing else has open, when the truncate fails.  The new handle's segment comes from
+//** lio_exnode_default_get(), so this stands in for it to hook that segment's truncate.  The attribute updates are failed
+//** too.  Otherwise the truncate just moves the emptied file to the metadata and never needs the segment.
+static volatile int fresh_fail = 0, fresh_armed = 0, fresh_inj = 0;
+static const lio_segment_vtable_t *fresh_real_vt = NULL; static lio_segment_vtable_t fresh_vt;
+static lio_os_set_multiple_attrs_fn_t real_sma; static lio_os_set_multiple_attrs_immediate_fn_t real_smai;
+static gop_op_generic_t *bad_sma(lio_object_service_fn_t *os, lio_creds_t *c, os_fd_t *fd, char **k, void **v, int *vs, int n) { if (fresh_armed) { fresh_inj++; return(gop_dummy(gop_failure_status)); } return(real_sma(os, c, fd, k, v, vs, n)); }
+static gop_op_generic_t *bad_smai(lio_object_service_fn_t *os, lio_creds_t *c, char *path, char **k, void **v, int *vs, int n) { if (fresh_armed) { fresh_inj++; return(gop_dummy(gop_failure_status)); } return(real_smai(os, c, path, k, v, vs, n)); }
+static gop_op_generic_t *bad_trunc(lio_segment_t *seg, data_attr_t *da, ex_off_t new_size, int to)  //** Fails once, then everything works again
+{
+    if (fresh_armed) { fresh_armed = 0; fresh_inj++; return(gop_dummy(gop_failure_status)); }
+    return(fresh_real_vt->truncate(seg, da, new_size, to));
+}
+lio_segment_t *lio_exnode_default_get(lio_exnode_t *ex)
+{
+    static lio_segment_t *(*real)(lio_exnode_t *) = NULL;
+    lio_segment_t *seg;
+    if (!real) real = (lio_segment_t *(*)(lio_exnode_t *))dlsym(RTLD_NEXT, "lio_exnode_default_get");
+    seg = real(ex);
+    if (fresh_fail && seg) {
+        fresh_fail = 0; fresh_real_vt = (const lio_segment_vtable_t *)seg->obj.vtable; fresh_vt = *fresh_real_vt; fresh_vt.truncate = bad_trunc;
+        seg->obj.vtable = (tbx_vtable_t *)&fresh_vt; fresh_armed = 1;
+    }
+    return(seg);
+}
+static void failtrunc_fresh()
+{
+    lio_fd_t *fd; gop_op_status_t st; ex_off_t sz = 8*MI;
+    fill(sz);
+    real_sma = t.lc->os->set_multiple_attrs; t.lc->os->set_multiple_attrs = bad_sma;
+    real_smai = t.lc->os->set_multiple_attrs_immediate; t.lc->os->set_multiple_attrs_immediate = bad_smai;
+    fresh_inj = 0; fresh_fail = 1; fd = open_flags(lio_fopen_flags("w"), &st); fresh_fail = fresh_armed = 0;
+    t.lc->os->set_multiple_attrs = real_sma; t.lc->os->set_multiple_attrs_immediate = real_smai;
+    check(fresh_inj > 0, "fresh open: nothing was failed");
+    check(!fd && !OKST(st.op_status) && (st.error_code < 0), "fresh open that can't truncate: fd=%p status=%d code=%d size=" XOT, fd, st.op_status, st.error_code, fd ? lio_size(fd) : -1);
+    printf("  fresh open that can't truncate: fd=%p status=%d code=%d failed=%d\n", fd, st.op_status, st.error_code, fresh_inj);
+    if (fd) fclose_lio(fd);
+    check_file("fresh open that can't truncate", sz, 'A');
+    fd = fopen_lio("w"); check(lio_size(fd) == 0, "fresh: the next one works. size=" XOT, lio_size(fd)); wr(fd, 'N', 100, 0); fclose_lio(fd); check_file("fresh: after", 100, 'N'); rm_file();
+}
+static void failtrunc_held()   //** The file's already open with data in the stream buffer that can't be written
 {
     lio_fd_t *hfd, *fd; gop_op_status_t st; ex_off_t sz = 8*MI;
     fill(sz); hfd = hook(fopen_lio("r+")); if (!hfd->fh->stream) { printf("  needs the stream buffer\n"); fclose_lio(hfd); rm_file(); return; }
@@ -129,6 +170,24 @@ static void failtrunc()
     if (fd) { fclose_lio(fd); }
     check((hfd->fh->ref_count == 1) && (hfd->fh->ref_write == 1), "ref_count=%d ref_write=%d", hfd->fh->ref_count, hfd->fh->ref_write);
     check(rd(hfd, 4096, 0) == 4096, "read after"); fd = fopen_lio("w"); check(lio_size(hfd) == 0, "the next one works. size=" XOT, lio_size(hfd)); wr(fd, 'N', 100, 0); fclose_lio(fd); fclose_lio(hfd); check_file("after", 100, 'N'); rm_file();
+}
+static void failtrunc() { failtrunc_fresh(); failtrunc_held(); }
+//** --- Opening with truncate when no one else has it open.  The emptied file belongs in the metadata, whatever tier the
+//** old data was in.  data_size is -1 when it's in the segment.
+static void otier()
+{
+    ex_off_t sizes[] = { 5000, 1*MI+1, 3*MI+12345, 12*MI }; int flags[] = { lio_fopen_flags("w"), lio_fopen_flags("w+"), lio_open_flags(O_WRONLY|O_TRUNC, 0) };
+    int s, f, n; lio_fd_t *fd; char w[256];
+    for (s=0; s<4; s++) for (f=0; f<3; f++) {
+        snprintf(w, sizeof(w), "size=" XOT " flags=%d", sizes[s], flags[f]); fill(sizes[s]);
+        fd = open_flags(flags[f], NULL); check(fd != NULL, "%s: open failed", w); if (!fd) continue;
+        check((lio_size(fd) == 0) && (fd->fh->data_size == 0), "%s: after the open size=" XOT " data_size=" XOT, w, lio_size(fd), fd->fh->data_size);
+        n = wr(fd, 'N', 100, 0); check(n == 100, "%s: write=%d", w, n);
+        check(fd->fh->data_size == 100, "%s: after a 100 byte write data_size=" XOT, w, fd->fh->data_size);
+        check(OKST(fclose_lio(fd)), "%s: close", w); check_file(w, 100, 'N');
+        fd = fopen_lio("r"); check(fd->fh->data_size == 100, "%s: reopened data_size=" XOT, w, fd->fh->data_size); fclose_lio(fd);
+    }
+    rm_file();
 }
 int main(int argc, char **argv)
 {
@@ -141,6 +200,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "race")) { race(n, 0); race(n, 1); }
     else if (!strcmp(mode, "ioerr")) ioerr();
     else if (!strcmp(mode, "failtrunc")) failtrunc();
+    else if (!strcmp(mode, "otier")) otier();
     printf("RESULT %s: %s (%d wrong of %d)\n", mode, nfail ? "FAIL" : "PASS", nfail, nchecks); fflush(stdout);
     if (fs) lio_fs_destroy(fs);
     lio_path_release(&t);
