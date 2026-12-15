@@ -3736,6 +3736,10 @@ void os_remote_server_destroy(lio_object_service_fn_t *os)
     apr_ssize_t id_len;
     int *count;
 
+    //** Remove our info handler 1st so a dump can't print what's destroyed below.  It waits for one that's running.
+    tbx_siginfo_handler_remove(SIGUSR1, osrs_siginfo_fn, os);
+    if (_os_global == os) _os_global = NULL;
+
     //** Remove the server portal if needed)
     if (osrs->hostname) {
         gop_mq_portal_remove(osrs->mqc, osrs->server_portal);
