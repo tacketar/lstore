@@ -35,7 +35,7 @@ extern TBX_API tbx_notify_t *tbx_notify_handle;
 TBX_API void tbx_notify_print_running_config(tbx_notify_t *nlog, FILE *fd, int print_section_heading);
 TBX_API void _tbx_notify_vprintf(tbx_notify_t *nlog, int do_lock, const char *user, const char *fn, int line, const char *fmt, va_list ap);
 TBX_API void _tbx_notify_monitor_vprintf(tbx_notify_t *nlog, int do_lock, const char *user, const char *fn, int line, const char *mfmt, uint64_t id, const char *label, const char *efmt, va_list ap);
-TBX_API void _tbx_notify_printf(tbx_notify_t *nlog, int do_lock, const char *user, const char *fn, int line, const char *fmt, ...);
+TBX_API void _tbx_notify_printf(tbx_notify_t *nlog, int do_lock, const char *user, const char *fn, int line, const char *fmt, ...) __attribute__((format(printf, 6, 7)));  //** So the compiler checks the arguments
 TBX_API void _tbx_notify_monitor_printf(tbx_notify_t *nlog, int do_lock, const char *user, const char *mfmt, uint64_t id, const char *label, const char *efmt, ...);
 TBX_API tbx_notify_t *tbx_notify_create(tbx_inip_file_t *ifd, const char *text, char *section);
 TBX_API void tbx_notify_destroy(tbx_notify_t *nlog);
