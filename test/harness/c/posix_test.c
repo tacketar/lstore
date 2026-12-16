@@ -1,4 +1,5 @@
-//** Plain POSIX checks for O_TRUNC on an open file, O_APPEND via fcntl, failed writes, and lseek from the end.  Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper
+//** Plain POSIX checks for O_TRUNC on an open file, O_APPEND via fcntl, failed writes, lseek from the end, and edge cases
+//** (negative sizes and offsets, 0 byte writes, opening without O_CREAT, O_RDONLY|O_CREAT|O_EXCL).  Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -55,6 +56,69 @@ static void seek_end(long sz)
     if (pread(fd, c, 1, 0) != 1) c[0] = 0; check("   first byte is still 'A'", c[0] == 'A', c[0], 'A');
     close(fd); p = contents('A', &bad); check("   size", p == sz+100, p, sz+100); check("   bytes that aren't 'A'", bad == 100, bad, 100);
 }
+//** Negative sizes and offsets fail with EINVAL, a write of 0 bytes changes nothing, opening without O_CREAT doesn't make the
+//** file, O_RDONLY|O_CREAT|O_EXCL fails if it's there, and reading or writing a descriptor that isn't open for it is
+//** EBADF.  The negative truncates are only done to a small file.  On a library without the fix a big one would send a
+//** negative truncate to the depots.
+#define ERRNO(what, call, want_e) do { errno = 0; long _r = (call); int _e = errno; check(what, (_r == -1) && (_e == (want_e)), (_r == -1) ? -_e : _r, -(want_e)); } while (0)
+static int missing(const char *p) { int fd = open(p, O_RDONLY); if (fd >= 0) { close(fd); return(0); } return(errno == ENOENT); }
+static void edges()
+{
+    char b[100], m[4096]; int fd, i; long r, sz[] = { 5000, 3000000 }; FILE *fp; struct iovec v[1] = { { b, 10 } }, v0[1] = { { b, 0 } };
+    memset(b, 'B', sizeof(b)); snprintf(m, sizeof(m), "%s.missing", f);
+
+    for (i=0; i<2; i++) {
+        printf(" %ld byte file\n", sz[i]);
+        fill(sz[i]); fd = open(f, O_RDWR);
+        if (sz[i] < 1000000) { ERRNO("   ftruncate(-1) is EINVAL", ftruncate(fd, -1), EINVAL); check("      size", fsize(fd) == sz[i], fsize(fd), sz[i]); }
+        ERRNO("   pwrite() at -5 is EINVAL", pwrite(fd, b, 10, -5), EINVAL);
+        ERRNO("   pread() at -5 is EINVAL", pread(fd, b, 10, -5), EINVAL);
+        ERRNO("   pwritev() at -5 is EINVAL", pwritev(fd, v, 1, -5), EINVAL);
+        ERRNO("   preadv() at -5 is EINVAL", preadv(fd, v, 1, -5), EINVAL);
+        ERRNO("   pwritev2() at -5 is EINVAL", pwritev2(fd, v, 1, -5, 0), EINVAL);
+        lseek(fd, sz[i] + 500, SEEK_SET);
+        r = write(fd, b, 0); check("   write() of 0 bytes past the end returns 0", r == 0, (r == -1) ? -errno : r, 0);
+        r = pwrite(fd, b, 0, sz[i] + 1000); check("   pwrite() of 0 bytes past the end returns 0", r == 0, (r == -1) ? -errno : r, 0);
+        r = writev(fd, v0, 1); check("   writev() of 0 bytes returns 0", r == 0, (r == -1) ? -errno : r, 0);
+        check("      size", fsize(fd) == sz[i], fsize(fd), sz[i]);
+        close(fd);
+        check_file("   after closing", 'A', sz[i]);
+    }
+    fill(5000); ERRNO("truncate(path, -1) is EINVAL", truncate(f, -1), EINVAL); check_file("   after it", 'A', 5000);
+
+    printf(" opening a file that isn't there\n");
+    unlink(m);
+    ERRNO("   open(O_WRONLY) is ENOENT", open(m, O_WRONLY), ENOENT); check("      not made", missing(m), missing(m), 1); unlink(m);
+    ERRNO("   open(O_RDWR) is ENOENT", open(m, O_RDWR), ENOENT); check("      not made", missing(m), missing(m), 1); unlink(m);
+    ERRNO("   open(O_WRONLY|O_EXCL) is ENOENT", open(m, O_WRONLY|O_EXCL), ENOENT); check("      not made", missing(m), missing(m), 1); unlink(m);
+    errno = 0; fp = fopen(m, "r+"); check("   fopen(r+) is ENOENT", (fp == NULL) && (errno == ENOENT), fp ? 0 : -errno, -ENOENT); if (fp) fclose(fp);
+    check("      not made", missing(m), missing(m), 1); unlink(m);
+    ERRNO("   truncate(10) is ENOENT", truncate(m, 10), ENOENT); check("      not made", missing(m), missing(m), 1); unlink(m);
+
+    printf(" O_RDONLY|O_CREAT|O_EXCL\n");
+    fill(5000); ERRNO("   on a file that's there is EEXIST", open(f, O_RDONLY|O_CREAT|O_EXCL, 0644), EEXIST);
+    fd = open(m, O_RDONLY|O_CREAT|O_EXCL, 0644); check("   on one that isn't makes it", (fd >= 0) && !missing(m), (fd < 0) ? -errno : 0, 0);
+    if (fd >= 0) close(fd);
+    unlink(m);
+
+    //** The wrapper let an O_WRONLY descriptor read, and gave EINVAL for writes to an O_RDONLY one
+    printf(" reads and writes on a descriptor that isn't open for them\n");
+    fill(5000); fd = open(f, O_WRONLY);
+    ERRNO("   read() on O_WRONLY is EBADF", read(fd, b, 10), EBADF);
+    ERRNO("   pread() on O_WRONLY is EBADF", pread(fd, b, 10, 0), EBADF);
+    ERRNO("   readv() on O_WRONLY is EBADF", readv(fd, v, 1), EBADF);
+    ERRNO("   preadv() on O_WRONLY is EBADF", preadv(fd, v, 1, 0), EBADF);
+    close(fd);
+    fd = open(f, O_RDONLY);
+    ERRNO("   write() on O_RDONLY is EBADF", write(fd, b, 10), EBADF);
+    ERRNO("   pwrite() on O_RDONLY is EBADF", pwrite(fd, b, 10, 0), EBADF);
+    ERRNO("   writev() on O_RDONLY is EBADF", writev(fd, v, 1), EBADF);
+    ERRNO("   pwritev() on O_RDONLY is EBADF", pwritev(fd, v, 1, 0), EBADF);
+    ERRNO("   write() of 0 bytes on O_RDONLY is EBADF", write(fd, b, 0), EBADF);
+    close(fd);
+    check_file("   after them", 'A', 5000);
+}
+
 int main(int argc, char **argv)
 {
     char b[100] = { 0 }; int fd; long r; struct iovec v[2] = { { b, 50 }, { b+50, 50 } };
@@ -62,6 +126,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[2], "trunc")) { long sz[] = { 5000, 3000000 }; for (int i=0; i<2; i++) { trunc_open(sz[i], O_RDONLY, "r"); trunc_open(sz[i], O_RDWR, "rw"); } }
     if (!strcmp(argv[2], "append")) { append_fcntl(5000); append_fcntl(3000000); }
     if (!strcmp(argv[2], "seekend")) { seek_end(5000); seek_end(3000000); }
+    if (!strcmp(argv[2], "edges")) edges();
     if (!strcmp(argv[2], "readonly")) {
         fill(5000); fd = open(f, O_RDONLY);
         #define ERR(what, call) errno = 0; r = (call); check(what " to a read only file fails", (r == -1) && (errno != 0), r, -1);

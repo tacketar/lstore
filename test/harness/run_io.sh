@@ -9,13 +9,20 @@
 #**             (wq_n), copies of small files racing tier changes, segment copies with nothing to copy, seeking from the
 #**             end, SEEK_CUR from many threads and the position after a truncate, file copies whose source can't be
 #**             opened, local copies that fail, copies without a buffer, the exec bits a copy to a local file gets,
-#**             segment tool changes, truncates that can't empty the segment, I/O over 2G in one call, transfer buffers
-#**             past 2G, the position of a FIFO, FIFO reads and opens that fail, lio_shutdown() with writes still queued
-#**             or dirty data in a file left open
+#**             files made with the exec flag, segment tool changes, truncates that can't empty the segment, the size and
+#**             data attrs while a small file's data moves to the segment, negative truncates, 0 byte writes, opening a
+#**             file that isn't there without the create flag, lio_open_flags() with O_RDONLY, I/O over 2G in one call,
+#**             transfer buffers past 2G and the bytes their copies skip, the position of a FIFO, FIFO reads, writes and
+#**             opens that fail, a FIFO's 2 ends opened by 2 threads, aborting a flock, FIFOs opened with O_NONBLOCK, a
+#**             FIFO renamed or removed through lio_fs while its reader waits, FIFO reads, writes and seeks with an offset
+#**             through lio_fs, O_CREAT on a file that's there checking its own ACL and links checking where they lead,
+#**             opening broken symlinks, a file's exnode loaded while it's open so the cache has 2 segments with its ID,
+#**             a path ACL file that doesn't load, lio_shutdown() with writes still queued or dirty data in a file left
+#**             open
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
 #**   open      open_test: opening with truncate while it's open or not, failed I/O; cpself.sh in both areas; tools.sh
 #**             (the LIO tools with no paths or bad input)
-#**   wrapper   posix_test and wrap_test through the LD_PRELOAD wrapper
+#**   wrapper   posix_test, wrap_test and wfifo_test through the LD_PRELOAD wrapper
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
 #**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas
@@ -70,13 +77,26 @@ race() {
     echo "=== seeking from the end"; r $F seekend; r $E seekend; r $ON $F seekend
     echo "=== SEEK_CUR from many threads, the position after a truncate"; r $F seekcur; r $E seekcur; r $ON $F seekcur
     echo "=== file copies whose source can't be opened, local copies that fail"; r $F cpsrc; r $E cpsrc; r $F l2lerr
-    echo "=== copies without a buffer, the exec bits a copy to a local file gets"; r $F cpleak; r $E cpleak; r $F cpexec; r $E cpexec
+    echo "=== copies without a buffer, the exec bits a copy to a local file gets, files made with the exec flag"
+    r $F cpleak; r $E cpleak; r $F cpexec; r $E cpexec; r $F mkexec; r $E mkexec
     echo "=== truncates that can't empty the segment"; r $F tiertrunc; r $E tiertrunc; r $ON $F tiertrunc
-    echo "=== I/O over 2G in one call, transfer buffers past 2G, segment tool changes"; r $F bigio; r $E bigio; r $F tbufbig; r $F segtool
-    echo "=== the position of a FIFO, FIFO reads and opens that fail"; r $SP $F fifopos; r $SP $F fifoerr; r $SP $F fifoopen
+    echo "=== the size and data attrs while a small file's data moves to the segment"; r $F tierattrs; r $E tierattrs
+    echo "=== negative truncates, 0 byte writes, opening a file that isn't there without the create flag, lio_open_flags() with O_RDONLY"
+    r $F negtrunc; r $E negtrunc; r $F zerowrite; r $E zerowrite; r $ON $F zerowrite; r $F openflags; r $E openflags
+    echo "=== I/O over 2G in one call, transfer buffers past 2G and the bytes their copies skip, segment tool changes"
+    r $F bigio; r $E bigio; r $F tbufbig; r $F tbufskip; r $F segtool
+    echo "=== the position of a FIFO, FIFO reads, writes and opens that fail"; r $SP $F fifopos; r $SP $F fifoerr; r $SP $F fifoopen; r $SP $F fifobad
+    echo "=== a FIFO's 2 ends opened by 2 threads, also with 1 open/close lock for every file, and aborting a flock"
+    r $SP $F fifothread; r $SP --ini-hint-replace lio/open_close_lock_size=1 $F fifothread; r $F flockabort
+    echo "=== FIFOs opened with O_NONBLOCK, a FIFO renamed or removed through lio_fs while its reader waits"; r $SP $F fifononblock; r $SP $F fifofs
+    echo "=== FIFO reads, writes and seeks with an offset through lio_fs, O_CREAT on a file that's there with path ACLs"; r $SP $F fifoespipe; r $F openacl
+    echo "=== opening broken symlinks, 2 segments with the same ID in the cache, a path ACL file that doesn't load"
+    r $F brokenlink; r $F dupseg; r $F aclbad
     echo "=== lio_shutdown() with writes still queued or dirty data in a file left open"; r $F wqshut; r $WQ1 $F wqshut; r $F shutdirty; r $E shutdirty
-    ht_lio lio_rm $F $F.2 $F.nosrc $F.nodst $F.fifo $E $E.2 $E.nosrc $E.nodst > /dev/null 2>&1
-    rm -f "$HT_WORK"/cpsrc_*.dat "$HT_WORK"/l2l_*.dat "$HT_WORK"/cpleak_*.dat "$HT_WORK"/cpexec_*.dat "$HT_WORK"/lfs_special.*
+    ht_lio lio_rm $F $F.2 $F.nosrc $F.nodst $F.fifo $F.fifo2 $E $E.2 $E.nosrc $E.nodst > /dev/null 2>&1
+    ht_lio lio_rm -rd 5 $F.acl $F.aclr $F.bl $F.aclbad > /dev/null 2>&1
+    ht_lio lio_rm $F.dupseg > /dev/null 2>&1
+    rm -f "$HT_WORK"/cpsrc_*.dat "$HT_WORK"/l2l_*.dat "$HT_WORK"/cpleak_*.dat "$HT_WORK"/cpexec_*.dat "$HT_WORK"/lfs_special.* "$HT_WORK"/openacl_*.acl "$HT_WORK"/openacl_*.ini "$HT_WORK"/aclbad_*.acl "$HT_WORK"/aclbad_*.ini
 }
 append() {
     A=@:$HT_NORMAL/append_test_$HT_TAG.dat; AE=@:$HT_ENCRYPTED/append_test_$HT_TAG.dat
@@ -99,17 +119,19 @@ open() {
 }
 wrapper() {
     echo "=== wrapper"
-    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend; do
+    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges; do
         WRAP_HINT="$x" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|'; echo
     done; done; done
     for z in 5000 3000000; do "$H/wrap.sh" "$HT_BIN/wrap_test" "$HT_WRAP_PREFIX$HT_NORMAL/wrap_test_$HT_TAG.dat" $z 2>&1 | tail -1; done
-    ht_lio lio_rm @:$HT_NORMAL/posix_test_$HT_TAG.dat @:$HT_ENCRYPTED/posix_test_$HT_TAG.dat @:$HT_NORMAL/wrap_test_$HT_TAG.dat > /dev/null 2>&1
+    echo "FIFOs: $(WRAP_HINT="$SP" "$H/wrap.sh" "$HT_BIN/wfifo_test" "$HT_WRAP_PREFIX$HT_NORMAL/wfifo_test_$HT_TAG.fifo" 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|')"
+    ht_lio lio_rm @:$HT_NORMAL/posix_test_$HT_TAG.dat @:$HT_ENCRYPTED/posix_test_$HT_TAG.dat @:$HT_NORMAL/wrap_test_$HT_TAG.dat @:$HT_NORMAL/wfifo_test_$HT_TAG.fifo @:$HT_NORMAL/wfifo_test_$HT_TAG.fifo2 > /dev/null 2>&1
+    rm -f "$HT_WORK"/lfs_special.*
 }
 fuse() {
     echo "=== FUSE"
     for api in low high; do
         "$H/fuse.sh" start $api io > /dev/null || { echo "$api: mount failed"; continue; }
-        for m in trunc append readonly seekend; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
+        for m in trunc append readonly seekend edges; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
         rm -f "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat"; "$H/fuse.sh" stop io | grep -v unmounted
     done
 }
@@ -150,7 +172,7 @@ rw() {
     t wq_stream $ON -wq; t aio_stream $ON -aio; t aio -aio; t wq -wq
 }
 
-for p in race_test append_test open_test posix_test wrap_test hit_test ppage_test user_test sym_test psym_test; do ht_prog $p > /dev/null || exit 1; done
+for p in race_test append_test open_test posix_test wrap_test wfifo_test hit_test ppage_test user_test sym_test psym_test; do ht_prog $p > /dev/null || exit 1; done
 sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache counters rw)
 t0=$SECONDS
 for s in "${sections[@]}"; do

@@ -1,5 +1,6 @@
 //** Reproduces suspected races in lio_base_rw.c and lio_core_io.c
 //** usage: race_test LIO_COMMON_OPTIONS path mode [n]
+#define LSTORE_HACK_EXPORT   //** Like liblio, so the skiplist structs are there.  dupseg walks the cache's list of segments
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -1553,6 +1554,7 @@ static void fifo_pos()
 //** checked the same way since it's the other copy a local file's used in.
 #include <malloc.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <gop/tp.h>
 #include "cache/amp.h"
@@ -1621,26 +1623,77 @@ static void cp_exec()
         e = cp_run(1, t.path, 0, ldst); memset(&s, 0, sizeof(s)); stat(ldst, &s);
         check(c[i].what, OKST(e) && ((s.st_mode & 07777) == c[i].want) && local_is(ldst, 1000, 'S'), "status=%d mode=%04o want %04o", e, s.st_mode & 07777, c[i].want);
     }
-    unlink(ldst); rm_file();
+
+    //** Local to local.  An executable source gives the destination its mode.  A source that isn't left the destination's
+    //** exec bits alone
+    struct { const char *what; mode_t src, have, want; } l[] = {
+        { "local to local: plain file over a 0755 file", 0644, 0755, 0644 }, { "local to local: plain file over a 0711 file", 0644, 0711, 0600 },
+        { "local to local: executable over a 0644 file", 0755, 0644, 0755 } };
+    char lsrc[4200]; snprintf(lsrc, sizeof(lsrc), "%s/cpexec_src.dat", w);
+    for (i=0; i<(int)(sizeof(l)/sizeof(l[0])); i++) {
+        unlink(lsrc); wr_local(lsrc, 'L', 2000); chmod(lsrc, l[i].src);
+        unlink(ldst); wr_local(ldst, 'D', 3000); chmod(ldst, l[i].have);
+        e = cp_run(0, lsrc, 0, ldst); memset(&s, 0, sizeof(s)); stat(ldst, &s);
+        check(l[i].what, OKST(e) && ((s.st_mode & 07777) == l[i].want) && local_is(ldst, 2000, 'L'), "status=%d mode=%04o want %04o", e, s.st_mode & 07777, l[i].want);
+    }
+    unlink(lsrc); unlink(ldst); rm_file();
+    RESULT();
+}
+
+//** --- Making a file with the exec flag.  The object service passed the file's type where it wanted a 1 to set the exec
+//** bit so the file was never executable.  The flag's only used when the open makes the file.
+static void mk_exec()
+{
+    struct { const char *what, *mode; int fresh, want; } c[] = {
+        { "open \"w\" makes a plain file", "w", 1, 0 }, { "open \"W\" makes an executable", "W", 1, 1 },
+        { "open \"a\" makes a plain file", "a", 1, 0 }, { "open \"A\" makes an executable", "A", 1, 1 },
+        { "open \"W\" on a plain file that's there leaves it plain", "W", 0, 0 } };
+    lio_fd_t *fd; int i, e, ftype;
+    for (i=0; i<(int)(sizeof(c)/sizeof(c[0])); i++) {
+        rm_file();
+        if (!c[i].fresh) { fd = fopen_lio("w"); wr(fd, 'P', 100, 0); fclose_lio(fd); }
+        fd = fopen_lio(c[i].mode); wr(fd, 'X', 100, 0); fclose_lio(fd);
+        ftype = lio_exists(t.lc, t.creds, t.path);
+        check(c[i].what, (ftype & OS_OBJECT_FILE_FLAG) && (((ftype & OS_OBJECT_EXEC_FLAG) != 0) == c[i].want), "type=%d", ftype);
+    }
+    rm_file();
+    e = gop_sync_exec(lio_create_gop(t.lc, t.creds, t.path, OS_OBJECT_FILE_FLAG|OS_OBJECT_EXEC_FLAG, NULL, NULL, NULL, NULL, NULL, 0));
+    ftype = lio_exists(t.lc, t.creds, t.path);
+    check("lio_create_gop() of an executable", OKST(e) && (ftype & OS_OBJECT_FILE_FLAG) && (ftype & OS_OBJECT_EXEC_FLAG), "status=%d type=%d", e, ftype);
+    rm_file();
     RESULT();
 }
 
 //** --- A FIFO read that fails has to say so.  It came back as 0 bytes read, which looks like the end of the file.  Only
 //** a single range can be read from a FIFO so a read of 2 fails.  So does a read that's interrupted by a signal, which is
 //** sent to a thread waiting on an empty FIFO.  The handler doesn't use SA_RESTART so the read's interrupted.
-static volatile int fe_go = 0, fe_done = 0; static int fe_ret; static lio_fd_t *fe_fd;
+static volatile int fe_go = 0, fe_done = 0; static int fe_ret, fe_write; static lio_fd_t *fe_fd;
 static void fe_sig(int sig) { (void)sig; }
-static void *fe_reader(void *arg)
+static void *fe_thread(void *arg)   //** Reads or writes 5 bytes
 {
-    char b[8];
+    char b[8] = "hello";
     fe_go = 1;
-    fe_ret = lio_read(fe_fd, b, 5, -1, NULL);
+    fe_ret = (fe_write) ? lio_write(fe_fd, b, 5, -1, NULL) : lio_read(fe_fd, b, 5, -1, NULL);
     fe_done = 1;
     return(arg);
 }
+static void fe_interrupt(const char *what, int want, void (*unblock)(lio_fd_t *fd))   //** Starts the thread and signals it until it's interrupted
+{
+    pthread_t th; int i;
+    fe_go = fe_done = 0;
+    pthread_create(&th, NULL, fe_thread, NULL);
+    while (!fe_go) usleep(1000);
+    for (i=0; (i<50) && !fe_done; i++) { usleep(100000); if (!fe_done) pthread_kill(th, SIGRTMIN+3); }  //** Until it's interrupted
+    if (!fe_done) { unblock(fe_fd); printf("  it wasn't interrupted.  Unblocked it\n"); }
+    pthread_join(th, NULL);
+    check(what, fe_ret == want, "returned %d want %d", fe_ret, want);
+}
+static void fe_give(lio_fd_t *fd) { lio_write(fd, "xxxxx", 5, -1, NULL); }
+static int fe_sfd_drain = -1;
+static void fe_drain(lio_fd_t *fd) { char b[65536]; while (read(fe_sfd_drain, b, sizeof(b)) > 0) {} }
 static void fifo_err()
 {
-    char p[1024], sf[4200], b[16]; lio_fd_t *fd; int n, m, i; ex_tbx_iovec_t ex[2]; tbx_tbuf_t tb; struct sigaction sa; pthread_t th;
+    char p[1024], sf[4200], b[16], fill[65536]; lio_fd_t *fd; int n, m, wfd, rfd, nfill; ex_tbx_iovec_t ex[2]; tbx_tbuf_t tb; struct sigaction sa;
     snprintf(p, sizeof(p), "%s.fifo", t.path);
     gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
     fd = open_at(p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_FIFO_MODE);
@@ -1649,23 +1702,63 @@ static void fifo_err()
     n = lio_write(fd, "hello", 5, -1, NULL);
     tbx_tbuf_single(&tb, 10, b); ex_iovec_single(&ex[0], 0, 2); ex_iovec_single(&ex[1], 2, 3);
     m = lio_read_ex(fd, 2, ex, &tb, 0, NULL);
-    check("read 2 ranges at once", m < 0, "returned %d", m);
+    check("read 2 ranges at once", m == -EINVAL, "returned %d want %d", m, -EINVAL);
     memset(b, 0, sizeof(b)); m = lio_read(fd, b, 5, -1, NULL);
     check("   then a plain read gets what was written", (n == 5) && (m == 5) && (memcmp(b, "hello", 5) == 0), "write=%d read=%d got=%.5s", n, m, b);
 
     memset(&sa, 0, sizeof(sa)); sa.sa_handler = fe_sig; sigemptyset(&sa.sa_mask); sa.sa_flags = 0;
     sigaction(SIGRTMIN+3, &sa, NULL);
-    fe_fd = fd;
-    pthread_create(&th, NULL, fe_reader, NULL);
-    while (!fe_go) usleep(1000);
-    for (i=0; (i<50) && !fe_done; i++) { usleep(100000); if (!fe_done) pthread_kill(th, SIGRTMIN+3); }  //** Until it's interrupted
-    if (!fe_done) { lio_write(fd, "xxxxx", 5, -1, NULL); printf("  the read wasn't interrupted.  Gave it something to read\n"); }
-    pthread_join(th, NULL);
-    check("read interrupted by a signal", fe_ret < 0, "returned %d", fe_ret);
+    fe_fd = fd; fe_write = 0;
+    fe_interrupt("read interrupted by a signal", -EINTR, fe_give);
     n = lio_write(fd, "world", 5, -1, NULL); memset(b, 0, sizeof(b)); m = lio_read(fd, b, 5, -1, NULL);
     check("   the FIFO still works", (n == 5) && (m == 5) && (memcmp(b, "world", 5) == 0), "write=%d read=%d got=%.5s", n, m, b);
+
+    //** Writes.  The FIFO's filled through its local end so the next write waits
+    m = lio_write_ex(fd, 2, ex, &tb, 0, NULL);
+    check("write 2 ranges at once", m == -EINVAL, "returned %d want %d", m, -EINVAL);
+    wfd = open(sf, O_WRONLY|O_NONBLOCK); rfd = open(sf, O_RDONLY|O_NONBLOCK); memset(fill, 'f', sizeof(fill)); nfill = 0;
+    if ((wfd < 0) || (rfd < 0)) {
+        check("open the FIFO's local end", 0, "errno=%d", errno);
+    } else {
+        while ((n = write(wfd, fill, sizeof(fill))) > 0) nfill += n;
+        fe_write = 1; fe_sfd_drain = rfd;
+        fe_interrupt("write to a full FIFO interrupted by a signal", -EINTR, fe_drain);
+        fe_drain(fd); fe_write = 0;
+        n = lio_write(fd, "again", 5, -1, NULL); memset(b, 0, sizeof(b)); m = lio_read(fd, b, 5, -1, NULL);
+        check("   the FIFO still works", (nfill > 0) && (n == 5) && (m == 5) && (memcmp(b, "again", 5) == 0), "filled=%d write=%d read=%d got=%.5s", nfill, n, m, b);
+    }
+    if (wfd >= 0) close(wfd);
+    if (rfd >= 0) close(rfd);
     CLOSE_OK("   close", fd);
     gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); unlink(sf);
+    check("   removed", lio_exists(t.lc, t.creds, p) == 0, "type=%d", lio_exists(t.lc, t.creds, p));
+    RESULT();
+}
+
+//** --- A FIFO whose local end can't be made.  The open's failure path logged the path after it freed it.  The prefix of
+//** the local ends is pointed at a directory that isn't there.  The path's only printed when the client's notify log is
+//** on, as it is in the harness's setup.
+static char fb_prefix[] = "/nonexistent_lio_harness_dir/lfs_special.";
+static void fifo_bad()
+{
+    char p[1024], sf[4200], b[8], *sp; lio_fd_t *fd = NULL; int e, n, m;
+    snprintf(p, sizeof(p), "%s.fifo", t.path);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
+    sp = t.lc->special_file_prefix; t.lc->special_file_prefix = fb_prefix;
+    e = gop_sync_exec(lio_open_gop(t.lc, t.creds, p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_FIFO_MODE, NULL, &fd, 60));
+    t.lc->special_file_prefix = sp;
+    check("open when its local end can't be made", !OKST(e) && (fd == NULL), "status=%d", e);
+    if (fd) fclose_lio(fd);
+
+    fd = NULL; e = gop_sync_exec(lio_open_gop(t.lc, t.creds, p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_FIFO_MODE, NULL, &fd, 60));
+    check("   it opens once it can be", OKST(e) && fd, "status=%d", e);
+    if (fd) {
+        snprintf(sf, sizeof(sf), "%s" XIDT, t.lc->special_file_prefix, fd->fh->ino);
+        n = lio_write(fd, "hello", 5, -1, NULL); memset(b, 0, sizeof(b)); m = lio_read(fd, b, 5, -1, NULL);
+        check("   and works", (n == 5) && (m == 5) && (memcmp(b, "hello", 5) == 0), "write=%d read=%d got=%.5s", n, m, b);
+        fclose_lio(fd); unlink(sf);
+    }
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
     check("   removed", lio_exists(t.lc, t.creds, p) == 0, "type=%d", lio_exists(t.lc, t.creds, p));
     RESULT();
 }
@@ -1794,7 +1887,890 @@ static void tbuf_big()
     e = tbx_tbuf_copy(&ts, 0, &td, 0, 2049*MI, 0);
     alarm(0);
     check("copy 2G+1M in one go", (e == 0) && (small[100] == 'X') && (small[MI-1] == 'Y'), "returned %d got '%c' '%c'", e, small[100] ? small[100] : '0', small[MI-1] ? small[MI-1] : '0');
+
+    //** Positions of 4G or more in a buffer made of pieces.  Where the piece that was found starts is kept for the next
+    //** call, and it was an int.  So the next call started at the wrong place.  The 5 pieces of 1G are all the same 1G.
+    {
+        char *p1, *p2;
+        for (i=0; i<5; i++) { v[i].iov_base = big; v[i].iov_len = 1024*MI; }
+        tbx_tbuf_vec(&td, 5*1024*MI, 5, v);
+        tbx_tbuf_var_init(&tv); tv.nbytes = 4096; e = tbx_tbuf_next(&td, 4096*MI + 10, &tv); p1 = (e == TBUFFER_OK) ? tv.buffer[0].iov_base : NULL;
+        tv.nbytes = 4096; e = tbx_tbuf_next(&td, 4096*MI + 20, &tv); p2 = (e == TBUFFER_OK) ? tv.buffer[0].iov_base : NULL;
+        check("tbx_tbuf_next() at 4G+10 then 4G+20 of 1G pieces", (p1 == big + 10) && (p2 == big + 20), "at base%+" PRId64 " then base%+" PRId64, (int64_t)(p1 - big), (int64_t)(p2 - big));
+    }
     munmap(big, BIO_BIG); free(small); free(v);
+    RESULT();
+}
+
+//** --- tbx_tbuf_copy() returns how many bytes it skipped since a piece had no memory.  It returned only the last piece
+//** skipped.  A count past 2G that's returned as an int is capped so it can't look like nothing was skipped.
+static void tbuf_skip()
+{
+    char a[100], b[300], c[50], d[1050]; tbx_iovec_t v[5], vb[2]; tbx_tbuf_t ts, td; int e, bad; ex_off_t first;
+    memset(a, 'A', sizeof(a)); memset(b, 'B', sizeof(b)); memset(c, 'C', sizeof(c));
+    v[0].iov_base = a; v[0].iov_len = 100; v[1].iov_base = NULL; v[1].iov_len = 200; v[2].iov_base = b; v[2].iov_len = 300;
+    v[3].iov_base = NULL; v[3].iov_len = 400; v[4].iov_base = c; v[4].iov_len = 50;
+    tbx_tbuf_vec(&ts, 1050, 5, v); tbx_tbuf_single(&td, 1050, d);
+
+    memset(d, 'x', sizeof(d)); e = tbx_tbuf_copy(&ts, 0, &td, 0, 1050, 1);
+    bad = count_bad(d, 0, 100, 'A', &first) + count_bad(d, 100, 300, 0, &first) + count_bad(d, 300, 600, 'B', &first) + count_bad(d, 600, 1000, 0, &first) + count_bad(d, 1000, 1050, 'C', &first);
+    check("copy 1050 bytes with 2 pieces missing, blanking them", (e == 600) && (bad == 0), "returned %d want 600.  bad bytes=%d", e, bad);
+    memset(d, 'x', sizeof(d)); e = tbx_tbuf_copy(&ts, 0, &td, 0, 1050, 0);
+    bad = count_bad(d, 0, 100, 'A', &first) + count_bad(d, 100, 300, 'x', &first) + count_bad(d, 300, 600, 'B', &first) + count_bad(d, 600, 1000, 'x', &first) + count_bad(d, 1000, 1050, 'C', &first);
+    check("   without blanking them", (e == 600) && (bad == 0), "returned %d want 600.  bad bytes=%d", e, bad);
+    e = tbx_tbuf_copy(&td, 0, &ts, 0, 1050, 0);
+    check("   copying into it", e == 600, "returned %d want 600", e);
+
+    vb[0].iov_base = NULL; vb[0].iov_len = 4096*MI; vb[1].iov_base = NULL; vb[1].iov_len = 4096*MI;
+    tbx_tbuf_vec(&ts, 4096*MI, 1, &vb[0]); tbx_tbuf_vec(&td, 4096*MI, 1, &vb[1]);
+    e = tbx_tbuf_copy(&ts, 0, &td, 0, 4096*MI, 0);
+    check("4G skipped", e > 0, "returned %d", e);
+    RESULT();
+}
+
+//** --- When a small file's data moves to the segment the new exnode's stored right away.  The size was stored with it, as
+//** 0, but the data attribute's left as it was until the close.  Which tier the file's in comes from the data attribute,
+//** so the size has to match it.  Until the close, or if it never happens, the file looked like the old data with a size
+//** of 0.  Now neither is touched until they're stored together.
+static int attr_get(const char *key, ex_off_t *n)   //** Returns the attribute's length, -1 if it's missing, and its value as a number
+{
+    char *v = NULL, s[64]; int vs = -t.lc->max_attr, len;
+    lio_getattr(t.lc, t.creds, t.path, NULL, (char *)key, (void **)&v, &vs);
+    len = (v && (vs >= 0)) ? vs : -1;
+    if (n) { *n = -1; if ((len > 0) && (len < (int)sizeof(s))) { memcpy(s, v, len); s[len] = 0; *n = strtoll(s, NULL, 10); } }
+    if (v) lib_free(v);
+    return(len);
+}
+static void tier_attrs()
+{
+    struct { const char *what; int how; ex_off_t size; char c; } c[] = {
+        { "100 byte file, write at 2M", 0, 2*MI+10, 'A' }, { "100 byte file, truncate to 3M", 1, 3*MI, 'A' },
+        { "100 byte file, unstored write, then a write at 2M", 2, 2*MI+10, 'C' } };
+    lio_fd_t *fd; ex_off_t sz; int i, e, dl;
+
+    for (i=0; i<3; i++) {
+        fill('A', 100); fd = fopen_lio("r+");
+        if (c[i].how == 2) wr(fd, 'C', 200, 0);   //** Only in memory.  What's stored is still the 100 bytes
+        if (c[i].how == 1) {
+            e = gop_sync_exec(lio_truncate_gop(fd, 3*MI));
+        } else {
+            e = (wr(fd, 'B', 10, 2*MI) == 10) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;
+        }
+        check(c[i].what, OKST(e) && (fd->fh->data_size == -1), "status=%d data_size=" XOT " (-1 is the segment)", e, fd->fh->data_size);
+        dl = attr_get("system.exnode.data", NULL); attr_get("system.exnode.size", &sz);
+        check("   while it's open the size and data attrs still match", (sz == 100) && (dl == 100), "system.exnode.size=" XOT " system.exnode.data is %d bytes", sz, dl);
+        CLOSE_OK("   close", fd);
+        dl = attr_get("system.exnode.data", NULL); attr_get("system.exnode.size", &sz);
+        check("   after the close the size is stored and the data attr's gone", (sz == c[i].size) && (dl <= 0), "system.exnode.size=" XOT " want " XOT " system.exnode.data is %d bytes", sz, c[i].size, dl);
+        fd = fopen_lio("r");
+        check_bytes("   the data", fd, 0, 100, c[i].c);
+        fclose_lio(fd);
+    }
+    RESULT();
+}
+
+//** --- A negative truncate fails with EINVAL.  It returned success after clearing a byte in front of the buffer holding a
+//** small file's data, and left the file empty.  An empty file has no buffer so it crashed.  Only files in the metadata are
+//** used.  On a library without the fix a file in the segment would send a negative truncate to the depots.
+static void neg_trunc()
+{
+    lio_fd_t *fd; gop_op_status_t st;
+
+    fill('A', 100); fd = fopen_lio("r+");
+    st = gop_sync_exec_status(lio_truncate_gop(fd, -1));
+    check("truncate a 100 byte file to -1 is EINVAL", !OKST(st.op_status) && (st.error_code == -EINVAL), "status=%d error=%d", st.op_status, st.error_code);
+    check("   size", lio_size(fd) == 100, "size=" XOT, lio_size(fd));
+    CLOSE_OK("   close", fd);
+    fd = fopen_lio("r"); check("   size after the close", lio_size(fd) == 100, "size=" XOT, lio_size(fd)); check_bytes("   the data", fd, 0, 100, 'A'); fclose_lio(fd);
+
+    fd = fopen_lio("w+");
+    st = gop_sync_exec_status(lio_truncate_gop(fd, -1));
+    check("truncate an empty file to -1 is EINVAL", !OKST(st.op_status) && (st.error_code == -EINVAL), "status=%d error=%d", st.op_status, st.error_code);
+    check("   size", lio_size(fd) == 0, "size=" XOT, lio_size(fd));
+    CLOSE_OK("   close", fd);
+    RESULT();
+}
+
+//** --- A write of 0 bytes does nothing and returns 0, like write().  A small file kept in the metadata grew to the write's
+//** offset, and one in the segment failed with EIO since the segment won't do a 0 byte write.
+static void zero_write()
+{
+    struct { const char *what; ex_off_t size; } c[] = { { "100 byte file in the metadata", 100 }, { "2M file in the segment", 2*MI } };
+    lio_fd_t *fd; char b[16]; tbx_iovec_t v[1]; ex_tbx_iovec_t ex; tbx_tbuf_t tb; gop_op_status_t st; ex_off_t want, sz; int i, n;
+
+    memset(b, 'B', sizeof(b));
+    for (i=0; i<2; i++) {
+        want = c[i].size;
+        printf("  %s\n", c[i].what);
+        fill('A', want); fd = fopen_lio("r+");
+        n = lio_write(fd, b, 0, want + 500, NULL); check("   lio_write() of 0 bytes past the end returns 0", n == 0, "returned %d", n);
+        n = lio_write(fd, b, 0, -1, NULL); check("   at the current position", n == 0, "returned %d", n);
+        v[0].iov_base = b; v[0].iov_len = 0; n = lio_writev(fd, v, 1, 0, want + 1000, NULL); check("   lio_writev()", n == 0, "returned %d", n);
+        ex.offset = want + 2000; ex.len = 0; tbx_tbuf_single(&tb, 0, b);
+        st = gop_sync_exec_status(lio_write_ex_gop(fd, 1, &ex, &tb, 0, NULL)); check("   lio_write_ex()", OKST(st.op_status) && (st.error_code == 0), "status=%d returned=%d", st.op_status, st.error_code);
+        check("   size", lio_size(fd) == want, "size=" XOT " want " XOT, lio_size(fd), want);
+        CLOSE_OK("   close", fd);
+        attr_get("system.exnode.size", &sz); check("   stored size", sz == want, "system.exnode.size=" XOT " want " XOT, sz, want);
+        fd = fopen_lio("r"); check_bytes("   the data", fd, 0, want, 'A'); fclose_lio(fd);
+    }
+    fill('A', 100); fd = fopen_lio("r"); n = lio_write(fd, b, 0, 0, NULL);
+    check("0 bytes to a read only handle still fails", n < 0, "returned %d", n); fclose_lio(fd);
+    RESULT();
+}
+
+//** --- Opening a file that isn't there only makes it with LIO_CREATE_MODE, like open() without O_CREAT.  Writing was
+//** enough.  And for O_RDONLY lio_open_flags() kept just LIO_READ_MODE, dropping O_EXCL, O_TRUNC and O_APPEND.
+static int open_st(const char *p, int flags, lio_fd_t **fd)   //** Returns 0 or the open's error
+{
+    gop_op_status_t st;
+    *fd = NULL;
+    st = gop_sync_exec_status(lio_open_gop(t.lc, t.creds, (char *)p, flags, NULL, fd, 60));
+    return((*fd) ? 0 : st.error_code);
+}
+static void open_flags()
+{
+    struct { const char *what; int flags, err; } c[] = {
+        { "LIO_READ_MODE", LIO_READ_MODE|LIO_FILE_MODE, -ENOENT },
+        { "LIO_WRITE_MODE", LIO_WRITE_MODE|LIO_FILE_MODE, -ENOENT },
+        { "LIO_RW_MODE", LIO_RW_MODE|LIO_FILE_MODE, -ENOENT },
+        { "LIO_WRITE_MODE|LIO_EXCL_MODE", LIO_WRITE_MODE|LIO_EXCL_MODE|LIO_FILE_MODE, -ENOENT },
+        { "lio_fopen_flags(r+)", lio_fopen_flags("r+"), -ENOENT },
+        { "lio_open_flags(O_WRONLY)", lio_open_flags(O_WRONLY, 0), -ENOENT },
+        { "lio_open_flags(O_RDWR|O_TRUNC)", lio_open_flags(O_RDWR|O_TRUNC, 0), -ENOENT },
+        { "lio_fopen_flags(w)", lio_fopen_flags("w"), 0 },
+        { "lio_fopen_flags(a)", lio_fopen_flags("a"), 0 },
+        { "LIO_READ_MODE|LIO_CREATE_MODE", LIO_READ_MODE|LIO_CREATE_MODE|LIO_FILE_MODE, 0 },
+        { "lio_open_flags(O_RDONLY|O_CREAT|O_EXCL)", lio_open_flags(O_RDONLY|O_CREAT|O_EXCL, 0644), 0 } };
+    char p[1024]; lio_fd_t *fd; int i, e, ftype, f;
+
+    snprintf(p, sizeof(p), "%s.nofile", t.path);
+    printf("  opening a file that isn't there\n");
+    for (i=0; i<(int)(sizeof(c)/sizeof(c[0])); i++) {
+        gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
+        e = open_st(p, c[i].flags, &fd);
+        ftype = lio_exists(t.lc, t.creds, p);
+        if (c[i].err) {
+            check(c[i].what, (fd == NULL) && (e == c[i].err) && (ftype == 0), "error=%d want %d, made=%s", e, c[i].err, ftype ? "yes" : "no");
+        } else {
+            check(c[i].what, (fd != NULL) && (ftype != 0), "error=%d made=%s", e, ftype ? "yes" : "no");
+        }
+        if (fd) fclose_lio(fd);
+    }
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
+
+    printf("  lio_open_flags() with O_RDONLY\n");
+    f = lio_open_flags(O_RDONLY|O_CREAT|O_EXCL, 0644);
+    check("O_RDONLY|O_CREAT|O_EXCL keeps EXCL and CREATE", (f & LIO_EXCL_MODE) && (f & LIO_CREATE_MODE) && (f & LIO_READ_MODE) && !(f & LIO_WRITE_MODE), "flags=%d", f);
+    f = lio_open_flags(O_RDONLY|O_TRUNC, 0); check("O_RDONLY|O_TRUNC keeps TRUNC", (f & LIO_TRUNCATE_MODE) && (f & LIO_READ_MODE), "flags=%d", f);
+    f = lio_open_flags(O_RDONLY|O_APPEND, 0); check("O_RDONLY|O_APPEND keeps APPEND", (f & LIO_APPEND_MODE) && (f & LIO_READ_MODE), "flags=%d", f);
+    fill('A', 100);
+    e = open_st(t.path, lio_open_flags(O_RDONLY|O_CREAT|O_EXCL, 0644), &fd);
+    check("O_RDONLY|O_CREAT|O_EXCL on a file that's there is EEXIST", (fd == NULL) && (e == -EEXIST), "error=%d", e);
+    if (fd) fclose_lio(fd);
+
+    //** O_RDONLY|O_CREAT opened it as a writer.  With the internal locks that's a write lock, held until the close, so
+    //** another reader waited for it.  The 2nd open only waits 5s
+    printf("  O_RDONLY|O_CREAT on a file that's there\n");
+    e = open_st(t.path, lio_open_flags(O_RDONLY|O_CREAT, 0644), &fd);
+    check("opens it read only", fd && (fd->rw_mode == LIO_READ_MODE) && (fd->fh->ref_write == 0), "error=%d rw_mode=%d writers=%d", e, fd ? fd->rw_mode : -1, fd ? fd->fh->ref_write : -1);
+    if (fd) fclose_lio(fd);
+    {
+        lio_fd_t *fd2 = NULL; apr_time_t start; double dt;
+        fd = NULL; gop_sync_exec(lio_open_gop(t.lc, t.creds, t.path, lio_open_flags(O_RDONLY|O_CREAT, 0644)|LIO_ILOCK_MODE, NULL, &fd, 10));
+        start = apr_time_now();
+        gop_sync_exec(lio_open_gop(t.lc, t.creds, t.path, LIO_READ_MODE|LIO_ILOCK_MODE, NULL, &fd2, 5));
+        dt = (double)(apr_time_now() - start) / APR_USEC_PER_SEC;
+        check("   with the internal locks another reader opens it while it's open", fd && fd2 && (dt < 4), "1st=%d 2nd=%d after %.1fs", fd ? 1 : 0, fd2 ? 1 : 0, dt);
+        if (fd2) fclose_lio(fd2);
+        if (fd) fclose_lio(fd);
+    }
+    rm_file();
+    RESULT();
+}
+
+//** --- A FIFO's reader and writer opened by 2 threads in this process.  Opening a FIFO for reading waits for a writer, and
+//** it waited holding the open/close lock for the FIFO's inode.  The writer's open needed the same lock so neither finished,
+//** and other files' opens and closes that used that lock waited too.  The harness also runs this with 1 lock so every file
+//** shares it.  The 2nd pass removes the local end first so both opens make it.
+static lio_fd_t *ft_rfd = NULL;
+static void *ft_reader(void *arg) { gop_sync_exec(lio_open_gop(t.lc, t.creds, (char *)arg, LIO_READ_MODE, NULL, &ft_rfd, 60)); return(NULL); }
+static void fifo_thread()
+{
+    char p[1024], sf[4200], b[8]; lio_fd_t *fd, *wfd, *ofd; pthread_t th; int i, k, n, m;
+    snprintf(p, sizeof(p), "%s.fifo", t.path);
+    printf("  open/close locks: %d\n", t.lc->open_close_lock_size);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
+    fd = fopen_lio("w"); fclose_lio(fd);  //** The other file
+    fd = open_at(p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_FIFO_MODE);
+    snprintf(sf, sizeof(sf), "%s" XIDT, t.lc->special_file_prefix, fd->fh->ino);
+    fclose_lio(fd);
+
+    signal(SIGALRM, hung); alarm(90);
+    for (i=0; i<2; i++) {
+        if (i == 1) unlink(sf);
+        ft_rfd = wfd = ofd = NULL;
+        pthread_create(&th, NULL, ft_reader, p);
+        usleep(500000);  //** So the reader's waiting for a writer
+        gop_sync_exec(lio_open_gop(t.lc, t.creds, t.path, LIO_READ_MODE, NULL, &ofd, 60));
+        check(i ? "   another file opens while it waits" : "another file opens while the reader waits", ofd != NULL, "opened=%d", ofd ? 1 : 0);
+        if (ofd) fclose_lio(ofd);
+        gop_sync_exec(lio_open_gop(t.lc, t.creds, p, LIO_WRITE_MODE, NULL, &wfd, 60));
+        if (wfd == NULL) { k = open(sf, O_WRONLY|O_NONBLOCK); if (k != -1) close(k); }  //** Let the reader go
+        pthread_join(th, NULL);
+        n = m = -1; memset(b, 0, sizeof(b));
+        if (wfd && ft_rfd) { n = lio_write(wfd, "hello", 5, -1, NULL); m = lio_read(ft_rfd, b, 5, -1, NULL); }
+        check(i ? "   again without the local end, both make it" : "   then the writer opens and the data gets through", wfd && ft_rfd && (n == 5) && (m == 5) && (memcmp(b, "hello", 5) == 0),
+            "writer=%d reader=%d write=%d read=%d got=%.5s", wfd ? 1 : 0, ft_rfd ? 1 : 0, n, m, b);
+        if (wfd) fclose_lio(wfd);
+        if (ft_rfd) fclose_lio(ft_rfd);
+    }
+    alarm(0);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); unlink(sf); rm_file();
+    check("   removed", lio_exists(t.lc, t.creds, p) == 0, "type=%d", lio_exists(t.lc, t.creds, p));
+    RESULT();
+}
+
+//** --- lio_flock_abort_gop() before the lock starts, while it waits, and after it's done.  After it was done the abort
+//** used the OS lock's gop, which had been freed.  Before it started the abort was lost, so the lock was still tried.
+static void flock_abort()
+{
+    lio_fd_t *fd1, *fd2; gop_op_generic_t *g; gop_op_status_t s, a; apr_time_t start; double dt;
+    fd1 = fopen_lio("w"); fd2 = fopen_lio("r+");
+    signal(SIGALRM, hung); alarm(90);
+
+    g = lio_flock_gop(fd2, OS_MODE_WRITE_BLOCKING, NULL, 30);  //** It's not locked so the lock works if it's tried
+    a = gop_sync_exec_status(lio_flock_abort_gop(fd2, g));
+    gop_waitall(g); s = gop_get_status(g); gop_free(g, OP_DESTROY);
+    check("abort before the lock starts", OKST(a.op_status) && !OKST(s.op_status), "abort=%d lock=%d", a.op_status, s.op_status);
+
+    g = lio_flock_gop(fd1, OS_MODE_WRITE_BLOCKING, NULL, 30);
+    gop_waitall(g); s = gop_get_status(g);
+    a = gop_sync_exec_status(lio_flock_abort_gop(fd1, g));
+    gop_free(g, OP_DESTROY);
+    check("lock it", OKST(s.op_status), "lock=%d", s.op_status);
+    check("abort after it's locked fails, there's nothing to abort", !OKST(a.op_status), "abort=%d", a.op_status);
+
+    g = lio_flock_gop(fd2, OS_MODE_WRITE_BLOCKING, NULL, 30);
+    gop_start_execution(g); sleep(2);
+    start = apr_time_now();
+    a = gop_sync_exec_status(lio_flock_abort_gop(fd2, g));
+    gop_waitall(g); s = gop_get_status(g); gop_free(g, OP_DESTROY);
+    dt = (double)(apr_time_now() - start) / APR_USEC_PER_SEC;
+    check("abort another handle's lock while it waits", OKST(a.op_status) && !OKST(s.op_status) && (dt < 10), "abort=%d lock=%d returned %.1fs after the abort, the timeout's 30s", a.op_status, s.op_status, dt);
+
+    gop_sync_exec(lio_flock_gop(fd1, OS_MODE_UNLOCK, NULL, 30));
+    s = gop_sync_exec_status(lio_flock_gop(fd2, OS_MODE_WRITE_BLOCKING, NULL, 30));
+    check("   it gets the lock after the 1st unlocks", OKST(s.op_status), "lock=%d", s.op_status);
+    gop_sync_exec(lio_flock_gop(fd2, OS_MODE_UNLOCK, NULL, 30));
+    alarm(0);
+    fclose_lio(fd2); fclose_lio(fd1); rm_file();
+    RESULT();
+}
+
+//** --- O_NONBLOCK on a FIFO.  lio_open_flags() dropped it so a FIFO opened for reading waited for a writer, and one opened
+//** for writing with no reader waited instead of failing with ENXIO.  lio_nonblock_enable() turns it on and off for an
+//** open FIFO, like fcntl(F_SETFL).  On a library without the fix the 1st open waits until the alarm.
+static void fifo_nonblock()
+{
+    char p[1024], sf[4200], b[8]; lio_fd_t *fd, *rfd, *wfd; int e, n, m;
+    snprintf(p, sizeof(p), "%s.fifo", t.path);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
+    fd = open_at(p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_FIFO_MODE);
+    snprintf(sf, sizeof(sf), "%s" XIDT, t.lc->special_file_prefix, fd->fh->ino);
+    fclose_lio(fd);
+    check("lio_open_flags(O_RDONLY|O_NONBLOCK) keeps it", lio_open_flags(O_RDONLY|O_NONBLOCK, 0) & LIO_NONBLOCK_MODE, "flags=%d", lio_open_flags(O_RDONLY|O_NONBLOCK, 0));
+
+    signal(SIGALRM, hung); alarm(60);
+    e = open_st(p, LIO_WRITE_MODE|LIO_NONBLOCK_MODE, &wfd);
+    check("open for writing with no reader is ENXIO", (wfd == NULL) && (e == -ENXIO), "error=%d want %d", e, -ENXIO);
+    if (wfd) fclose_lio(wfd);
+
+    e = open_st(p, LIO_READ_MODE|LIO_NONBLOCK_MODE, &rfd);
+    check("open for reading doesn't wait for a writer", rfd != NULL, "error=%d", e);
+    e = open_st(p, LIO_WRITE_MODE|LIO_NONBLOCK_MODE, &wfd);
+    check("   then one for writing opens", wfd != NULL, "error=%d", e);
+    if (rfd && wfd) {
+        n = lio_read(rfd, b, 5, -1, NULL);
+        check("   reading it empty is EAGAIN", n == -EAGAIN, "returned %d want %d", n, -EAGAIN);
+        n = lio_write(wfd, "hello", 5, -1, NULL); memset(b, 0, sizeof(b)); m = lio_read(rfd, b, 5, -1, NULL);
+        check("   the data gets through", (n == 5) && (m == 5) && (memcmp(b, "hello", 5) == 0), "write=%d read=%d got=%.5s", n, m, b);
+        e = lio_nonblock_enable(rfd, 0);
+        n = lio_write(wfd, "again", 5, -1, NULL); memset(b, 0, sizeof(b)); m = lio_read(rfd, b, 5, -1, NULL);
+        check("lio_nonblock_enable() off then a read", (e == 0) && !(rfd->mode & LIO_NONBLOCK_MODE) && (n == 5) && (m == 5) && (memcmp(b, "again", 5) == 0), "returned %d write=%d read=%d got=%.5s", e, n, m, b);
+        e = lio_nonblock_enable(rfd, 1); n = lio_read(rfd, b, 5, -1, NULL);
+        check("   back on, reading it empty is EAGAIN", (e == 0) && (rfd->mode & LIO_NONBLOCK_MODE) && (n == -EAGAIN), "returned %d read=%d", e, n);
+    }
+    if (wfd) CLOSE_OK("   close the writer", wfd);
+    if (rfd) CLOSE_OK("   close the reader", rfd);
+
+    e = open_st(p, LIO_RW_MODE, &fd);  //** O_RDWR doesn't wait.  On a regular file the flag does nothing
+    check("lio_nonblock_enable() on a FIFO opened without it", fd && (lio_nonblock_enable(fd, 1) == 0) && (lio_read(fd, b, 5, -1, NULL) == -EAGAIN), "error=%d", e);
+    if (fd) fclose_lio(fd);
+    alarm(0);
+    fill('A', 100); fd = fopen_lio("r");
+    e = lio_nonblock_enable(fd, 1); n = lio_read(fd, b, 5, 0, NULL);
+    check("   and on a regular file", (e == 0) && (n == 5), "returned %d read=%d", e, n);
+    fclose_lio(fd); rm_file();
+
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); unlink(sf);
+    check("   removed", lio_exists(t.lc, t.creds, p) == 0, "type=%d", lio_exists(t.lc, t.creds, p));
+    RESULT();
+}
+
+//** --- Renaming or removing a FIFO through lio_fs while its reader waits for a writer in the same process.  lio_fs_open()
+//** held the path until the open returned, and a FIFO's reader only returns once a writer opens.  The rename or remove
+//** waited for the path and new opens of it waited for them, so the writer never opened.  On a library without the fix
+//** the rename waits until the alarm.
+static lio_fs_t *ff_fs; static lio_fd_t *ff_rfd;
+static void *ff_reader(void *arg) { ff_rfd = lio_fs_open(ff_fs, NULL, (char *)arg, LIO_READ_MODE); return(NULL); }
+static void fifo_fs()
+{
+    char p[1024], p2[1024], sf[4200], b[8]; lio_fd_t *fd, *wfd; pthread_t th; int e, k, n, m;
+    snprintf(p, sizeof(p), "%s.fifo", t.path); snprintf(p2, sizeof(p2), "%s.fifo2", t.path);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); gop_sync_exec(lio_remove_gop(t.lc, t.creds, p2, NULL, 0));
+    fd = open_at(p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_FIFO_MODE);
+    snprintf(sf, sizeof(sf), "%s" XIDT, t.lc->special_file_prefix, fd->fh->ino);
+    fclose_lio(fd);
+    ff_fs = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid());
+    signal(SIGALRM, hung); alarm(90);
+
+    ff_rfd = NULL; pthread_create(&th, NULL, ff_reader, p);
+    usleep(500000);  //** So the reader's waiting for a writer
+    e = lio_fs_rename(ff_fs, NULL, p, p2);
+    check("rename it while the reader waits", e == 0, "returned %d", e);
+    wfd = lio_fs_open(ff_fs, NULL, p2, LIO_WRITE_MODE);
+    if (wfd == NULL) { k = open(sf, O_WRONLY|O_NONBLOCK); if (k != -1) close(k); }  //** Let the reader go
+    pthread_join(th, NULL);
+    n = m = -1; memset(b, 0, sizeof(b));
+    if (wfd && ff_rfd) { n = lio_fs_write(ff_fs, wfd, "hello", 5); m = lio_fs_read(ff_fs, ff_rfd, b, 5); }
+    check("   the writer opens the new name and the data gets through", wfd && ff_rfd && (n == 5) && (m == 5) && (memcmp(b, "hello", 5) == 0),
+        "writer=%d reader=%d write=%d read=%d got=%.5s", wfd ? 1 : 0, ff_rfd ? 1 : 0, n, m, b);
+    if (wfd) lio_fs_close(ff_fs, wfd);
+    if (ff_rfd) lio_fs_close(ff_fs, ff_rfd);
+
+    //** Like unlink() it's removed when the reader closes.  The reader's let go through the local end
+    ff_rfd = NULL; pthread_create(&th, NULL, ff_reader, p2);
+    usleep(500000);
+    e = lio_fs_object_remove(ff_fs, NULL, p2, OS_OBJECT_FILE_FLAG);
+    check("remove it while the reader waits", e == 0, "returned %d", e);
+    for (n=0; ((k = open(sf, O_WRONLY|O_NONBLOCK)) == -1) && (n < 50); n++) usleep(100000);  //** ENXIO until the reader's waiting
+    pthread_join(th, NULL);
+    check("   the reader opens", ff_rfd != NULL, "reader=%d local end=%d", ff_rfd ? 1 : 0, k);
+    if (k != -1) close(k);
+    if (ff_rfd) lio_fs_close(ff_fs, ff_rfd);
+    check("   it's gone once the reader closes", lio_exists(t.lc, t.creds, p2) == 0, "type=%d", lio_exists(t.lc, t.creds, p2));
+    alarm(0);
+
+    lio_fs_destroy(ff_fs);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); gop_sync_exec(lio_remove_gop(t.lc, t.creds, p2, NULL, 0)); unlink(sf);
+    check("   removed", (lio_exists(t.lc, t.creds, p) == 0) && (lio_exists(t.lc, t.creds, p2) == 0), "types=%d %d", lio_exists(t.lc, t.creds, p), lio_exists(t.lc, t.creds, p2));
+    RESULT();
+}
+
+//** --- A FIFO has no position, so through lio_fs a read or write with an offset, and a seek, fail with ESPIPE like a
+//** pipe.  They used to ignore the offset.  Without one they work.  The native lio_read(), lio_write() and lio_seek()
+//** still ignore it, see fifopos.  There's data in it so a read that gets through doesn't wait.
+static void fifo_espipe()
+{
+    char p[1024], sf[4200], b[8]; lio_fs_t *fs; lio_fd_t *fd; struct iovec v; ssize_t n, m, k; off_t o, o2;
+    snprintf(p, sizeof(p), "%s.fifo", t.path);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
+    fd = open_at(p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_FIFO_MODE);
+    snprintf(sf, sizeof(sf), "%s" XIDT, t.lc->special_file_prefix, fd->fh->ino);
+    fclose_lio(fd);
+    fs = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid());
+    signal(SIGALRM, hung); alarm(60);
+    fd = lio_fs_open(fs, NULL, p, LIO_RW_MODE);   //** O_RDWR doesn't wait for the other end
+    check("open it", fd != NULL, "errno=%d", errno);
+    if (fd) {
+        n = lio_fs_write(fs, fd, "hello", 5); m = lio_fs_pread(fs, fd, b, 5, 0);
+        check("lio_fs_pread() is ESPIPE", (n == 5) && (m == -ESPIPE), "write=%zd pread=%zd", n, m);
+        m = lio_fs_pwrite(fs, fd, "XXXXX", 5, 0);
+        check("lio_fs_pwrite() is ESPIPE", m == -ESPIPE, "returned %zd", m);
+        v.iov_base = b; v.iov_len = 5; m = lio_fs_readv(fs, fd, &v, 1, 0);
+        v.iov_base = "XXXXX"; k = lio_fs_writev(fs, fd, &v, 1, 0);
+        check("lio_fs_readv() and lio_fs_writev() with an offset are ESPIPE", (m == -ESPIPE) && (k == -ESPIPE), "readv=%zd writev=%zd", m, k);
+        o = lio_fs_seek(fs, fd, 0, SEEK_SET); o2 = lio_fs_seek(fs, fd, 0, SEEK_CUR);
+        check("lio_fs_seek() is ESPIPE", (o == -ESPIPE) && (o2 == -ESPIPE), "SEEK_SET=%ld SEEK_CUR=%ld", (long)o, (long)o2);
+        memset(b, 0, sizeof(b)); m = lio_fs_read(fs, fd, b, 5);
+        check("   lio_fs_read() gets the data", (m == 5) && !memcmp(b, "hello", 5), "read=%zd got=%.5s", m, b);
+        v.iov_base = "again"; k = lio_fs_writev(fs, fd, &v, 1, -1); memset(b, 0, sizeof(b)); v.iov_base = b; m = lio_fs_readv(fs, fd, &v, 1, -1);
+        check("   lio_fs_writev() and lio_fs_readv() without one work", (k == 5) && (m == 5) && !memcmp(b, "again", 5), "writev=%zd readv=%zd got=%.5s", k, m, b);
+        lio_fs_close(fs, fd);
+    }
+    alarm(0);
+    lio_fs_destroy(fs);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); unlink(sf);
+    check("   removed", lio_exists(t.lc, t.creds, p) == 0, "type=%d", lio_exists(t.lc, t.creds, p));
+    RESULT();
+}
+
+//** --- O_CREAT on a file that's there.  lio_fs_open() only checked that a file could be made in the directory, so adding
+//** O_CREAT opened a file the ACLs kept us from reading or writing.  Now if it's there its own access is checked, like
+//** open().  The open's told which it is so a file someone else makes or removes in between can't slip through, which
+//** the race at the end tries.  An lio_fs with a path ACL is made for this.  Our uid can read and write PATH.acl, but
+//** PATH.acl/ro and PATH.acl/race are read only and we can't touch PATH.acl/none.  We can only read PATH.aclr.  Another
+//** uid can write PATH.acl/race, for the race.  The rules and the lfs section using them are files in HT_WORK, merged
+//** into the config.
+//** Broken links are opened here too.  lio_fs_open() adds O_EXCL, which fails on a link, so it follows the link itself.
+//** It's where the link points that's checked, so a link into PATH.aclr can't make a file there and one from there into
+//** PATH.acl can.  brokenlink does them without path ACLs.  Links to files and directories we can't write are
+//** opened, changed and removed through.  It was the link's own path ACL that was checked, so a link in PATH.acl let
+//** us write PATH.acl/ro.  Now it's where it leads, but lstat() and readlink() on the link still check the link.
+//** Those each use a new lio_fs so each starts with nothing cached.  The path ACL's cached answer is checked by doing
+//** several opens with one lio_fs.  It kept what everyone else could do after a denial, so a read after a denied write
+//** was EACCES.  And when that wasn't enough it allowed the open anyway if the path was the path ACL's own prefix, so
+//** the 2nd O_RDWR on PATH.acl/ro opened it.  PATH.acl/mixd has our uid read only and our gid read and write, so it
+//** was also wrong when what's kept was only what allowed the check before.
+#include <tbx/iniparse.h>
+static volatile int oa_stop; static lio_fs_t *oa_fs, *oa_fs0; static lio_os_authz_local_t *oa_ug; static char oa_race[1200];
+static void *oa_remaker(void *arg)  //** As the other uid, keeps removing PATH.acl/race and making it again with data in it
+{
+    lio_fd_t *f; unsigned int s = getpid();
+    while (!oa_stop) {
+        lio_fs_object_remove(oa_fs, oa_ug, oa_race, OS_OBJECT_FILE_FLAG);
+        f = lio_fs_open(oa_fs, oa_ug, oa_race, LIO_WRITE_MODE|LIO_CREATE_MODE|LIO_EXCL_MODE);
+        if (f) { lio_fs_write(oa_fs, f, "theirs", 6); lio_fs_close(oa_fs, f); }
+        usleep(rand_r(&s) % 3000);
+    }
+    return(NULL);
+}
+static void oa_mkfile(const char *p, const char *data)
+{
+    lio_fd_t *f = lio_fs_open(oa_fs0, NULL, p, LIO_WRITE_MODE|LIO_CREATE_MODE);
+    if (!f) { printf("  making %s failed errno=%d\n", p, errno); nfail++; return; }
+    lio_fs_write(oa_fs0, f, data, strlen(data)); lio_fs_close(oa_fs0, f);
+}
+static lio_fd_t *oa_open(lio_fs_t *fs, const char *p, int flags, int *err)  //** err gets the errno or 0
+{
+    lio_fd_t *f; errno = 0; f = lio_fs_open(fs, NULL, p, flags); *err = (f) ? 0 : errno; return(f);
+}
+static lio_fs_t *oa_new() { return(lio_fs_create(t.lc->ifd, "rt_openacl_lfs", t.lc, getuid(), getgid())); }  //** An lio_fs with the path ACLs
+static void oa_get(const char *p, char *b, int n)  //** Puts what's in the file in b
+{
+    lio_fd_t *f = lio_fs_open(oa_fs0, NULL, p, LIO_READ_MODE);
+    memset(b, 0, n);
+    if (f) { lio_fs_read(oa_fs0, f, b, n-1); lio_fs_close(oa_fs0, f); }
+}
+static void open_acl()
+{
+    char d[1100], e[1100], p[1200], acl[4200], ini[4200], b[16]; FILE *fp; lio_fs_t *fs; lio_fd_t *f; pthread_t th;
+    tbx_inip_hint_t *h; int i, err, uid = getuid(), viol, made, denied, spurious, other, last_other; apr_time_t end;
+    const char *dfiles[] = { "ro", "none", "race", "new", "bl", "blt", "blx", "bln", "ble", "bldt", "lro", "lnone", "ldir", "mixd/f" }, *efiles[] = { "f", "new", "bld", "blet" };
+
+    snprintf(d, sizeof(d), "%s.acl", t.path); snprintf(e, sizeof(e), "%s.aclr", t.path); snprintf(oa_race, sizeof(oa_race), "%s/race", d);
+    snprintf(acl, sizeof(acl), "%s/openacl_%d.acl", ht_env("HT_WORK", "."), getpid()); snprintf(ini, sizeof(ini), "%s/openacl_%d.ini", ht_env("HT_WORK", "."), getpid());
+    fp = fopen(acl, "w");   //** Every rule needs an account.  It's one nobody has since we're checked by uid
+    fprintf(fp, "[path_acl_default]\nother = rw\naccount = rt_openacl_nobody\n\n");
+    fprintf(fp, "[path_acl]\nprefix = %s\naccount = rt_openacl_nobody\nuid(rw) = %d\nuid(rw) = %d\n\n", d, uid, uid+200000);
+    fprintf(fp, "[path_acl]\nprefix = %s/ro\naccount = rt_openacl_nobody\nuid(r) = %d\n\n", d, uid);
+    fprintf(fp, "[path_acl]\nprefix = %s/none\naccount = rt_openacl_nobody\nuid(r) = %d\n\n", d, uid+100000);
+    fprintf(fp, "[path_acl]\nprefix = %s/race\naccount = rt_openacl_nobody\nuid(r) = %d\nuid(rw) = %d\n\n", d, uid, uid+200000);
+    fprintf(fp, "[path_acl]\nprefix = %s/mixd\naccount = rt_openacl_nobody\nuid(r) = %d\ngid(rw) = %d\n\n", d, uid, (int)getgid());
+    fprintf(fp, "[path_acl]\nprefix = %s\naccount = rt_openacl_nobody\nuid(r) = %d\n", e, uid);
+    fclose(fp);
+    fp = fopen(ini, "w"); fprintf(fp, "[rt_openacl_lfs]\nauthz = rt_openacl_az\n\n[rt_openacl_az]\ntype = path_acl\nfile = %s\ncheck_interval = 600\n", acl); fclose(fp);
+    h = tbx_inip_hint_new(TBX_INIP_HINT_MERGE, ini, 0, NULL, 0, NULL); tbx_inip_hint_apply(t.lc->ifd, h); tbx_inip_hint_destroy(h);
+
+    //** Make what's used with an lio_fs that doesn't check anything.  It's only used while the other has nothing open,
+    //** since a 2nd lio_fs removing a file the 1st has open loads a 2nd copy of it, which the cache can't handle
+    oa_fs0 = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid());
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, d, NULL, 0)); gop_sync_exec(lio_remove_gop(t.lc, t.creds, e, NULL, 0));
+    lio_fs_mkdir(oa_fs0, NULL, d, 0700); lio_fs_mkdir(oa_fs0, NULL, e, 0700);
+    snprintf(p, sizeof(p), "%s/ro", d); oa_mkfile(p, "ro data");
+    snprintf(p, sizeof(p), "%s/none", d); oa_mkfile(p, "none data");
+    snprintf(p, sizeof(p), "%s/f", e); oa_mkfile(p, "e data");
+    snprintf(p, sizeof(p), "%s/sub", e); lio_fs_mkdir(oa_fs0, NULL, p, 0700);
+    snprintf(p, sizeof(p), "%s/mixd", d); lio_fs_mkdir(oa_fs0, NULL, p, 0700);
+    snprintf(p, sizeof(p), "%s/mixd/f", d); oa_mkfile(p, "mix data");
+
+    fs = oa_fs = lio_fs_create(t.lc->ifd, "rt_openacl_lfs", t.lc, getuid(), getgid());
+
+    snprintf(p, sizeof(p), "%s/ro", d);
+    f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+    check("O_RDWR|O_CREAT on a file we can only read is EACCES", (f == NULL) && (err == EACCES), "opened=%d errno=%d", f ? 1 : 0, err);
+    if (f) lio_fs_close(fs, f);
+    f = oa_open(fs, p, LIO_READ_MODE|LIO_CREATE_MODE, &err); memset(b, 0, sizeof(b));
+    check("   O_RDONLY|O_CREAT opens it", f && (lio_fs_read(fs, f, b, 7) == 7) && !strcmp(b, "ro data"), "opened=%d errno=%d got=%s", f ? 1 : 0, err, b);
+    if (f) lio_fs_close(fs, f);
+    snprintf(p, sizeof(p), "%s/none", d);
+    f = oa_open(fs, p, LIO_READ_MODE|LIO_CREATE_MODE, &err);
+    check("O_RDONLY|O_CREAT on a file we can't read is EACCES", (f == NULL) && (err == EACCES), "opened=%d errno=%d", f ? 1 : 0, err);
+    if (f) lio_fs_close(fs, f);
+
+    snprintf(p, sizeof(p), "%s/f", e);
+    f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+    check("O_RDWR|O_CREAT on a file we can read, in a directory we can't write", (f == NULL) && (err == EACCES), "opened=%d errno=%d", f ? 1 : 0, err);
+    if (f) lio_fs_close(fs, f);
+    snprintf(p, sizeof(p), "%s/new", e);
+    f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+    check("   making a file there is EACCES and nothing's made", (f == NULL) && (err == EACCES) && (lio_exists(t.lc, t.creds, p) == 0), "opened=%d errno=%d type=%d", f ? 1 : 0, err, lio_exists(t.lc, t.creds, p));
+    if (f) lio_fs_close(fs, f);
+    snprintf(p, sizeof(p), "%s/sub", e);
+    f = oa_open(fs, p, LIO_READ_MODE|LIO_CREATE_MODE, &err);
+    check("   O_RDONLY|O_CREAT on a directory there is EISDIR", (f == NULL) && (err == EISDIR), "opened=%d errno=%d", f ? 1 : 0, err);
+    if (f) lio_fs_close(fs, f);
+
+    snprintf(p, sizeof(p), "%s/new", d);
+    f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+    check("O_RDWR|O_CREAT makes a file where we can", f && (lio_fs_write(fs, f, "n", 1) == 1) && (lio_exists(t.lc, t.creds, p) & OS_OBJECT_FILE_FLAG), "opened=%d errno=%d", f ? 1 : 0, err);
+    if (f) lio_fs_close(fs, f);
+    f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+    check("   and opens it once it's there", f && (lio_size(f) == 1), "opened=%d errno=%d size=" XOT, f ? 1 : 0, err, f ? lio_size(f) : -1);
+    if (f) lio_fs_close(fs, f);
+    f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_EXCL_MODE, &err);
+    check("   with O_EXCL it's EEXIST", (f == NULL) && (err == EEXIST), "opened=%d errno=%d", f ? 1 : 0, err);
+    if (f) lio_fs_close(fs, f);
+
+    //** Broken links.  They're made with the lio_fs that doesn't check anything
+    { char l[1300], tg[1300]; const char *ln[][2] = { { "bl", "blt" }, { "blx", "blxt" }, { "bln", "blnt" } };
+      for (i=0; i<3; i++) { snprintf(l, sizeof(l), "%s/%s", d, ln[i][0]); lio_fs_symlink(oa_fs0, NULL, ln[i][1], l); }
+      snprintf(l, sizeof(l), "%s/ble", d); snprintf(tg, sizeof(tg), "%s/blet", e); lio_fs_symlink(oa_fs0, NULL, tg, l);
+      snprintf(l, sizeof(l), "%s/bld", e); snprintf(tg, sizeof(tg), "%s/bldt", d); lio_fs_symlink(oa_fs0, NULL, tg, l);
+
+      snprintf(p, sizeof(p), "%s/bl", d); snprintf(tg, sizeof(tg), "%s/blt", d);
+      f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+      check("O_RDWR|O_CREAT on a broken link makes what it points to", f && (lio_fs_write(fs, f, "bl", 2) == 2) && (lio_exists(t.lc, t.creds, tg) & OS_OBJECT_FILE_FLAG) && (lio_exists(t.lc, t.creds, p) & OS_OBJECT_SYMLINK_FLAG),
+            "opened=%d errno=%d target type=%d", f ? 1 : 0, err, lio_exists(t.lc, t.creds, tg));
+      if (f) lio_fs_close(fs, f);
+      snprintf(p, sizeof(p), "%s/blx", d); snprintf(tg, sizeof(tg), "%s/blxt", d);
+      f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE|LIO_EXCL_MODE, &err);
+      check("   with O_EXCL it's EEXIST and nothing's made", (f == NULL) && (err == EEXIST) && (lio_exists(t.lc, t.creds, tg) == 0), "opened=%d errno=%d target type=%d", f ? 1 : 0, err, lio_exists(t.lc, t.creds, tg));
+      if (f) lio_fs_close(fs, f);
+      snprintf(p, sizeof(p), "%s/bln", d);
+      f = oa_open(fs, p, LIO_RW_MODE, &err);
+      check("   without O_CREAT it's ENOENT", (f == NULL) && (err == ENOENT), "opened=%d errno=%d", f ? 1 : 0, err);
+      if (f) lio_fs_close(fs, f);
+      snprintf(p, sizeof(p), "%s/ble", d); snprintf(tg, sizeof(tg), "%s/blet", e);
+      f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+      check("   one pointing into a directory we can't write is EACCES and nothing's made", (f == NULL) && (err == EACCES) && (lio_exists(t.lc, t.creds, tg) == 0), "opened=%d errno=%d target type=%d", f ? 1 : 0, err, lio_exists(t.lc, t.creds, tg));
+      if (f) lio_fs_close(fs, f);
+      snprintf(p, sizeof(p), "%s/bld", e); snprintf(tg, sizeof(tg), "%s/bldt", d);
+      f = oa_open(fs, p, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+      check("   one in a directory we can't write, pointing into one we can, makes it", f && (lio_exists(t.lc, t.creds, tg) & OS_OBJECT_FILE_FLAG), "opened=%d errno=%d target type=%d", f ? 1 : 0, err, lio_exists(t.lc, t.creds, tg));
+      if (f) lio_fs_close(fs, f);
+    }
+
+    //** Links to what we can't write
+    { char l[1300], tg[1300], rb[64]; struct stat sb; lio_fs_t *fs2; int e2;
+      snprintf(l, sizeof(l), "%s/lro", d); lio_fs_symlink(oa_fs0, NULL, "ro", l);
+      snprintf(l, sizeof(l), "%s/lnone", d); lio_fs_symlink(oa_fs0, NULL, "none", l);
+      snprintf(l, sizeof(l), "%s/ldir", d); lio_fs_symlink(oa_fs0, NULL, e, l);
+
+      snprintf(p, sizeof(p), "%s/lro", d); snprintf(tg, sizeof(tg), "%s/ro", d);
+      fs2 = oa_new(); f = oa_open(fs2, p, LIO_RW_MODE, &err);
+      if (f) { lio_fs_write(fs2, f, "XX", 2); lio_fs_close(fs2, f); }
+      lio_fs_destroy(fs2); oa_get(tg, b, sizeof(b));
+      check("O_RDWR through a link to a file we can only read is EACCES", (f == NULL) && (err == EACCES) && !strcmp(b, "ro data"), "opened=%d errno=%d it has '%s'", f ? 1 : 0, err, b);
+      fs2 = oa_new(); f = oa_open(fs2, p, LIO_READ_MODE, &err); memset(b, 0, sizeof(b));
+      check("   O_RDONLY through it opens it", f && (lio_fs_read(fs2, f, b, 7) == 7) && !strcmp(b, "ro data"), "opened=%d errno=%d got=%s", f ? 1 : 0, err, b);
+      if (f) lio_fs_close(fs2, f);
+      lio_fs_destroy(fs2);
+      fs2 = oa_new(); e2 = lio_fs_setxattr(fs2, NULL, p, "user.rt_openacl", "x", 1, 0); lio_fs_destroy(fs2);
+      check("   setting an attribute through it is EACCES", e2 == -EACCES, "returned %d", e2);
+      fs2 = oa_new(); e2 = lio_fs_object_remove(fs2, NULL, p, OS_OBJECT_FILE_FLAG); lio_fs_destroy(fs2);
+      check("   the link itself can be removed and the file stays", (e2 == 0) && (lio_exists(t.lc, t.creds, p) == 0) && (lio_exists(t.lc, t.creds, tg) & OS_OBJECT_FILE_FLAG), "returned %d link type=%d file type=%d", e2, lio_exists(t.lc, t.creds, p), lio_exists(t.lc, t.creds, tg));
+
+      snprintf(p, sizeof(p), "%s/lnone", d);
+      fs2 = oa_new(); e2 = lio_fs_stat(fs2, NULL, p, &sb, NULL, 1, 0); lio_fs_destroy(fs2);
+      check("lstat() on a link to a file we can't read works", e2 == 0, "returned %d", e2);
+      fs2 = oa_new(); memset(rb, 0, sizeof(rb)); err = lio_fs_readlink(fs2, NULL, p, rb, sizeof(rb)); lio_fs_destroy(fs2);
+      check("   so does readlink()", (err == 0) && !strcmp(rb, "none"), "returned %d got '%s'", err, rb);
+      fs2 = oa_new(); e2 = lio_fs_stat(fs2, NULL, p, &sb, NULL, 0, 0); lio_fs_destroy(fs2);
+      check("   stat() through it is EACCES", e2 == -EACCES, "returned %d", e2);
+
+      snprintf(p, sizeof(p), "%s/ldir/f", d); snprintf(tg, sizeof(tg), "%s/f", e);
+      fs2 = oa_new(); f = oa_open(fs2, p, LIO_RW_MODE, &err);
+      if (f) lio_fs_close(fs2, f);
+      lio_fs_destroy(fs2);
+      check("O_RDWR on a file we can only read, through a link to its directory, is EACCES", (f == NULL) && (err == EACCES), "opened=%d errno=%d", f ? 1 : 0, err);
+      fs2 = oa_new(); e2 = lio_fs_object_remove(fs2, NULL, p, OS_OBJECT_FILE_FLAG); lio_fs_destroy(fs2);
+      check("   removing it that way is EACCES and it's still there", (e2 == -EACCES) && (lio_exists(t.lc, t.creds, tg) & OS_OBJECT_FILE_FLAG), "returned %d type=%d", e2, lio_exists(t.lc, t.creds, tg));
+    }
+
+    //** The path ACL's cached answer.  Each group of opens uses one lio_fs
+    { lio_fs_t *fs2; int n_open;
+      fs2 = oa_new(); snprintf(p, sizeof(p), "%s/ro", d); n_open = 0;
+      for (i=0; i<3; i++) { f = oa_open(fs2, p, LIO_RW_MODE, &err); if (f) { n_open++; lio_fs_close(fs2, f); } }
+      lio_fs_destroy(fs2);
+      check("O_RDWR 3 times on a file we can only read is EACCES each time", n_open == 0, "opened %d times", n_open);
+      fs2 = oa_new(); snprintf(p, sizeof(p), "%s/f", e);
+      f = oa_open(fs2, p, LIO_RW_MODE, &err); if (f) lio_fs_close(fs2, f);
+      f = oa_open(fs2, p, LIO_READ_MODE, &err); memset(b, 0, sizeof(b));
+      check("   O_RDONLY on one we can read, after O_RDWR on it's EACCES, opens it", f && (lio_fs_read(fs2, f, b, 6) == 6) && !strcmp(b, "e data"), "opened=%d errno=%d got=%s", f ? 1 : 0, err, b);
+      if (f) lio_fs_close(fs2, f);
+      lio_fs_destroy(fs2);
+      fs2 = oa_new(); f = oa_open(fs2, p, LIO_READ_MODE|LIO_CREATE_MODE, &err); memset(b, 0, sizeof(b));
+      check("   O_RDONLY|O_CREAT on one we can read, in a directory we can't write, opens it", f && (lio_fs_read(fs2, f, b, 6) == 6) && !strcmp(b, "e data"), "opened=%d errno=%d got=%s", f ? 1 : 0, err, b);
+      if (f) lio_fs_close(fs2, f);
+      lio_fs_destroy(fs2);
+      fs2 = oa_new(); snprintf(p, sizeof(p), "%s/mixd/f", d);
+      f = oa_open(fs2, p, LIO_READ_MODE, &err); if (f) lio_fs_close(fs2, f);
+      f = oa_open(fs2, p, LIO_RW_MODE, &err);
+      check("   O_RDWR on one our gid can write, after O_RDONLY that our uid allows, opens it", f != NULL, "opened=%d errno=%d", f ? 1 : 0, err);
+      if (f) lio_fs_close(fs2, f);
+      lio_fs_destroy(fs2);
+    }
+
+    //** The race.  Opening it is EACCES when it's there, since it's read only, or makes a new empty one.  Opening theirs,
+    //** with data in it, is wrong.  So's ENOENT or EEXIST, which O_CREAT without O_EXCL shouldn't give
+    viol = made = denied = spurious = other = last_other = 0; oa_stop = 0;
+    oa_ug = lio_fs_new_os_authz_local(fs, uid+200000, getgid());
+    pthread_create(&th, NULL, oa_remaker, NULL);
+    end = apr_time_now() + apr_time_from_sec(3);
+    while (apr_time_now() < end) {
+        f = oa_open(fs, oa_race, LIO_RW_MODE|LIO_CREATE_MODE, &err);
+        if (f) {
+            if (lio_size(f) > 0) { viol++; } else { made++; }
+            lio_fs_close(fs, f);
+        } else if (err == EACCES) {
+            denied++;
+        } else if ((err == ENOENT) || (err == EEXIST)) {
+            spurious++; last_other = err;
+        } else {
+            other++; last_other = err;
+        }
+    }
+    oa_stop = 1; pthread_join(th, NULL);
+    lio_fs_destroy_os_authz_local(fs, oa_ug);
+    printf("  race: denied=%d made=%d theirs opened=%d ENOENT or EEXIST=%d other errors=%d last errno=%d\n", denied, made, viol, spurious, other, last_other);
+    check("O_RDWR|O_CREAT while it's being removed and made", (viol == 0) && (spurious == 0) && (denied > 0) && (made > 0), "theirs opened=%d ENOENT or EEXIST=%d", viol, spurious);
+
+    lio_fs_destroy(fs);
+    for (i=0; i<(int)(sizeof(dfiles)/sizeof(dfiles[0])); i++) { snprintf(p, sizeof(p), "%s/%s", d, dfiles[i]); gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); }
+    for (i=0; i<(int)(sizeof(efiles)/sizeof(efiles[0])); i++) { snprintf(p, sizeof(p), "%s/%s", e, efiles[i]); gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); }
+    snprintf(p, sizeof(p), "%s/sub", e); lio_fs_rmdir(oa_fs0, NULL, p);
+    snprintf(p, sizeof(p), "%s/mixd", d); lio_fs_rmdir(oa_fs0, NULL, p);
+    lio_fs_rmdir(oa_fs0, NULL, d); lio_fs_rmdir(oa_fs0, NULL, e);
+    lio_fs_destroy(oa_fs0);
+    unlink(acl); unlink(ini);
+    check("   removed", (lio_exists(t.lc, t.creds, d) == 0) && (lio_exists(t.lc, t.creds, e) == 0), "types=%d %d", lio_exists(t.lc, t.creds, d), lio_exists(t.lc, t.creds, e));
+    RESULT();
+}
+
+//** --- Opening a broken symlink.  The realpath of a broken link is the link itself, which the open took to mean the link
+//** was being replaced, so it gave EIO.  Now it's like open().  O_CREAT makes what it points to, O_EXCL is EEXIST and
+//** without O_CREAT it's ENOENT.  A link to another broken link is followed too, a loop is ELOOP and a link into a
+//** directory that isn't there is ENOENT.  It's done with lio_open() and then through an lio_fs.  The harness doesn't use
+//** path ACLs so the lio_fs open goes straight to lio_open().  openacl does it with them.
+static int bl_open(lio_fs_t *fs, const char *p, int flags, const char *data)  //** Returns 0 or the errno.  data is written if given
+{
+    lio_fd_t *f = NULL; gop_op_status_t st;
+    if (fs) {
+        errno = 0; f = lio_fs_open(fs, NULL, p, flags); if (!f) return(errno ? errno : -1);
+        if (data) lio_fs_write(fs, f, data, strlen(data));
+        lio_fs_close(fs, f);
+    } else {
+        st = gop_sync_exec_status(lio_open_gop(t.lc, t.creds, (char *)p, flags, NULL, &f, 60)); if (!f) return(st.error_code ? -st.error_code : -1);
+        if (data) lio_write(f, (char *)data, strlen(data), 0, NULL);
+        fclose_lio(f);
+    }
+    return(0);
+}
+static void bl_read(const char *p, char *b, int n)  //** Puts what's in the file in b
+{
+    lio_fd_t *f = NULL;
+    memset(b, 0, n);
+    gop_sync_exec(lio_open_gop(t.lc, t.creds, (char *)p, LIO_READ_MODE, NULL, &f, 60));
+    if (f) { lio_read(f, b, n-1, 0, NULL); fclose_lio(f); }
+}
+static void broken_link()
+{
+    char d[1100], l[1200], l2[1200], tg[1200], b[16], w[16]; lio_fs_t *fs0, *fs; int k, err, ty;
+    const char *names[] = { "rel", "t_rel", "x", "t_x", "c1", "c2", "t_c", "la", "lb", "nd" };
+    const char *how[2] = { "lio_open()", "lio_fs_open()" };
+
+    snprintf(d, sizeof(d), "%s.bl", t.path);
+    fs0 = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid());
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, d, NULL, 0));
+    lio_fs_mkdir(fs0, NULL, d, 0700);
+    signal(SIGALRM, hung); alarm(120);
+    for (k=0; k<2; k++) {
+        fs = (k == 0) ? NULL : fs0;
+        snprintf(w, sizeof(w), "made %d", k);
+        printf("  with %s\n", how[k]);
+        snprintf(l, sizeof(l), "%s/rel%d", d, k); lio_fs_symlink(fs0, NULL, (k == 0) ? "t_rel0" : "t_rel1", l);
+        snprintf(tg, sizeof(tg), "%s/t_rel%d", d, k);
+        err = bl_open(fs, l, LIO_READ_MODE, NULL);
+        check("O_RDONLY on a broken link is ENOENT", err == ENOENT, "errno=%d", err);
+        err = bl_open(fs, l, LIO_RW_MODE, NULL);
+        check("   so's O_RDWR", (err == ENOENT) && (lio_exists(t.lc, t.creds, tg) == 0), "errno=%d target type=%d", err, lio_exists(t.lc, t.creds, tg));
+        err = bl_open(fs, l, LIO_WRITE_MODE|LIO_CREATE_MODE, w); bl_read(tg, b, sizeof(b)); ty = lio_exists(t.lc, t.creds, l);
+        check("   O_WRONLY|O_CREAT makes what it points to", (err == 0) && !strcmp(b, w) && (ty & OS_OBJECT_SYMLINK_FLAG) && !(ty & OS_OBJECT_BROKEN_LINK_FLAG), "errno=%d target has '%s' link type=%d", err, b, ty);
+        memset(b, 0, sizeof(b));
+        err = bl_open(fs, l, LIO_READ_MODE, NULL);
+        check("   and it opens through the link after that", err == 0, "errno=%d", err);
+
+        snprintf(l, sizeof(l), "%s/x%d", d, k); snprintf(tg, sizeof(tg), "%s/t_x%d", d, k); lio_fs_symlink(fs0, NULL, tg, l);
+        err = bl_open(fs, l, LIO_WRITE_MODE|LIO_CREATE_MODE|LIO_EXCL_MODE, NULL);
+        check("O_CREAT|O_EXCL on a broken link is EEXIST and nothing's made", (err == EEXIST) && (lio_exists(t.lc, t.creds, tg) == 0), "errno=%d target type=%d", err, lio_exists(t.lc, t.creds, tg));
+
+        snprintf(l, sizeof(l), "%s/c1%d", d, k); snprintf(l2, sizeof(l2), "%s/c2%d", d, k); snprintf(tg, sizeof(tg), "%s/t_c%d", d, k);
+        lio_fs_symlink(fs0, NULL, (k == 0) ? "c20" : "c21", l); lio_fs_symlink(fs0, NULL, tg, l2);
+        err = bl_open(fs, l, LIO_WRITE_MODE|LIO_CREATE_MODE, w); bl_read(tg, b, sizeof(b));
+        check("O_CREAT on a link to a broken link makes what that points to", (err == 0) && !strcmp(b, w), "errno=%d target has '%s'", err, b);
+
+        snprintf(l, sizeof(l), "%s/la%d", d, k); snprintf(l2, sizeof(l2), "%s/lb%d", d, k);
+        lio_fs_symlink(fs0, NULL, (k == 0) ? "lb0" : "lb1", l); lio_fs_symlink(fs0, NULL, (k == 0) ? "la0" : "la1", l2);
+        err = bl_open(fs, l, LIO_WRITE_MODE|LIO_CREATE_MODE, NULL);
+        check("O_CREAT on links that point at each other is ELOOP", err == ELOOP, "errno=%d", err);
+        err = bl_open(fs, l, LIO_READ_MODE, NULL);
+        check("   so's O_RDONLY", err == ELOOP, "errno=%d", err);
+
+        snprintf(l, sizeof(l), "%s/nd%d", d, k); lio_fs_symlink(fs0, NULL, "nodir/x", l);
+        err = bl_open(fs, l, LIO_WRITE_MODE|LIO_CREATE_MODE, NULL);
+        check("O_CREAT on a link into a directory that's not there is ENOENT", err == ENOENT, "errno=%d", err);
+    }
+    alarm(0);
+
+    for (k=0; k<2; k++) {
+        for (err=0; err<(int)(sizeof(names)/sizeof(names[0])); err++) { snprintf(l, sizeof(l), "%s/%s%d", d, names[err], k); gop_sync_exec(lio_remove_gop(t.lc, t.creds, l, NULL, 0)); }
+    }
+    lio_fs_rmdir(fs0, NULL, d);
+    lio_fs_destroy(fs0);
+    check("   removed", lio_exists(t.lc, t.creds, d) == 0, "type=%d", lio_exists(t.lc, t.creds, d));
+    RESULT();
+}
+
+//** --- Two segments with the same ID in the cache.  Loading the exnode of a file that's open, like a remove does, puts a
+//** 2nd segment with its ID in the cache's list of segments.  The list didn't allow 2 with the same ID so the 2nd took
+//** the 1st one's place, under a key that pointed at the 1st one's ID.  So the 1st wasn't in the list while the 2nd was
+//** loaded, which kept the dirty flusher and prefetching from seeing it, and once it was closed the key pointed at freed
+//** memory.  Here the file's open, its exnode's loaded twice more, and it's closed before the copies are dropped.
+//** Each segment should be in the list exactly while it's loaded.
+static int ds_listed(lio_segment_t *seg)  //** How many times seg is in the cache's list
+{
+    lio_cache_t *c = t.lc->cache; tbx_list_iter_t it; ex_id_t *id; lio_segment_t *s2; int n = 0;
+    cache_lock(c);
+    it = tbx_list_iter_search(c->segments, NULL, 0);
+    for (;;) {
+        tbx_list_next(&it, (tbx_list_key_t **)&id, (tbx_list_data_t **)&s2);
+        if (id == NULL) break;
+        if (s2 == seg) n++;
+    }
+    cache_unlock(c);
+    return(n);
+}
+static int ds_id_count(ex_id_t sid)  //** How many entries have the ID
+{
+    lio_cache_t *c = t.lc->cache; tbx_list_iter_t it; ex_id_t *id; lio_segment_t *s2; int n = 0;
+    cache_lock(c);
+    it = tbx_list_iter_search(c->segments, NULL, 0);
+    for (;;) {
+        tbx_list_next(&it, (tbx_list_key_t **)&id, (tbx_list_data_t **)&s2);
+        if (id == NULL) break;
+        if (*id == sid) n++;
+    }
+    cache_unlock(c);
+    return(n);
+}
+static lio_exnode_t *ds_load(const char *p)  //** Loads the file's exnode like a remove does
+{
+    char *v = NULL; int vs = -t.lc->max_attr; lio_exnode_exchange_t *exp; lio_exnode_t *ex;
+    lio_getattr(t.lc, t.creds, p, NULL, "system.exnode", (void **)&v, &vs);
+    if (!v || (vs <= 0)) { if (v) free(v); return(NULL); }
+    exp = lio_exnode_exchange_text_parse(v);
+    ex = lio_exnode_create();
+    if (lio_exnode_deserialize(ex, exp, t.lc->ess) != 0) { lio_exnode_destroy(ex); ex = NULL; }
+    lio_exnode_exchange_destroy(exp);
+    return(ex);
+}
+static void dup_seg()
+{
+    char p[1100], *b; lio_fd_t *fd; lio_exnode_t *ex2, *ex3; lio_segment_t *sa, *sb, *sc; ex_id_t sid; lio_cache_stats_get_t cs; int na, nb, nc;
+
+    snprintf(p, sizeof(p), "%s.dupseg", t.path);
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
+    b = malloc(2*MI); memset(b, 'D', 2*MI);    //** Past 1 MiB so the data's in the segment and not the metadata
+    fd = open_at(p, LIO_WRITE_MODE|LIO_CREATE_MODE); lio_write(fd, b, 2*MI, 0, NULL); fclose_lio(fd);
+    free(b);
+
+    fd = open_at(p, LIO_RW_MODE);
+    sa = fd->fh->seg; sid = segment_id(sa);
+    check("the open file's segment is in the cache's list", ds_listed(sa) == 1, "listed %d times", ds_listed(sa));
+
+    ex2 = ds_load(p); sb = (ex2) ? lio_exnode_default_get(ex2) : NULL;
+    check("its exnode loads again with the same ID", sb && (segment_id(sb) == sid), "loaded=%d", sb ? 1 : 0);
+    if (!sb) { fclose_lio(fd); goto done; }
+    na = ds_listed(sa); nb = ds_listed(sb);
+    check("   both are in the list", (na == 1) && (nb == 1), "open file's listed %d times, the copy %d", na, nb);
+
+    fclose_lio(fd);
+    nb = ds_listed(sb); na = ds_id_count(sid);
+    check("closing the file leaves the copy", (nb == 1) && (na == 1), "copy listed %d times, %d with the ID", nb, na);
+    ex3 = ds_load(p); sc = (ex3) ? lio_exnode_default_get(ex3) : NULL;   //** Before, adding this compared against the freed ID
+    nb = ds_listed(sb); nc = (sc) ? ds_listed(sc) : -1;
+    check("   loading it a 3rd time lists both copies", (nb == 1) && (nc == 1), "listed %d and %d times", nb, nc);
+    lio_cache_stats_get(t.lc->cache, &cs);
+    lio_exnode_destroy(ex2);
+    nc = (sc) ? ds_listed(sc) : -1; na = ds_id_count(sid);
+    check("   dropping the 1st copy leaves the 2nd", (nc == 1) && (na == 1), "2nd listed %d times, %d with the ID", nc, na);
+    if (ex3) lio_exnode_destroy(ex3);
+    na = ds_id_count(sid);
+    check("   and none are left once it's dropped", na == 0, "%d with the ID", na);
+
+done:
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0));
+    check("   removed", lio_exists(t.lc, t.creds, p) == 0, "type=%d", lio_exists(t.lc, t.creds, p));
+    RESULT();
+}
+
+//** --- A path ACL file that doesn't load.  Every rule needs an account line, and without one the file fails to load.
+//** Nothing was loaded then, so lio_fs_create() crashed on its 1st check.  Now nothing's allowed until it loads.  The
+//** file is fixed and once it's reloaded the file opens.  check_interval = 1 makes that quick.  The rules and the lfs
+//** section using them are files in HT_WORK, merged into the config, like openacl.
+static void ab_write(const char *acl, const char *d, int with_account)
+{
+    FILE *fp = fopen(acl, "w");
+    fprintf(fp, "[path_acl_default]\nother = rw\naccount = rt_aclbad_nobody\n\n[path_acl]\nprefix = %s\n%suid(rw) = %d\n", d, (with_account) ? "account = rt_aclbad_nobody\n" : "", (int)getuid());
+    fclose(fp);
+}
+static void acl_bad()
+{
+    char d[1100], p[1200], acl[4200], ini[4200], b[16]; FILE *fp; lio_fs_t *fs0, *fs; lio_fd_t *f; tbx_inip_hint_t *h; struct stat sb; int err, e2; apr_time_t end;
+
+    snprintf(d, sizeof(d), "%s.aclbad", t.path); snprintf(p, sizeof(p), "%s/f", d);
+    snprintf(acl, sizeof(acl), "%s/aclbad_%d.acl", ht_env("HT_WORK", "."), getpid()); snprintf(ini, sizeof(ini), "%s/aclbad_%d.ini", ht_env("HT_WORK", "."), getpid());
+    ab_write(acl, d, 0);
+    fp = fopen(ini, "w"); fprintf(fp, "[rt_aclbad_lfs]\nauthz = rt_aclbad_az\n\n[rt_aclbad_az]\ntype = path_acl\nfile = %s\ncheck_interval = 1\n", acl); fclose(fp);
+    h = tbx_inip_hint_new(TBX_INIP_HINT_MERGE, ini, 0, NULL, 0, NULL); tbx_inip_hint_apply(t.lc->ifd, h); tbx_inip_hint_destroy(h);
+
+    fs0 = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid());   //** Doesn't check anything
+    gop_sync_exec(lio_remove_gop(t.lc, t.creds, p, NULL, 0)); gop_sync_exec(lio_remove_gop(t.lc, t.creds, d, NULL, 0));
+    lio_fs_mkdir(fs0, NULL, d, 0700);
+    f = lio_fs_open(fs0, NULL, p, LIO_WRITE_MODE|LIO_CREATE_MODE); if (f) { lio_fs_write(fs0, f, "data", 4); lio_fs_close(fs0, f); }
+
+    printf("  making an lio_fs whose path ACL file has a rule without an account.  The error about it is expected\n");
+    fs = lio_fs_create(t.lc->ifd, "rt_aclbad_lfs", t.lc, getuid(), getgid());
+    check("lio_fs_create() works when the path ACL file doesn't load", fs != NULL, "fs=%p", fs);
+    errno = 0; f = lio_fs_open(fs, NULL, p, LIO_READ_MODE); err = (f) ? 0 : errno;
+    check("   opening a file is EACCES", (f == NULL) && (err == EACCES), "opened=%d errno=%d", f ? 1 : 0, err);
+    if (f) lio_fs_close(fs, f);
+    e2 = lio_fs_stat(fs, NULL, p, &sb, NULL, 0, 0);
+    check("   so's stat()", e2 == -EACCES, "returned %d", e2);
+    { char q[1300]; snprintf(q, sizeof(q), "%s/new", d);
+      errno = 0; f = lio_fs_open(fs, NULL, q, LIO_WRITE_MODE|LIO_CREATE_MODE|LIO_EXCL_MODE); err = (f) ? 0 : errno;
+      check("   so's making one and nothing's made", (f == NULL) && (err == EACCES) && (lio_exists(t.lc, t.creds, q) == 0), "opened=%d errno=%d type=%d", f ? 1 : 0, err, lio_exists(t.lc, t.creds, q));
+      if (f) lio_fs_close(fs, f);
+      gop_sync_exec(lio_remove_gop(t.lc, t.creds, q, NULL, 0));
+    }
+
+    usleep(1100000);  //** So the fixed file's modify time is different
+    ab_write(acl, d, 1);
+    end = apr_time_now() + apr_time_from_sec(15);
+    do {
+        usleep(200000);
+        errno = 0; f = lio_fs_open(fs, NULL, p, LIO_READ_MODE); err = (f) ? 0 : errno;
+    } while ((f == NULL) && (apr_time_now() < end));
+    memset(b, 0, sizeof(b));
+    check("once the file's fixed it's loaded and the file opens", f && (lio_fs_read(fs, f, b, 4) == 4) && !strcmp(b, "data"), "opened=%d errno=%d got=%s", f ? 1 : 0, err, b);
+    if (f) lio_fs_close(fs, f);
+
+    lio_fs_destroy(fs);
+    lio_fs_object_remove(fs0, NULL, p, OS_OBJECT_FILE_FLAG); lio_fs_rmdir(fs0, NULL, d);
+    lio_fs_destroy(fs0);
+    unlink(acl); unlink(ini);
+    check("   removed", lio_exists(t.lc, t.creds, d) == 0, "type=%d", lio_exists(t.lc, t.creds, d));
     RESULT();
 }
 
@@ -1850,6 +2826,22 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "fifoopen")) fifo_open();
     else if (!strcmp(mode, "shutdirty")) shut_dirty();
     else if (!strcmp(mode, "tbufbig")) tbuf_big();
+    else if (!strcmp(mode, "mkexec")) mk_exec();
+    else if (!strcmp(mode, "fifobad")) fifo_bad();
+    else if (!strcmp(mode, "tbufskip")) tbuf_skip();
+    else if (!strcmp(mode, "tierattrs")) tier_attrs();
+    else if (!strcmp(mode, "negtrunc")) neg_trunc();
+    else if (!strcmp(mode, "zerowrite")) zero_write();
+    else if (!strcmp(mode, "openflags")) open_flags();
+    else if (!strcmp(mode, "fifothread")) fifo_thread();
+    else if (!strcmp(mode, "flockabort")) flock_abort();
+    else if (!strcmp(mode, "fifononblock")) fifo_nonblock();
+    else if (!strcmp(mode, "fifofs")) fifo_fs();
+    else if (!strcmp(mode, "fifoespipe")) fifo_espipe();
+    else if (!strcmp(mode, "openacl")) open_acl();
+    else if (!strcmp(mode, "brokenlink")) broken_link();
+    else if (!strcmp(mode, "dupseg")) dup_seg();
+    else if (!strcmp(mode, "aclbad")) acl_bad();
     else printf("bad mode\n");
     lio_path_release(&t);
     lio_shutdown();
