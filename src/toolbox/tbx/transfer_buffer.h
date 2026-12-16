@@ -80,7 +80,7 @@ struct tbx_tbuf_info_t {
 
 struct tbx_tbuf_state_t {
     int    curr_slot;
-    int    slot_total_pos;
+    size_t slot_total_pos;   //** Where curr_slot starts.  A buffer can be 4G or more
     tbx_iovec_t single;
 };
 

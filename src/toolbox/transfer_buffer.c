@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 
 #include "tbx/assert_result.h"
@@ -262,6 +263,8 @@ size_t tbx_tbuf_size(tbx_tbuf_t *tb)
 //     and relying on the tbx_tbuf_next() routine to keep track of the positions
 //     If the source destination is short and blank_missing = 1 then the corresponding
 //     destination blocks are 0'ed.  Otherwise they are left untouched.
+//     Returns how many bytes were skipped since the source or destination had no memory for them,
+//     capped at INT_MAX.
 //***************************************************************************
 
 int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d, size_t nbytes, int blank_missing)
@@ -300,7 +303,7 @@ int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d
                     } else {
                         log_printf(15, "ERROR dtv.buffer[%d].iov_base=%p stv.buffer[%d].iov_base=%p\n", di, dtv.buffer[di].iov_base, si, stv.buffer[si].iov_base);
                         if ((blank_missing != 0) && (dtv.buffer[di].iov_base != NULL)) memset(dtv.buffer[di].iov_base+dp_ele, 0, len);
-                        nskipped = len;
+                        nskipped += len;
                     }
 
                     n -= len;
@@ -330,7 +333,7 @@ int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d
         }
     }
 
-    return(nskipped);
+    return((nskipped > INT_MAX) ? INT_MAX : nskipped);  //** It's an int.  More than that can't wrap and look like nothing was skipped
 }
 
 //***************************************************************************
