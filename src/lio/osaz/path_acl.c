@@ -95,8 +95,10 @@ int _get_perms(lio_os_authz_t *osa, const char *fname, int ftype, unsigned char 
     int override_mode;
     void *data;
 
-    if (v_size <= 0) { //** No attribute so get if from the PACL
+    if (v_size <= 0) { //** No attribute so get if from the PACL.  If it doesn't have one what's passed in is left as is
         m = (mode) ? *mode : 0;
+        u = (uid) ? *uid : 0;
+        g = (gid) ? *gid : 0;
         pacl_lfs_get_acl(osaz->pa, (char *)fname, ftype, &data, &n, &u, &g, &m, 0, &override_mode);
         if (uid) *uid = u;
         if (gid) *gid = g;
@@ -673,9 +675,14 @@ lio_os_authz_t *osaz_path_acl_create(lio_service_manager_t *ess, tbx_inip_file_t
     opa->nfs4_enable = tbx_inip_get_integer(ifd, section, "enable_nfs4", 0);
     opa->mqc = lio_lookup_service(ess, ESS_RUNNING, ESS_MQ); FATAL_UNLESS(opa->mqc != NULL);
 
-    //** Load the initial config
+    //** Load the initial config.  If it can't be loaded nothing's allowed until it is.  The check thread loads it once
+    //** it's fixed.  A reload that fails keeps the path ACLs it had
     opa->modify_time = 0;
     _pacl_load(osaz);
+    if (opa->pa == NULL) {
+        log_printf(0, "ERROR: No path ACLs were loaded from %s so all access is denied until they are\n", opa->pa_file); tbx_log_flush();
+        fprintf(stderr, "ERROR: No path ACLs were loaded from %s so all access is denied until they are\n", opa->pa_file); fflush(stderr);
+    }
 
     if (opa->acl_ns) { //** We have a NS so let'ssee if any of the prefixes use it
         or = &(opa->override);

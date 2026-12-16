@@ -150,9 +150,6 @@ typedef struct {    //** Structure used for hints
     int to_release;
     path_acl_context_t *pa;               //** This is the parent PA in case of a lingering handle after destruction
     pacl_seed_hint_t prev_search;
-    int gid_last_match;
-    int gid_acl_last_match;
-    int uid_acl_last_match;
     int last_match_was_uid;
     int n_account;
     int n_gid;
@@ -299,6 +296,9 @@ void pacl_ug_hint_set(path_acl_context_t *pa, lio_os_authz_local_t *ug)
             hint->n_account = 1;
         }
         return;
+    } else if (pa == NULL) {  //** No path ACLs are loaded so there's no table to keep it in.  It's freed when it's released
+        tbx_type_malloc_clear(hint, pa_hint_t, 1);
+        hint->to_release = 1;
     } else {
         hint = apr_hash_get(pa->hints_hash, &(ug->uid), sizeof(gid_t));
         if (hint == NULL) {
@@ -329,7 +329,7 @@ void pacl_ug_hint_set(path_acl_context_t *pa, lio_os_authz_local_t *ug)
     hint->n_gid = ug->n_gid;
     memcpy(hint->gid, ug->gid, sizeof(gid_t)*ug->n_gid);
 
-    if (hint->uid != _pa_guid_unused) apr_hash_set(pa->hints_hash, &(hint->uid), sizeof(uid_t), hint);
+    if ((pa) && (hint->uid != _pa_guid_unused)) apr_hash_set(pa->hints_hash, &(hint->uid), sizeof(uid_t), hint);
 }
 
 //**************************************************************************
@@ -342,6 +342,11 @@ int pacl_ug_hint_get(path_acl_context_t *pa, lio_os_authz_local_t *ug)
 {
     pa_hint_t *hint;
     apr_time_t dt;
+
+    if (pa == NULL) {  //** No path ACLs are loaded so there aren't any hints
+        ug->hint_counter = 0;
+        return(1);
+    }
 
     hint = (ug->uid != _pa_guid_unused) ? apr_hash_get(pa->hints_hash, &(ug->uid), sizeof(gid_t)) : NULL;
     if (hint) {
@@ -570,6 +575,12 @@ int _pacl_can_access_account_list(path_acl_context_t *pa, char *path, int n_acco
     path_acl_t *acl;
     char *account;
 
+    if (pa == NULL) {  //** No path ACLs are loaded so nothing's allowed
+        if (perms) *perms = 0;
+        if (acl_mapped) *acl_mapped = NULL;
+        return(0);
+    }
+
     //** Look for the prefix
     if (ps) {
         old_seed = ps->search_hint;
@@ -638,77 +649,38 @@ int pacl_can_access_account(path_acl_context_t *pa, char *path, char *account, i
 }
 
 //**************************************************************************
-//  pacl_can_access_acl_uid - Checks if the UID provided can access the object
-//      Returns 2,1 for success and 0 otherwise
+//  _pacl_uid_gid_perms - Returns everything the UID and GIDs can do with the path ACL.  That's what its entries for
+//      the UID and each GID allow along with what everyone else can do.  The entries are r or rw, so a mode's
+//      allowed by one of them if it's all in what's returned.
 //**************************************************************************
 
-int _pacl_can_access_acl_uid(path_acl_context_t *ctx, path_acl_t *pa, int *acl_last_index, uid_t uid, int mode, int *acl)
+static int _pacl_uid_gid_perms(path_acl_t *pa, uid_t uid, int n_gid, gid_t *gid_list)
 {
-    int m, j;
-    int check;
+    int perms, i, j;
     fs_acl_t *id;
 
-    if (!pa->uid_map) return(0);
+    if (!pa) return(0);
 
-    id = pa->uid_map->id;
+    perms = pa->other_mode;
 
-    for (j=0; j<pa->uid_map->n; j++) {
-        m = (j + (*acl_last_index)) % pa->uid_map->n;
-        if (id[m].uid == uid) {
-            check = mode & id[m].mode;
-            if (check == mode) {
-                *acl = id[m].mode;
-                *acl_last_index = m;
-                return(2);   //Full access so kick out
+    if (pa->uid_map) {
+        id = pa->uid_map->id;
+        for (j=0; j<pa->uid_map->n; j++) {
+            if (id[j].uid == uid) perms |= id[j].mode;
+        }
+    }
+
+    if (pa->gid_map) {
+        if (n_gid >= PA_MAX_ACCOUNT) n_gid = PA_MAX_ACCOUNT;  //** We cap the comparisions to keep from having to malloc an array
+        id = pa->gid_map->id;
+        for (i=0; i<n_gid; i++) {
+            for (j=0; j<pa->gid_map->n; j++) {
+                if (id[j].gid == gid_list[i]) perms |= id[j].mode;
             }
         }
     }
 
-    //** No match so check the defaults
-    *acl = pa->other_mode;
-    check = mode & (*acl);
-    return((check == mode) ? 2 : 0);
-}
-
-//**************************************************************************
-//  pacl_can_access_acl_gid_list - Checks if one of the gid's provided can access the object
-//      Returns 2,1 for success and 0 otherwise
-//**************************************************************************
-
-int _pacl_can_access_acl_gid_list(path_acl_context_t *ctx, path_acl_t *pa, int *gid_last_index, int *acl_last_index, int n_gid, gid_t *gid_list, int mode, int *acl)
-{
-    int n, m, i, j;
-    int check;
-    fs_acl_t *id;
-    gid_t cgid;
-
-    if (!pa->gid_map) return(0);
-
-    if (n_gid >= PA_MAX_ACCOUNT) n_gid = PA_MAX_ACCOUNT;  //** We cap the comparisions to keep from having to malloc an array
-
-    id = pa->gid_map->id;
-
-    for (i=0; i<n_gid; i++) {
-        n = (i + (*gid_last_index)) % n_gid;
-        cgid = gid_list[n];
-        for (j=0; j<pa->gid_map->n; j++) {
-            m = (j + (*acl_last_index)) % pa->gid_map->n;
-            if (id[m].gid == cgid) {
-                check = mode & id[m].mode;
-                if (check == mode) {
-                    *acl = id[m].mode;
-                    *gid_last_index = n;
-                    *acl_last_index = m;
-                    return(2);   //Full access so kick out
-                }
-            }
-        }
-    }
-
-    //** No match so check the defaults
-    *acl = pa->other_mode;
-    check = mode & (*acl);
-    return((check == mode) ? 2 : 0);
+    return(perms);
 }
 
 //**************************************************************************
@@ -723,36 +695,38 @@ int pacl_can_access_hint(path_acl_context_t *ctx, char *path, int mode, lio_os_a
     int exact, got_default, old_seed;
     int check;
 
+    if (ctx == NULL) {  //** No path ACLs are loaded, like when the file had an error, so nothing's allowed
+        if (acl) *acl = 0;
+        return(0);
+    }
+
     hint = ug->hint;
     if (ug->valid_guids == 0) {
         hint->prev_search.search_hint = -2;
         return(_pacl_can_access_account_list(ctx, path, hint->n_account, hint->account, mode, acl, NULL, &(hint->prev_search)));
     }
 
+    //** The hint keeps the path ACL the last check used and everything we can do with it.  If this one uses the same
+    //** path ACL that's used.  It has to be everything, not just what allowed the last check or what everyone else
+    //** can do if it was denied.  Then the next check, with another mode, would get the wrong answer.  And a mode
+    //** that isn't allowed is 0, like it is without the hint.
     if (ug->hint_counter > ctx->timestamp) {   //** hint is good so check if we can use it
         old_seed = hint->prev_search.search_hint;
         pa = pacl_search(ctx, path, &exact, &got_default, &(hint->prev_search.search_hint));
         if (old_seed == hint->prev_search.search_hint) { //** Same Path acl as before
             check = mode & hint->prev_search.perms;
             *acl = hint->prev_search.perms;
-            return((check == mode) ? 2 : exact);
+            return((check == mode) ? 2 : 0);
         }
     } else { //** Old hint so reset the seed;
         hint->prev_search.search_hint = -2;
         pa = pacl_search(ctx, path, &exact, &got_default, &(hint->prev_search.search_hint));
     }
 
-    //** Check the UID 1st
-    check = _pacl_can_access_acl_uid(ctx, pa, &(hint->uid_acl_last_match), ug->uid, mode, acl);
-    if (check) {
-        hint->prev_search.perms = *acl;
-        return(check);
-    }
-
-    //** No match so check the GIDs. It also returns the default perms if they work
-    check = _pacl_can_access_acl_gid_list(ctx, pa, &(hint->gid_last_match),  &(hint->gid_acl_last_match), hint->n_gid, hint->gid, mode, acl);
-    hint->prev_search.perms = *acl;
-    return(check);
+    hint->prev_search.perms = _pacl_uid_gid_perms(pa, ug->uid, hint->n_gid, hint->gid);
+    *acl = hint->prev_search.perms;
+    check = mode & *acl;
+    return((check == mode) ? 2 : 0);
 }
 
 //**************************************************************************
@@ -766,6 +740,11 @@ int pacl_lfs_get_acl(path_acl_context_t *pa, char *path, int lio_ftype, void **l
     mode_t filebits;
 
     filebits = (mode) ? *mode & S_IFMT : 0;
+
+    if (pa == NULL) {  //** No path ACLs are loaded so there's no ACL.  What's passed in is left as is
+        if (override_mode) *override_mode = 0;
+        return(1);
+    }
 
     acl = pacl_search(pa, path, &exact, &got_default, NULL);
     if (override_mode) *override_mode = acl->override_mode;
@@ -1989,6 +1968,7 @@ int pacl_override_settings(path_acl_context_t *pa)
     path_acl_t *acl;
 
     override = 0;
+    if (pa == NULL) return(0);  //** No path ACLs are loaded
     for (i=0; i<pa->n_path_acl; i++) {
         acl = pa->path_acl[i];
         if (acl->override_mode & PACL_MODE_PERMS) override |= PACL_MODE_PERMS;
@@ -2156,6 +2136,8 @@ void pacl_destroy(path_acl_context_t *pa)
     apr_ssize_t hlen;
     apr_hash_index_t *hi;
     pa_hint_t *hint;
+
+    if (pa == NULL) return;  //** None were loaded
 
     //** Free the hints and check if there are lingering hint handles.  If so defer the destruction.
     for (hi=apr_hash_first(NULL, pa->hints_hash); hi != NULL; hi = apr_hash_next(hi)) {
