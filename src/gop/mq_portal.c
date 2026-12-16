@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <gop/mq.h>
 #include <poll.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1060,7 +1061,7 @@ int mqc_heartbeat(gop_mq_conn_t *c, int npoll)
                         tbx_log_flush();
                         FATAL_UNLESS(tn->task);
                         FATAL_UNLESS(tn->task->gop);
-                        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_CONN_HEARTBEAT: ERROR! FAILING task uuid=%s sid_len=%d sid=%s tn->task->gop=%d\n", c->mq_uuid, klen, gop_mq_id2str(key, klen, b64, sizeof(b64)), gop_id(tn->task->gop));
+                        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_CONN_HEARTBEAT: ERROR! FAILING task uuid=%s sid_len=%zd sid=%s tn->task->gop=%d\n", c->mq_uuid, klen, gop_mq_id2str(key, klen, b64, sizeof(b64)), gop_id(tn->task->gop));
                         thread_pool_direct(c->pc->tp, mqtp_failure, tn->task);
 
                         //** Free the container. The gop_mq_task_t is handled by the response
@@ -1131,7 +1132,7 @@ next:
             tbx_log_flush();
             FATAL_UNLESS(tn->task);
             FATAL_UNLESS(tn->task->gop);
-            if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_CONN_HEARTBEAT: ERROR! FAILING task uuid=%s sid_len=%d sid=%s tn->task->gop=%d hash_count(waiting)=%d\n", c->mq_uuid, klen, gop_mq_id2str(key, klen, b64, sizeof(b64)), gop_id(tn->task->gop), apr_hash_count(c->waiting));
+            if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "MQ_CONN_HEARTBEAT: ERROR! FAILING task uuid=%s sid_len=%zd sid=%s tn->task->gop=%d hash_count(waiting)=%d\n", c->mq_uuid, klen, gop_mq_id2str(key, klen, b64, sizeof(b64)), gop_id(tn->task->gop), apr_hash_count(c->waiting));
             thread_pool_direct(c->pc->tp, mqtp_failure, tn->task);
 
             //** Free the container. The gop_mq_task_t is handled by the response
@@ -1940,7 +1941,7 @@ void *gop_mq_conn_thread(apr_thread_t *th, void *data)
         tow_dt = apr_time_now() - tow_dt;
         if (tow_dt > c->pc->warn_to) {
             if (tbx_notify_handle) {
-                _tbx_notify_printf(tbx_notify_handle, 1, NULL, __func__, __LINE__, "MQ_WARN: dt=" TT " gop_mq_poll: k=%d short_running_max=%d c->pc->running=%d\n", apr_time_sec(tow_dt), k, short_running_max, tbx_atomic_get(c->pc->running));
+                _tbx_notify_printf(tbx_notify_handle, 1, NULL, __func__, __LINE__, "MQ_WARN: dt=" TT " gop_mq_poll: k=%d short_running_max=%d c->pc->running=%" PRId64 "\n", apr_time_sec(tow_dt), k, short_running_max, tbx_atomic_get(c->pc->running));
             }
         }
 
