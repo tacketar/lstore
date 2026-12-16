@@ -277,6 +277,36 @@ int lio_realpath(lio_config_t *lc, lio_creds_t *creds, const char *path, char *r
 }
 
 //***********************************************************************
+// lio_symlink_target - Stores where the symlink points in target, which should be OS_PATH_MAX long.  A relative link
+//   is taken from the link's directory.  Nothing else is followed or cleaned up, so it can have . or .. in it.  This is
+//   for a broken link, whose realpath is the link itself.  Returns 0 or -1 if it isn't a link or can't be read.
+//***********************************************************************
+
+int lio_symlink_target(lio_config_t *lc, lio_creds_t *creds, const char *path, char *target)
+{
+    char *val, *slash;
+    int v_size, err, n;
+
+    val = NULL;
+    v_size = -lc->max_attr;
+    err = lio_getattr(lc, creds, path, NULL, "os.link", (void **)&val, &v_size);
+    if ((err != OP_STATE_SUCCESS) || (val == NULL) || (v_size <= 0)) {
+        if (val) tbx_free(val);
+        return(-1);
+    }
+
+    if (val[0] == '/') {
+        snprintf(target, OS_PATH_MAX, "%.*s", v_size, val);
+    } else {
+        slash = strrchr(path, '/');
+        n = (slash) ? (int)(slash - path) : 0;   //** The link's directory without the trailing /
+        snprintf(target, OS_PATH_MAX, "%.*s/%.*s", n, path, v_size, val);
+    }
+    tbx_free(val);
+    return(0);
+}
+
+//***********************************************************************
 // lio_free_mk_mv_rm
 //***********************************************************************
 

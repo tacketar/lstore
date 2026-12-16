@@ -262,6 +262,7 @@ struct lio_fs_t {
     int enable_fuse_hacks;
     int enable_internal_lock_mode;     //** 0=no persistent locking, 1=Use normal R/W locks, 2=Just use R locks for tracking
     int fs_checks_acls;                //** For LFS the kernel can do all the perm checking
+    int osaz_allows_all;               //** The AuthZ is the fake one so every check passes
     int internal_locks_max_wait;
     int user_locks_max_wait;
     int xattr_error_for_hard_errors;
@@ -536,6 +537,64 @@ int lio_fs_exists(lio_fs_t *fs, const char *path)
 
 
 //***********************************************************************
+// The path ACL checks.  The path ACLs go by path, so a symlink's own path would give whatever access its directory
+// has.  A link in a directory we can write, to a file we can only read, would then open it for writing.  So it's
+// where the path leads that's checked, its realpath, like the server does.  What's done to the link itself, like
+// lstat(), readlink() or removing it, checks the link's own entry instead: its directory's realpath and its name.
+//***********************************************************************
+
+//***********************************************************************
+// _fs_entry_path - Stores the path's own entry in epath.  A symlink at the end isn't followed but any in the
+//   directories are.  It's fs_real_name() for the ACL checks, which can't fall back to the name given.
+//   Returns 0, or -1 if it can't be resolved.
+//***********************************************************************
+
+static int _fs_entry_path(lio_fs_t *fs, const char *path, char *epath)
+{
+    char rdir[OS_PATH_MAX];
+    char *dir, *file;
+    int err;
+
+    if (fs->real_paths) {  //** They've already been resolved
+        snprintf(epath, OS_PATH_MAX, "%s", path);
+        return(0);
+    }
+
+    dir = file = NULL;
+    lio_os_path_split(path, &dir, &file);
+    if ((file == NULL) || (file[0] == '\0') || (strcmp(file, "/") == 0) || (strcmp(file, ".") == 0) || (strcmp(file, "..") == 0)) {
+        err = lio_fs_realpath(fs, path, epath);  //** It's a directory so there's no link to stop at
+    } else {
+        err = lio_realpath(fs->lc, fs->lc->creds, dir, rdir);
+        if (err == 0) snprintf(epath, OS_PATH_MAX, "%s/%s", (strcmp(rdir, "/") == 0) ? "" : rdir, file);
+    }
+    if (dir) tbx_free(dir);
+    if (file) tbx_free(file);
+
+    return((err == 0) ? 0 : -1);
+}
+
+//***********************************************************************
+// fs_osaz_link_access - Checks access to the path itself.  If it's a symlink it's not followed.  See above
+//***********************************************************************
+
+static int fs_osaz_link_access(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path, int mode)
+{
+    char epath[OS_PATH_MAX];
+    lio_os_authz_local_t dug, *ug_used;
+    int err;
+
+    if (fs->fs_checks_acls == 0) return(2);
+
+    if (_fs_entry_path(fs, path, epath) != 0) return(0);
+
+    ug_used = _fs_get_ug(fs, ug, &dug);
+    err = osaz_object_access(fs->osaz, fs->lc->creds, ug_used, epath, mode);
+    _fs_release_ug(fs, ug_used, &dug);
+    return(err);
+}
+
+//***********************************************************************
 
 int fs_osaz_object_create(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path)
 {
@@ -572,10 +631,11 @@ int fs_osaz_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *pa
 
     if (fs->fs_checks_acls == 0) return(2);
 
-    if (lio_fs_realpath(fs, path, realpath) != 0) return(0);
+    if (lio_fs_realpath(fs, path, realpath) != 0) return(0);  //** It's not there
+    if (_fs_entry_path(fs, path, realpath) != 0) return(0);    //** It's the link that's removed, not what it points to
 
     ug_used = _fs_get_ug(fs, ug, &dug);
-    err = osaz_object_remove(fs->osaz, fs->lc->creds, ug_used, path);
+    err = osaz_object_remove(fs->osaz, fs->lc->creds, ug_used, realpath);
     _fs_release_ug(fs, ug_used, &dug);
     return(err);
 }
@@ -593,7 +653,7 @@ int fs_osaz_object_access(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *pa
     if (lio_fs_realpath(fs, path, realpath) != 0) return(0);
 
     ug_used = _fs_get_ug(fs, ug, &dug);
-    err = osaz_object_access(fs->osaz, fs->lc->creds, ug_used, path, mode);
+    err = osaz_object_access(fs->osaz, fs->lc->creds, ug_used, realpath, mode);  //** Where it leads.  See above
     _fs_release_ug(fs, ug_used, &dug);
     return(err);
 }
@@ -611,7 +671,7 @@ int fs_osaz_attr_create(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path
     if (lio_fs_realpath(fs, path, realpath) != 0) return(0);
 
     ug_used = _fs_get_ug(fs, ug, &dug);
-    err = osaz_attr_create(fs->osaz, fs->lc->creds, ug_used, path, key);
+    err = osaz_attr_create(fs->osaz, fs->lc->creds, ug_used, realpath, key);
     _fs_release_ug(fs, ug_used, &dug);
     return(err);
 }
@@ -629,7 +689,7 @@ int fs_osaz_attr_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path
     if (lio_fs_realpath(fs, path, realpath) != 0) return(0);
 
     ug_used = _fs_get_ug(fs, ug, &dug);
-    err = osaz_attr_remove(fs->osaz, fs->lc->creds, ug_used, path, key);
+    err = osaz_attr_remove(fs->osaz, fs->lc->creds, ug_used, realpath, key);
     _fs_release_ug(fs, ug_used, &dug);
     return(err);
 }
@@ -648,7 +708,7 @@ int fs_osaz_attr_access(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path
     if (lio_fs_realpath(fs, path, realpath) != 0) return(0);
 
     ug_used = _fs_get_ug(fs, ug, &dug);
-    err = osaz_attr_access(fs->osaz, fs->lc->creds, ug_used, path, key, mode, filter);
+    err = osaz_attr_access(fs->osaz, fs->lc->creds, ug_used, realpath, key, mode, filter);
     _fs_release_ug(fs, ug_used, &dug);
     return(err);
 }
@@ -775,8 +835,10 @@ int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
     //** Incr the counter
     TBX_STATS_INC(fs->stats.op[FS_SLOT_STAT].submitted);
 
-    //** If we can't access it flag it as complete w/o an error and return
-    if (fs_osaz_object_access(fs, ug, fname, OS_MODE_READ_IMMEDIATE) == 0) {
+    //** If we can't access it flag it as complete w/o an error and return.  With stat_symlink it's lstat() so it's the
+    //** link's own access that's checked
+    err = (stat_symlink) ? fs_osaz_link_access(fs, ug, fname, OS_MODE_READ_IMMEDIATE) : fs_osaz_object_access(fs, ug, fname, OS_MODE_READ_IMMEDIATE);
+    if (err == 0) {
         TBX_STATS_INC(fs->stats.op[FS_SLOT_STAT].finished);
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES/ENOENT");
         if (lio_fs_exists(fs, fname) > 0) return(-EACCES);
@@ -1975,33 +2037,20 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     lio_fd_t *fd;
     fs_open_file_t *fop;
     const char *path;
+    const char *name;
     char *opening[2], *rpath;
+    char target[OS_PATH_MAX], lpath[OS_PATH_MAX];
     gop_op_status_t status;
-    int os_mode, again;
+    int os_mode, again, err, ftype, oflags, recheck, n_checks, is_there, acls_enforced, submitted, links;
+    const int max_checks = 10;  //** For when what we're opening keeps being made and removed while we check it
+    const int max_links = 40;   //** Broken links followed before it's ELOOP, like Linux
 
     log_printf(10, "fname=%s lflags=%d O_RDONLY=%d O_WRONLY=%d O_RDWR=%d LIO_READ=%d LIO_WRITE=%d\n", fname, lflags, O_RDONLY, O_WRONLY, O_RDWR, LIO_READ_MODE, LIO_WRITE_MODE);
 
     FS_MON_OBJ_CREATE("FS_OPEN: fname=%s lflags=%d", fname, lflags);
 
-    //** Make sure we can access it
-    if (lflags & LIO_CREATE_MODE) {
-        if (!fs_osaz_object_create(fs, ug, fname)) {
-            log_printf(0, "Invalid access for create: path=%s\n", fname);
-            TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
-            FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCESS: CREATE");
-            errno = _fs_open_denied_errno(fs, fname, 1);
-            return(NULL);
-        }
-    } else {
-        os_mode = (lflags & LIO_WRITE_MODE) ? OS_MODE_WRITE_IMMEDIATE : OS_MODE_READ_IMMEDIATE;
-        if (!fs_osaz_object_access(fs, ug, fname, os_mode)) {
-            log_printf(0, "Invalid access: path=%s\n", fname);
-            TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
-            FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCESS");
-            errno = _fs_open_denied_errno(fs, fname, 0);
-            return(NULL);
-        }
-    }
+    //** A FIFO or socket's local end is opened at the end, once the path isn't held.  See below
+    lflags |= LIO_DEFER_SPECIAL_MODE;
 
     if (fs->enable_internal_lock_mode == 1) {
         lflags |= LIO_ILOCK_MODE;  //** Add the internal lock mode
@@ -2009,24 +2058,94 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
         lflags |= LIO_ILOCK_TRACK_MODE;  //** Add the internal tracking lock mode
     }
 
+    os_mode = (lflags & LIO_WRITE_MODE) ? OS_MODE_WRITE_IMMEDIATE : OS_MODE_READ_IMMEDIATE;
+    n_checks = 0;
+    submitted = 0;
+    is_there = 0;  //** With O_CREAT we start by assuming it's being made.  That's the usual case and saves a lookup
+    acls_enforced = ((fs->fs_checks_acls != 0) && (fs->osaz_allows_all == 0)) ? 1 : 0;  //** Otherwise every check passes
+    name = fname;  //** What's checked and opened.  If it's a broken link this switches to what it points to.  See below
+    links = 0;
+
+check_again:
+    //** Make sure we can access it.  O_CREAT without O_EXCL on a file that's there just opens it, like open(), so
+    //** then it's the file's own access that's checked.  Otherwise it's the create access for its directory.  The open
+    //** is told which it is, so if someone else makes or removes it in between, the open fails instead of doing the
+    //** other, and we check again.  oflags has what the open is given.  If every check passes none of that's needed.
+    //** A broken link is like open(), where O_CREAT makes what it points to and it's ENOENT otherwise.  The open does that
+    //** itself.  But with O_EXCL added the open fails on the link, and it's what it points to that needs checking.  So
+    //** when a check or the open fails, and it's because it's a broken link, we switch to what it points to.  That's
+    //** only looked up once something's failed, so a normal open doesn't pay for it.
+    oflags = lflags;
+    if ((lflags & LIO_CREATE_MODE) && (is_there == 0)) {
+        if (!fs_osaz_object_create(fs, ug, name)) {
+            //** They can't make it.  But if it's there and they didn't ask for O_EXCL it's just opened
+            if ((lflags & LIO_EXCL_MODE) == 0) {
+                ftype = lio_fs_exists(fs, name);
+                if (ftype & OS_OBJECT_BROKEN_LINK_FLAG) goto follow_link;  //** It's where it points that's made
+                if (ftype & OS_OBJECT_DIR_FLAG) {
+                    log_printf(0, "It's a directory: path=%s\n", name);
+                    err = EISDIR;
+                    goto denied;
+                } else if (ftype != 0) {
+                    is_there = 1;
+                    goto check_again;
+                }
+            }
+            log_printf(0, "Invalid access for create: path=%s\n", name);
+            err = _fs_open_denied_errno(fs, name, 1);
+            goto denied;
+        }
+        if (((lflags & LIO_EXCL_MODE) == 0) && (acls_enforced)) oflags |= LIO_EXCL_MODE;  //** Don't open one someone else made
+    } else {
+        if (!fs_osaz_object_access(fs, ug, name, os_mode)) {
+            if (lio_fs_exists(fs, name) & OS_OBJECT_BROKEN_LINK_FLAG) goto follow_link;  //** The link's own access doesn't matter
+            err = _fs_open_denied_errno(fs, name, 0);
+            if ((is_there) && (err == ENOENT) && (n_checks < max_checks)) {  //** Removed since we looked, so it's made after all
+                n_checks++;
+                is_there = 0;
+                goto check_again;
+            }
+            log_printf(0, "Invalid access: path=%s\n", name);
+            goto denied;
+        }
+        if ((lflags & LIO_CREATE_MODE) && (acls_enforced)) oflags &= ~LIO_CREATE_MODE;  //** Don't make one if someone removes it
+    }
+
     //** Ok we can access the file if we made it here
-    TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].submitted);
+    if (submitted == 0) TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].submitted);
+    submitted = 1;
     fd = NULL;
     status = gop_failure_status;
     do {  //** If it fails because a symlink was changed then we try again
         again = 0;
-        rpath = fs_open_start(fs, fname, opening);  //** This keeps it from being moved until it's added to the open files
+        rpath = fs_open_start(fs, name, opening);  //** This keeps it from being moved until it's added to the open files
         if (rpath == NULL) break;
 
-        status = gop_sync_exec_status(lio_open_gop(fs->lc, fs->lc->creds, rpath, lflags, fs->id, &fd, fs->internal_locks_max_wait));
-        log_printf(2, "fname=%s rpath=%s fd=%p\n", fname, rpath, fd);
+        status = gop_sync_exec_status(lio_open_gop(fs->lc, fs->lc->creds, rpath, oflags, fs->id, &fd, fs->internal_locks_max_wait));
+        log_printf(2, "fname=%s name=%s rpath=%s fd=%p\n", fname, name, rpath, fd);
         if (fd == NULL) {
-            again = fs_open_changed(fs, fname, rpath);
+            again = fs_open_changed(fs, name, rpath);
             fs_lock(fs);
             _fs_open_finish(fs, rpath, opening);
             fs_unlock(fs);
         }
     } while (again);
+
+    //** If someone else made or removed it after we checked, the open did nothing, so check it again
+    if ((fd == NULL) && (oflags != lflags)) {
+        if (is_there) {
+            recheck = (status.error_code == -ENOENT);
+            if ((recheck) && (lio_fs_exists(fs, name) & OS_OBJECT_BROKEN_LINK_FLAG)) goto follow_link;
+        } else {
+            recheck = (status.error_code == -EEXIST);
+        }
+        n_checks++;
+        if ((recheck) && (n_checks < max_checks)) {
+            log_printf(1, "It was made or removed while we checked it.  Checking again.  path=%s n_checks=%d\n", name, n_checks);
+            is_there = (is_there) ? 0 : 1;
+            goto check_again;
+        }
+    }
 
     if (fd == NULL) {  //** The open's error code is a negative errno.  If there isn't one it's a remote problem
         log_printf(0, "Failed opening file!  path=%s errno=%d\n", fname, status.error_code);
@@ -2054,7 +2173,7 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
         fop->fname = tbx_stk_strdup(path);
         fop->sid = fd->fh->sid;
         fop->ftype = fd->ftype;
-        if (fd->sfd != -1) fop->special = 1;
+        if (fd->fh->is_special) fop->special = 1;  //** Its local end isn't open yet
         apr_hash_set(fs->open_files, fop->fname, APR_HASH_KEY_STRING, fop);
     }
     fop->ref_count++;
@@ -2072,6 +2191,22 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     _fs_open_finish(fs, rpath, opening);
     fs_unlock(fs);
 
+    //** Now a FIFO or socket's local end.  Opening a FIFO waits for its other end.  A remove or rename of the path
+    //** waits while it's held, and new opens of it wait for them.  So if it were still held the other end couldn't be
+    //** opened from this process.
+    if (fd->fh->is_special) {
+        err = lio_open_special_end(fd);
+        if (err != 0) {
+            log_printf(0, "Failed opening the local end!  path=%s errno=%d\n", fname, err);
+            TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].finished);
+            TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
+            FS_MON_OBJ_DESTROY_MESSAGE_ERROR("local end failed errno=%d", err);
+            lio_fs_close(fs, fd);
+            errno = -err;
+            return(NULL);
+        }
+    }
+
     //** See if we have WQ enabled
     if (fs->n_merge > 0) lio_wq_enable(fd, fs->n_merge);
 
@@ -2079,6 +2214,34 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     FS_MON_OBJ_DESTROY();
     errno = 0;
     return(fd);
+
+follow_link:  //** name is a broken link so it's what it points to that's checked and opened
+    if (links >= max_links) {
+        log_printf(0, "Too many links: fname=%s name=%s\n", fname, name);
+        err = ELOOP;
+        goto denied;
+    }
+    links++;
+    if (lio_symlink_target(fs->lc, fs->lc->creds, name, target) != 0) {  //** It's not a link now so look again
+        is_there = 0;
+        goto check_again;
+    }
+    if (lio_realpath(fs->lc, fs->lc->creds, target, lpath) != 0) {  //** It points into a directory that's not there.  This works on a missing name, unlike lio_fs_realpath()
+        log_printf(0, "The link's target can't be reached: fname=%s name=%s target=%s\n", fname, name, target);
+        err = ENOENT;
+        goto denied;
+    }
+    log_printf(1, "Following the broken link: fname=%s name=%s target=%s\n", fname, name, lpath);
+    name = lpath;
+    is_there = 0;
+    goto check_again;
+
+denied:  //** Failed an access check.  err has the errno
+    if (submitted) TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].finished);  //** It was counted as submitted when it was tried
+    TBX_STATS_INC(fs->stats.op[FS_SLOT_FOPEN].errors);
+    FS_MON_OBJ_DESTROY_MESSAGE_ERROR("denied errno=%d", err);
+    errno = err;
+    return(NULL);
 }
 
 //*****************************************************************
@@ -2421,6 +2584,8 @@ int lio_fs_stat_open_inode(lio_fs_t *fs, lio_os_authz_local_t *ug, ex_id_t ino, 
 
 off_t lio_fs_seek(lio_fs_t *fs, lio_fd_t *fd, off_t offset, int whence)
 {
+    if (fd->fh->is_special) return(-ESPIPE);  //** A FIFO or socket has no position, like a pipe
+
     return(lio_seek(fd, offset, whence));
 }
 
@@ -2466,6 +2631,11 @@ ssize_t lio_fs_pread(lio_fs_t *fs, lio_fd_t *fd, char *buf, size_t size, off_t o
         return(-EBADF);
     }
 
+    if ((off >= 0) && (fd->fh->is_special)) {  //** A FIFO or socket has no position, like a pipe
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ESPIPE");
+        return(-ESPIPE);
+    }
+
     tbx_monitor_obj_reference(&mo, &(fd->fh->mo));
 
     now = apr_time_now();
@@ -2505,6 +2675,10 @@ ssize_t lio_fs_readv(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int io
     for (i=0; i<iovcnt; i++) nbytes += iov[i].iov_len;
 
     FS_MON_OBJ_CREATE_IRATE(nbytes, "FS_READV: n_iov=%d off=" OT " size=" XOT, iovcnt, offset, nbytes);
+    if ((offset >= 0) && (fd->fh->is_special)) {  //** A FIFO or socket has no position, like a pipe
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ESPIPE");
+        return(-ESPIPE);
+    }
     tbx_monitor_obj_reference(&mo, &(fd->fh->mo));
 
     now = apr_time_now();
@@ -2591,6 +2765,11 @@ ssize_t lio_fs_pwrite(lio_fs_t *fs, lio_fd_t *fd, const char *buf, size_t size, 
         return(-EBADF);
     }
 
+    if ((off >= 0) && (fd->fh->is_special)) {  //** A FIFO or socket has no position, like a pipe
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ESPIPE");
+        return(-ESPIPE);
+    }
+
     tbx_monitor_obj_reference(&mo, &(fd->fh->mo));
 
     now = apr_time_now();
@@ -2641,6 +2820,10 @@ ssize_t lio_fs_writev(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int i
     for (i=0; i<iovcnt; i++) nbytes += iov[i].iov_len;
 
     FS_MON_OBJ_CREATE_IRATE(nbytes, "FS_WRITEV: n_iov=%d off=" OT " size=" XOT, iovcnt, offset, nbytes);
+    if ((offset >= 0) && (fd->fh->is_special)) {  //** A FIFO or socket has no position, like a pipe
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ESPIPE");
+        return(-ESPIPE);
+    }
     tbx_monitor_obj_reference(&mo, &(fd->fh->mo));
 
     now = apr_time_now();
@@ -3147,26 +3330,32 @@ int lio_fs_truncate(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, o
     lio_fd_t *fd;
     ex_off_t ts;
     int result;
+    gop_op_status_t status;
+
+    if (new_size < 0) {  //** Like truncate()
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
+        return(-EINVAL);
+    }
 
     FS_MON_OBJ_CREATE("FS_TRUNCATE: fname=%s new_size=" OT, fname, new_size);
     ts = new_size;
     log_printf(15, "fname=%s adjusting size=" XOT "\n", fname, ts);
 
     //** Make sure we can access it
-    if (!fs_osaz_object_access(fs, ug, fname, OS_MODE_WRITE_IMMEDIATE)) {
+    if (!fs_osaz_object_access(fs, ug, fname, OS_MODE_WRITE_IMMEDIATE)) {  //** A missing file fails this too.  That's ENOENT, like open()
         log_printf(0, "Invalid access: path=%s\n", fname);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
-        return(-EACCES);
+        return(-_fs_open_denied_errno(fs, fname, 0));
     }
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].submitted);
-    gop_sync_exec(lio_open_gop(fs->lc, fs->lc->creds, (char *)fname, LIO_RW_MODE, fs->id, &fd, 60));
-    if (fd == NULL) {
-        log_printf(0, "Failed opening file!  path=%s\n", fname);
+    status = gop_sync_exec_status(lio_open_gop(fs->lc, fs->lc->creds, (char *)fname, LIO_RW_MODE, fs->id, &fd, 60));
+    if (fd == NULL) {  //** The open's error is a negative errno, like ENOENT if it's not there.  If there isn't one it's EIO
+        log_printf(0, "Failed opening file!  path=%s errno=%d\n", fname, status.error_code);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EIO: open");
-        return(-EIO);
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("open failed errno=%d", status.error_code);
+        return((status.error_code < 0) ? status.error_code : -EIO);
     }
 
     result = 0;
@@ -3199,6 +3388,11 @@ int lio_fs_ftruncate(lio_fs_t *fs, lio_fd_t *fd, off_t new_size)
         log_printf(0, "ERROR: Got a null FS fd handle\n");
         TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
         return(-EBADF);
+    }
+
+    if (new_size < 0) {  //** Like ftruncate()
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
+        return(-EINVAL);
     }
 
     FS_MON_OBJ_CREATE("FS_FTRUNCATE: fname=%s new_size=" OT, fd->fh->fname, new_size);
@@ -4114,7 +4308,7 @@ int lio_fs_readlink(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
     FS_MON_OBJ_CREATE("FS_READLINK: fname=%s", fname);
 
     //** Make sure we can access it
-    if (!fs_osaz_object_access(fs, ug, fname, OS_MODE_READ_IMMEDIATE)) {
+    if (!fs_osaz_link_access(fs, ug, fname, OS_MODE_READ_IMMEDIATE)) {  //** It's the link that's read, not what it points to
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
         return(-EACCES);
     }
@@ -4124,6 +4318,10 @@ int lio_fs_readlink(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
     err = lio_getattr(fs->lc, fs->lc->creds, (char *)fname, fs->id, "os.link", (void **)&val, &v_size);
     if (err != OP_STATE_SUCCESS) {
         buf[0] = 0;
+        if (lio_fs_exists(fs, fname) == 0) {  //** The link's own check doesn't look for it so it can be missing
+            FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ENOENT");
+            return(-ENOENT);
+        }
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EIO");
         return(-EIO);
     } else if (v_size <= 0) {
@@ -4378,6 +4576,7 @@ lio_fs_t *lio_fs_create(tbx_inip_file_t *fd, const char *fs_section, lio_config_
     atype = tbx_inip_get_string(fs->lc->ifd, fs->authz_section, "type", OSAZ_TYPE_FAKE);
     osaz_create = lio_lookup_service(fs->lc->ess, OSAZ_AVAILABLE, atype);
     fs->osaz = (*osaz_create)(fs->lc->ess, fd, fs->authz_section, NULL);
+    fs->osaz_allows_all = (strcmp(atype, OSAZ_TYPE_FAKE) == 0) ? 1 : 0;
     tbx_free(atype);
 
     //** See if the OSAZ needs some help with ATTRs
