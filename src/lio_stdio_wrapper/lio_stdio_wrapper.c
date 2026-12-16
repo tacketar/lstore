@@ -259,6 +259,35 @@ static ssize_t lio_io_status(ssize_t n)
 }
 
 //***********************************************************************
+// lio_rw_ok - Checks a read or write before it's done.  Returns 1 if it's OK, otherwise 0 with errno set.
+//
+//    pread(), pwrite() and the others with an offset fail with EINVAL if it's negative.  LStore takes any
+//    negative offset to mean the current position, which only preadv2() and pwritev2() do, and only for -1.
+//    allow_cur says the call is one of those or doesn't take an offset.
+//
+//    Reading from a descriptor that wasn't opened for reading, or writing to one that wasn't opened for
+//    writing, fails with EBADF.  LStore can't check reads itself since FUSE's writeback cache reads through
+//    files that are only open for writing.
+//***********************************************************************
+
+static int lio_rw_ok(fd_core_t *cfd, int is_write, off64_t offset, int allow_cur)
+{
+    int acc = cfd->flags & O_ACCMODE;
+
+    if ((offset < 0) && ((allow_cur == 0) || (offset != -1))) {
+        errno = EINVAL;
+        return(0);
+    }
+
+    if ((cfd->flags & O_PATH) || ((is_write) ? (acc == O_RDONLY) : (acc == O_WRONLY))) {
+        errno = EBADF;
+        return(0);
+    }
+
+    return(1);
+}
+
+//***********************************************************************
 // lio_seek_status - Same as lio_io_status but for seeks.  LIO uses ERANGE for an offset
 //    before the start of the file but POSIX uses EINVAL.
 //***********************************************************************
@@ -2372,25 +2401,25 @@ int WRAPPER_PREFIX(truncate64)(const char *path, off_t length)
 
 //***********************************************************************
 
-FD_TEMPLATE(read, ssize_t, (int fd, void *ptr, size_t count), read_stdio(fd, ptr, count), lio_io_status(lio_fs_read(cfd->fs, cfd->lfd, ptr, count)))
-FD_TEMPLATE(readv, ssize_t, (int fd, const struct iovec *iov, int iovcnt), readv_stdio(fd, iov, iovcnt), lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, -1)))
-FD_TEMPLATE(pread64, ssize_t, (int fd, void *ptr, size_t count, off_t offset), pread64_stdio(fd, ptr, count, offset), lio_io_status(lio_fs_pread(cfd->fs, cfd->lfd, ptr, count, offset)))
-FD_TEMPLATE(preadv, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off_t offset), preadv_stdio(fd, iov, iovcnt, offset), lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, offset)))
-FD_TEMPLATE(preadv2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags), preadv2_stdio(fd, iov, iovcnt, offset, flags), lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, offset)))
-FD_TEMPLATE(pread, ssize_t, (int fd, void *ptr, size_t count, off_t offset), pread_stdio(fd, ptr, count, offset), lio_io_status(lio_fs_pread(cfd->fs, cfd->lfd, ptr, count, offset)))
-FD_TEMPLATE(preadv64, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset), preadv64_stdio(fd, iov, iovcnt, offset), lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, offset)))
-FD_TEMPLATE(preadv64v2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset, int flags), preadv64v2_stdio(fd, iov, iovcnt, offset, flags), lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, offset)))
+FD_TEMPLATE(read, ssize_t, (int fd, void *ptr, size_t count), read_stdio(fd, ptr, count), (lio_rw_ok(cfd, 0, -1, 1) ? lio_io_status(lio_fs_read(cfd->fs, cfd->lfd, ptr, count)) : -1))
+FD_TEMPLATE(readv, ssize_t, (int fd, const struct iovec *iov, int iovcnt), readv_stdio(fd, iov, iovcnt), (lio_rw_ok(cfd, 0, -1, 1) ? lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, -1)) : -1))
+FD_TEMPLATE(pread64, ssize_t, (int fd, void *ptr, size_t count, off_t offset), pread64_stdio(fd, ptr, count, offset), (lio_rw_ok(cfd, 0, offset, 0) ? lio_io_status(lio_fs_pread(cfd->fs, cfd->lfd, ptr, count, offset)) : -1))
+FD_TEMPLATE(preadv, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off_t offset), preadv_stdio(fd, iov, iovcnt, offset), (lio_rw_ok(cfd, 0, offset, 0) ? lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, offset)) : -1))
+FD_TEMPLATE(preadv2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags), preadv2_stdio(fd, iov, iovcnt, offset, flags), (lio_rw_ok(cfd, 0, offset, 1) ? lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, offset)) : -1))
+FD_TEMPLATE(pread, ssize_t, (int fd, void *ptr, size_t count, off_t offset), pread_stdio(fd, ptr, count, offset), (lio_rw_ok(cfd, 0, offset, 0) ? lio_io_status(lio_fs_pread(cfd->fs, cfd->lfd, ptr, count, offset)) : -1))
+FD_TEMPLATE(preadv64, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset), preadv64_stdio(fd, iov, iovcnt, offset), (lio_rw_ok(cfd, 0, offset, 0) ? lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, offset)) : -1))
+FD_TEMPLATE(preadv64v2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset, int flags), preadv64v2_stdio(fd, iov, iovcnt, offset, flags), (lio_rw_ok(cfd, 0, offset, 1) ? lio_io_status(lio_fs_readv(cfd->fs, cfd->lfd, iov, iovcnt, offset)) : -1))
 
 //***********************************************************************
 
-FD_TEMPLATE(write, ssize_t, (int fd, const void *ptr, size_t count), write_stdio(fd, ptr, count), lio_io_status(lio_fs_write(cfd->fs, cfd->lfd, ptr, count)))
-FD_TEMPLATE(writev, ssize_t, (int fd, const struct iovec *iov, int iovcnt), writev_stdio(fd, iov, iovcnt), lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, -1)))
-FD_TEMPLATE(pwrite64, ssize_t, (int fd, const void *ptr, size_t count, off_t offset), pwrite64_stdio(fd, ptr, count, offset), lio_io_status(lio_fs_pwrite(cfd->fs, cfd->lfd, ptr, count, offset)))
-FD_TEMPLATE(pwritev, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off_t offset), pwritev_stdio(fd, iov, iovcnt, offset), lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, offset)))
-FD_TEMPLATE(pwritev2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags), pwritev2_stdio(fd, iov, iovcnt, offset, flags), lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, offset)))
-FD_TEMPLATE(pwrite, ssize_t, (int fd, const void *ptr, size_t count, off_t offset), pwrite_stdio(fd, ptr, count, offset), lio_io_status(lio_fs_pwrite(cfd->fs, cfd->lfd, ptr, count, offset)))
-FD_TEMPLATE(pwritev64, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset), pwritev64_stdio(fd, iov, iovcnt, offset), lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, offset)))
-FD_TEMPLATE(pwritev64v2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset, int flags), pwritev64v2_stdio(fd, iov, iovcnt, offset, flags), lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, offset)))
+FD_TEMPLATE(write, ssize_t, (int fd, const void *ptr, size_t count), write_stdio(fd, ptr, count), (lio_rw_ok(cfd, 1, -1, 1) ? lio_io_status(lio_fs_write(cfd->fs, cfd->lfd, ptr, count)) : -1))
+FD_TEMPLATE(writev, ssize_t, (int fd, const struct iovec *iov, int iovcnt), writev_stdio(fd, iov, iovcnt), (lio_rw_ok(cfd, 1, -1, 1) ? lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, -1)) : -1))
+FD_TEMPLATE(pwrite64, ssize_t, (int fd, const void *ptr, size_t count, off_t offset), pwrite64_stdio(fd, ptr, count, offset), (lio_rw_ok(cfd, 1, offset, 0) ? lio_io_status(lio_fs_pwrite(cfd->fs, cfd->lfd, ptr, count, offset)) : -1))
+FD_TEMPLATE(pwritev, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off_t offset), pwritev_stdio(fd, iov, iovcnt, offset), (lio_rw_ok(cfd, 1, offset, 0) ? lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, offset)) : -1))
+FD_TEMPLATE(pwritev2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags), pwritev2_stdio(fd, iov, iovcnt, offset, flags), (lio_rw_ok(cfd, 1, offset, 1) ? lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, offset)) : -1))
+FD_TEMPLATE(pwrite, ssize_t, (int fd, const void *ptr, size_t count, off_t offset), pwrite_stdio(fd, ptr, count, offset), (lio_rw_ok(cfd, 1, offset, 0) ? lio_io_status(lio_fs_pwrite(cfd->fs, cfd->lfd, ptr, count, offset)) : -1))
+FD_TEMPLATE(pwritev64, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset), pwritev64_stdio(fd, iov, iovcnt, offset), (lio_rw_ok(cfd, 1, offset, 0) ? lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, offset)) : -1))
+FD_TEMPLATE(pwritev64v2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset, int flags), pwritev64v2_stdio(fd, iov, iovcnt, offset, flags), (lio_rw_ok(cfd, 1, offset, 1) ? lio_io_status(lio_fs_writev(cfd->fs, cfd->lfd, iov, iovcnt, offset)) : -1))
 
 //***********************************************************************
 // posix_fadvise
@@ -3784,7 +3813,7 @@ uint64_ptr_arg:
 int my_vfcntl64_lio(int fd, int cmd, va_list ap)
 {
     fd_core_t *cfd;
-    int n;
+    int n, err;
 
     FPRINTF("my_vfcntl64_lio: fd=%d cmd=%d F_DUPFD=%d F_DUPFD_CLOEXEC=%d F_GETFD=%d F_SETFD=%d F_GETFL=%d F_SETFL=%d\n", fd, cmd, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL);
     switch(cmd) {
@@ -3802,9 +3831,16 @@ int my_vfcntl64_lio(int fd, int cmd, va_list ap)
         case F_SETFL:
             cfd = fd_table[fd].cfd;
             n = va_arg(ap, int);
+            if (cfd->lfd) {  //** These are the flags that change how we do I/O.  O_NONBLOCK only does for a FIFO or socket
+                err = lio_nonblock_enable(cfd->lfd, n & O_NONBLOCK);
+                if (err != 0) {
+                    errno = -err;
+                    return(-1);
+                }
+                lio_append_enable(cfd->lfd, n & O_APPEND);
+            }
             cfd->flags &= ~(O_APPEND | O_ASYNC | O_DIRECT | O_NOATIME | O_NONBLOCK);
             cfd->flags |= (n & (O_APPEND | O_ASYNC | O_DIRECT | O_NOATIME | O_NONBLOCK));
-            if (cfd->lfd) lio_append_enable(cfd->lfd, n & O_APPEND);  //** This is the only flag that changes how we do I/O
             return(0);
         default:
             FPRINTF("my_vfcntl64_lio: fd=%d ERROR unsupported command. cmd=%d\n", fd, cmd);
