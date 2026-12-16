@@ -257,14 +257,15 @@ int lio_open_flags(int flags, mode_t mode)
     if (flags & O_APPEND)  lflags |= LIO_APPEND_MODE;
     if (flags & O_EXCL)    lflags |= LIO_EXCL_MODE;
     if (flags & O_TRUNC)   lflags |= LIO_TRUNCATE_MODE;
+    if (flags & O_NONBLOCK) lflags |= LIO_NONBLOCK_MODE;
 
     //** The R/W flags are a little tricky since they aren't bit fields
     if (flags & O_RDWR) {           //** O_RDWR = 2
         lflags |= LIO_RW_MODE;
     } else if (flags & O_WRONLY) {  //** O_WRONLY = 1
         lflags |= LIO_WRITE_MODE;
-    } else {                        //** O_RDONLY = 0
-        lflags = LIO_READ_MODE;
+    } else {                        //** O_RDONLY = 0.  Keep the flags above.  O_RDONLY|O_CREAT|O_EXCL still has to fail if it exists
+        lflags |= LIO_READ_MODE;
     }
 
     if (flags & O_CREAT) {
@@ -378,13 +379,19 @@ int lio_update_error_counts(lio_config_t *lc, lio_creds_t *creds, char *path, li
 
 //***********************************************************************
 // lio_update_exnode_attrs - Updates the exnode and system.error_* attributes
+//
+//    The size and data attributes are only stored together, with also_data set.
+//    Which tier the file's in comes from the data attribute, so the size has to
+//    go with it.  Without also_data both are left as they were.  That's used when
+//    the data's just been copied to the segment.  The data attribute still has it
+//    so if the file isn't closed the old size and data are still a match.
 //***********************************************************************
 
 int lio_update_exnode_attrs_full(lio_fd_t *fd, lio_segment_errors_t *serr, int also_data)
 {
     ex_off_t ssize;
     char buffer[32];
-    char *key[7] = {"system.exnode", "system.exnode.size", "os.timestamp.system.modify_data", "system.exnode.data", NULL, NULL, NULL };
+    char *key[7] = {"system.exnode", "os.timestamp.system.modify_data", "system.exnode.size", "system.exnode.data", NULL, NULL, NULL };
     char *val[7];
     lio_exnode_exchange_t *exp;
     int n, err, ret, v_size[7];
@@ -392,9 +399,8 @@ int lio_update_exnode_attrs_full(lio_fd_t *fd, lio_segment_errors_t *serr, int a
     lio_segment_errors_t my_serr;
     char ebuf[128], mbuf[256];
 
-    ssize = 0;
     ret = 0;
-    err_index = (also_data) ? 4 : 3;
+    err_index = (also_data) ? 4 : 2;  //** The error counts go after the size and data, or replace them
 
     //** Get any errors that may have occured if needed
     if (serr == NULL) {
@@ -402,7 +408,7 @@ int lio_update_exnode_attrs_full(lio_fd_t *fd, lio_segment_errors_t *serr, int a
         lio_get_error_counts(fd->lc, fd->fh->seg, serr);
     }
 
-    //* Get the size and optionally set the data attribute
+    //* Get the size and set the data attribute to match
     if (also_data) {
         if (fd->fh->data_size < 0) {  //** Data stored in segment
             ssize = segment_size(fd->fh->seg);
@@ -413,22 +419,22 @@ int lio_update_exnode_attrs_full(lio_fd_t *fd, lio_segment_errors_t *serr, int a
             val[3] = fd->fh->data;
             v_size[3] = ssize;
         }
-    }
 
-    //** Encode the size
-    sprintf(buffer, XOT, ssize);
-    val[1] = buffer;
-    v_size[1] = strlen(val[1]);
+        //** Encode the size
+        sprintf(buffer, XOT, ssize);
+        val[2] = buffer;
+        v_size[2] = strlen(val[2]);
+    }
 
     //** And update the modify timestamp.  If one was set since the file was last written that's kept
     if (fd->fh->mtime_is_set) {
-        key[2] = "system.modify_data";
+        key[1] = "system.modify_data";
         snprintf(mbuf, sizeof(mbuf), XOT "|%s", fd->fh->mtime, fd->fh->lc->host_id);
-        val[2] = mbuf;
-        v_size[2] = strlen(mbuf);
+        val[1] = mbuf;
+        v_size[1] = strlen(mbuf);
     } else {
-        val[2] = fd->fh->lc->host_id;
-        v_size[2] = fd->fh->lc->host_id_len;
+        val[1] = fd->fh->lc->host_id;
+        v_size[1] = fd->fh->lc->host_id_len;
     }
 
     n = err_index;
@@ -700,8 +706,23 @@ typedef struct {
     int rw_lock;
     int timeout;
     char *id;
-    gop_op_generic_t *lock_gop;
+    apr_pool_t *mpool;
+    apr_thread_mutex_t *lock;    //** Protects the rest.  An abort holds it while it uses lock_gop so it's not freed under it
+    gop_op_generic_t *lock_gop;  //** The OS lock while it's running, otherwise NULL
+    int aborted;                 //** An abort came in before the OS lock was started
+    int finished;                //** The OS lock is done, or wasn't tried, so there's nothing left to abort
 } fd_lock_op_t;
+
+//*************************************************************************
+
+static void _flock_op_free(void *arg)
+{
+    fd_lock_op_t *op = (fd_lock_op_t *)arg;
+
+    apr_thread_mutex_destroy(op->lock);
+    tbx_apr_pool_destroy(op->mpool);
+    tbx_free(op);
+}
 
 //*************************************************************************
 // lio_flock_fn - Does the actual locking.
@@ -712,6 +733,7 @@ gop_op_status_t lio_flock_fn(void *arg, int id)
     fd_lock_op_t *op = (fd_lock_op_t *)arg;
     lio_fd_t *fd = op->fd;
     os_fd_t *ofd;
+    gop_op_generic_t *gop;
     gop_op_status_t status;
     int err, close_mine;
 
@@ -721,6 +743,9 @@ gop_op_status_t lio_flock_fn(void *arg, int id)
         err = gop_sync_exec(os_open_object(fd->lc->os, fd->creds, fd->path, OS_MODE_READ_IMMEDIATE, op->id, &ofd, op->timeout));
         if (err != OP_STATE_SUCCESS) {
             log_printf(15, "ERROR opening os object fname=%s\n", fd->path);
+            apr_thread_mutex_lock(op->lock);
+            op->finished = 1;
+            apr_thread_mutex_unlock(op->lock);
             _op_set_status(status, OP_STATE_FAILURE, -EIO);
             return(status);
         }
@@ -740,9 +765,27 @@ gop_op_status_t lio_flock_fn(void *arg, int id)
 
     CIO_DEBUG_NOTIFY("FLOCK: fname=%s BEFORE os_lock_user_object\n", fd->path);
 
-    //** Ok we have a valid OS FD now so try and do the lock
+    //** Ok we have a valid OS FD now so try and do the lock, unless it's already been aborted
+    apr_thread_mutex_lock(op->lock);
+    if (op->aborted) {
+        op->finished = 1;
+        apr_thread_mutex_unlock(op->lock);
+        CIO_DEBUG_NOTIFY("FLOCK: fname=%s ABORTED before the lock was tried\n", fd->path);
+        return(gop_failure_status);  //** The same as an OS lock that's aborted
+    }
     op->lock_gop = os_lock_user_object(fd->lc->os, fd->ofd, op->rw_lock, op->timeout);
-    status = gop_sync_exec_status(op->lock_gop);
+    apr_thread_mutex_unlock(op->lock);
+
+    gop_waitall(op->lock_gop);  //** Only we change lock_gop so it's safe to use without the lock
+    status = gop_get_status(op->lock_gop);
+
+    //** An abort could be using it, so wait for that to finish before freeing it.  Once it's cleared no abort will use it.
+    apr_thread_mutex_lock(op->lock);
+    gop = op->lock_gop;
+    op->lock_gop = NULL;
+    op->finished = 1;
+    apr_thread_mutex_unlock(op->lock);
+    gop_free(gop, OP_DESTROY);
 
     CIO_DEBUG_NOTIFY("FLOCK: fname=%s status=%d error_code=%d END\n", fd->path, status.op_status, status.error_code);
 
@@ -764,24 +807,46 @@ gop_op_generic_t *lio_flock_gop(lio_fd_t *fd, int rw_lock, char *id, int timeout
     op->id = id;
     op->rw_lock = rw_lock;
     op->timeout = timeout;
+    tbx_apr_pool_create(&(op->mpool), NULL);
+    apr_thread_mutex_create(&(op->lock), APR_THREAD_MUTEX_DEFAULT, op->mpool);
 
-    gop = gop_tp_op_new(fd->lc->tpc_unlimited, NULL, lio_flock_fn, (void *)op, tbx_free, 1);
+    gop = gop_tp_op_new(fd->lc->tpc_unlimited, NULL, lio_flock_fn, (void *)op, _flock_op_free, 1);
     gop_set_private(gop, op);  //** This is used to handle the abort operation
 
     return(gop);
 }
 
 //*************************************************************************
-// lio_flock_abort_gop - Aborts an ongoing FD lock operation
+// lio_flock_abort_fn - Aborts the lock if it's running.  If it hasn't started it won't be tried.  If it's done there's
+//     nothing to abort so it fails.
+//*************************************************************************
+
+static gop_op_status_t lio_flock_abort_fn(void *arg, int id)
+{
+    fd_lock_op_t *op = (fd_lock_op_t *)arg;
+    gop_op_status_t status;
+
+    apr_thread_mutex_lock(op->lock);
+    if (op->lock_gop != NULL) {  //** It's running.  It can't be freed while we hold the lock.  The OS abort uses it until it's done
+        status = gop_sync_exec_status(os_abort_lock_user_object(op->fd->lc->os, op->lock_gop));
+    } else if (op->finished == 0) {  //** It hasn't been tried yet so make sure it isn't
+        op->aborted = 1;
+        status = gop_success_status;
+    } else {
+        status = gop_failure_status;
+    }
+    apr_thread_mutex_unlock(op->lock);
+
+    return(status);
+}
+
+//*************************************************************************
+// lio_flock_abort_gop - Aborts an ongoing FD lock operation.  The lock's gop can't be freed until this one is done.
 //*************************************************************************
 
 gop_op_generic_t *lio_flock_abort_gop(lio_fd_t *fd, gop_op_generic_t *gop)
 {
-    fd_lock_op_t *op = gop_get_private(gop);
-
-    if (op->lock_gop == NULL) return(gop_dummy(gop_failure_status));  //** Not executing yet
-
-    return(os_abort_lock_user_object(op->fd->lc->os, op->lock_gop));
+    return(gop_tp_op_new(fd->lc->tpc_unlimited, NULL, lio_flock_abort_fn, gop_get_private(gop), NULL, 1));
 }
 
 
@@ -844,6 +909,34 @@ void lio_append_enable(lio_fd_t *fd, int enable)
         fd->mode &= ~LIO_APPEND_MODE;
     }
     segment_unlock(fd->fh->seg);
+}
+
+//*************************************************************************
+// lio_nonblock_enable - Turns O_NONBLOCK on or off for an open file, like fcntl(F_SETFL).
+//    It only changes anything for a FIFO or socket.  Their reads and writes then
+//    fail with EAGAIN instead of waiting.  Returns 0 or -errno.
+//*************************************************************************
+
+int lio_nonblock_enable(lio_fd_t *fd, int enable)
+{
+    int flags, err;
+
+    err = 0;
+    segment_lock(fd->fh->seg);
+    if (fd->sfd != -1) {
+        flags = fcntl(fd->sfd, F_GETFL);
+        if ((flags == -1) || (fcntl(fd->sfd, F_SETFL, (enable) ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) == -1)) err = (errno > 0) ? -errno : -EIO;
+    }
+    if (err == 0) {
+        if (enable) {
+            fd->mode |= LIO_NONBLOCK_MODE;
+        } else {
+            fd->mode &= ~LIO_NONBLOCK_MODE;
+        }
+    }
+    segment_unlock(fd->fh->seg);
+
+    return(err);
 }
 
 //*************************************************************************
@@ -1385,6 +1478,11 @@ int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight)
 //*************************************************************************
 //  special_open - Just used for FIFO SOCKET files and only via native or LD_PRELOAD.
 //     FUSE directly handles it bypassing the framework
+//
+//     With LIO_NONBLOCK_MODE it's opened with O_NONBLOCK, like open().  Then a FIFO opened for reading doesn't wait for
+//     a writer, and one opened for writing fails with ENXIO if there's no reader.
+//
+//     Returns 0 or -errno.
 //*************************************************************************
 
 int special_open(lio_fd_t *fd, int flags, int is_special, ex_id_t ino)
@@ -1402,20 +1500,63 @@ int special_open(lio_fd_t *fd, int flags, int is_special, ex_id_t ino)
     } else {
         myflags = O_RDONLY;
     }
+    if (flags & LIO_NONBLOCK_MODE) myflags |= O_NONBLOCK;
 
     fd->sfd = tbx_io_open(sfname, myflags);
     if (fd->sfd != -1) return(0);
+    if (errno != ENOENT) return((errno > 0) ? -errno : -EIO);  //** It's there.  Like ENXIO for a writer with no reader
 
-    //** The special file inode doesn't exist so got to make it
+    //** The special file inode doesn't exist so got to make it.  Another open, here or in another process, could have just made it.
     mode = (is_special & OS_OBJECT_FIFO_FLAG) ? S_IFIFO : S_IFSOCK;
     mode |= S_IRUSR|S_IWUSR;
-    if (tbx_io_mknod(sfname, mode, dev) == -1) return(-1);
+    if ((tbx_io_mknod(sfname, mode, dev) == -1) && (errno != EEXIST)) return((errno > 0) ? -errno : -EIO);
 
     //** If we made it here then we should have a proper special file
     fd->sfd = tbx_io_open(sfname, myflags);
-    if (fd->sfd == -1) return(-2);
+    if (fd->sfd == -1) return((errno > 0) ? -errno : -EIO);
 
     return(0);
+}
+
+//*************************************************************************
+// lio_open_special_end - Opens the local end of a FIFO or socket that was opened with LIO_DEFER_SPECIAL_MODE.  Opening
+//    a FIFO waits until its other end is opened, unless it's LIO_NONBLOCK_MODE.  Anything that waits on the open, like
+//    lio_fs_open()'s hold on the path, should be done first.  Otherwise it does nothing.
+//
+//    Returns 0 or -errno.  The file's still open on an error.
+//*************************************************************************
+
+int lio_open_special_end(lio_fd_t *fd)
+{
+    int err;
+
+    if ((fd->fh->is_special == 0) || (fd->sfd != -1)) return(0);
+
+    err = special_open(fd, fd->mode, fd->fh->is_special, fd->fh->ino);
+    if (err != 0) log_printf(0, "ERROR: Failed opening the special file! fname=%s is_special=%d errno=%d\n", fd->path, fd->fh->is_special, -err);
+    return(err);
+}
+
+//*************************************************************************
+// _open_special_end - Opens the local end of a FIFO or socket for lio_myopen_fn().  It's done last, once nothing's
+//    locked.  Opening a FIFO waits until its other end is opened, and that can be another thread in this process
+//    opening the same file, which needs the same locks.  With LIO_DEFER_SPECIAL_MODE the caller does it instead.
+//
+//    Returns 0, or -errno after closing the file, which also frees its path.
+//*************************************************************************
+
+static int _open_special_end(lio_fd_op_t *op, lio_fd_t *fd, int is_special)
+{
+    int err;
+
+    if (op->mode & LIO_DEFER_SPECIAL_MODE) return(0);
+    if ((err = special_open(fd, op->mode, is_special, fd->fh->ino)) == 0) return(0);
+
+    log_printf(0, "ERROR: Failed opening the special file! fname=%s is_special=%d errno=%d\n", fd->path, is_special, -err);
+    notify_printf(op->lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d errno=%d\n", fd->path, op->mode, -err);  //** Before the path's freed
+    gop_sync_exec(lio_close_gop(fd));
+    *op->fd = NULL;
+    return(err);
 }
 
 //*************************************************************************
@@ -1485,10 +1626,11 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     ex_off_t data_size, fsize, bsize, n;
     lio_exnode_exchange_t *exp;
     gop_op_status_t status;
-    char rpath[OS_PATH_MAX], rpath2[OS_PATH_MAX];
-    int dtype, err, exec_flag, is_special, rw_mode, do_lock, ilock_mode, tries;
+    char rpath[OS_PATH_MAX], target[OS_PATH_MAX];
+    int dtype, err, exec_flag, is_special, rw_mode, do_lock, ilock_mode, tries, links;
     int ocl_slot = -1;
     const int max_tries = 10;  //** For when what we're opening keeps getting replaced while we look it up
+    const int max_links = 40;  //** Links followed before it's ELOOP, like Linux
 
     status = gop_success_status;
 
@@ -1499,27 +1641,41 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
 
     //** If it's a symlink switch to what it points to.  The symlink has its own inode so if we used that we'd end up with
     //** 2 file handles using the same segment if the file is also opened by name.
-    //** If another process is replacing the link right now, it can be missing for a moment.  Then the realpath comes back
-    //** as the link's own name, and what's there by the time we look can be the new link.  So if we end up at a link, or
-    //** at something missing while the link now leads somewhere else, we start over.  A broken link keeps leading to
-    //** the same missing name so that's used as before.
+    //** The realpath follows every link that leads somewhere.  A broken link's realpath is the link itself since there's
+    //** nothing to follow, so then we read where it points and go on from there, like open().  What it ends at can be
+    //** missing, which O_CREAT makes and is ENOENT otherwise.  It's the same for a link another process is replacing right
+    //** now.  If it's missing for a moment the realpath stops at its name, and by the time we look it's the new link,
+    //** which we follow.  O_CREAT with O_EXCL fails on any link, like open(), so a link left where a file's being made
+    //** can't send it somewhere else.
     if (dtype & OS_OBJECT_SYMLINK_FLAG) {
-        for (tries=0; ; tries++) {
-            if (lio_realpath(lc, op->creds, op->path, rpath) != 0) goto no_realpath;
-            _open_exists_inode(lc, op->creds, rpath, &dtype, &ino);
-            if ((dtype != 0) && ((dtype & OS_OBJECT_SYMLINK_FLAG) == 0)) break;   //** Got to what it points to
-            if (tries >= max_tries) break;
-            if (lio_realpath(lc, op->creds, op->path, rpath2) != 0) goto no_realpath;
-            if (((dtype & OS_OBJECT_SYMLINK_FLAG) == 0) && (strcmp(rpath, rpath2) == 0)) break;  //** A broken link
-        }
-
-        if (dtype & OS_OBJECT_SYMLINK_FLAG) {  //** It kept changing so give up rather than open the link itself
-            log_printf(1, "ERROR: The link kept changing! fname=%s rpath=%s\n", op->path, rpath);
-            notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
+        if ((op->mode & (LIO_CREATE_MODE|LIO_EXCL_MODE)) == (LIO_CREATE_MODE|LIO_EXCL_MODE)) {
+            log_printf(1, "ERROR: It's a symlink and EXCL is set! fname=%s\n", op->path);
+            notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EEXIST\n", op->path, op->mode);
             tbx_free(op->path);
             *op->fd = NULL;
-            _op_set_status(status, OP_STATE_FAILURE, -EIO);
+            _op_set_status(status, OP_STATE_FAILURE, -EEXIST);
             return(status);
+        }
+
+        snprintf(target, sizeof(target), "%s", op->path);
+        for (links=0; ; links++) {
+            if (lio_realpath(lc, op->creds, target, rpath) != 0) {  //** What it points to is in a directory that's not there
+                err = (links == 0) ? EIO : ENOENT;
+                goto no_realpath;
+            }
+            _open_exists_inode(lc, op->creds, rpath, &dtype, &ino);
+            if ((dtype & OS_OBJECT_SYMLINK_FLAG) == 0) break;   //** Got to what it points to, or to a missing name
+            if (links >= max_links) {
+                log_printf(1, "ERROR: Too many links! fname=%s rpath=%s\n", op->path, rpath);
+                notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=ELOOP\n", op->path, op->mode);
+                tbx_free(op->path);
+                *op->fd = NULL;
+                _op_set_status(status, OP_STATE_FAILURE, -ELOOP);
+                return(status);
+            }
+            if (lio_symlink_target(lc, op->creds, rpath, target) != 0) {  //** It was just removed so look again
+                snprintf(target, sizeof(target), "%s", rpath);
+            }
         }
         tbx_free(op->path);
         op->path = tbx_stk_strdup(rpath);
@@ -1529,8 +1685,19 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     do_lock = (LIO_ILOCK_MODE|LIO_ILOCK_TRACK_MODE) & op->mode;
     rw_mode = LIO_READ_MODE;
 
-    if ((op->mode & (LIO_WRITE_MODE|LIO_CREATE_MODE)) != 0) {  //** Writing and they want to create it if it doesn't exist
-        rw_mode = LIO_WRITE_MODE;
+    //** It's only created if they asked for that.  Writing to it isn't enough, like open() without O_CREAT
+    if ((dtype == 0) && ((op->mode & LIO_CREATE_MODE) == 0)) { //** No file so return an error
+        info_printf(lio_ifd, 20, "Destination(%s) doesn't exist!\n", op->path);
+        log_printf(1, "ERROR: Destination(%s) doesn't exist!\n", op->path);
+        notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=ENOENT\n", op->path, op->mode);
+        tbx_free(op->path);
+        *op->fd = NULL;
+        _op_set_status(status, OP_STATE_FAILURE, -ENOENT);
+        return(status);
+    }
+
+    if ((op->mode & (LIO_WRITE_MODE|LIO_CREATE_MODE)) != 0) {  //** Writing, or they want it created if it doesn't exist
+        if (op->mode & LIO_WRITE_MODE) rw_mode = LIO_WRITE_MODE;  //** Making it doesn't make it a writer.  O_RDONLY|O_CREAT is read only, like open()
         if (dtype == 0) { //** Need to create it
             if (op->mode & LIO_FIFO_MODE) {
                 dtype = OS_OBJECT_FIFO_FLAG;
@@ -1575,14 +1742,6 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
             _op_set_status(status, OP_STATE_FAILURE, -EEXIST);
             return(status);
         }
-    } else if (dtype == 0) { //** No file so return an error
-        info_printf(lio_ifd, 20, "Destination(%s) doesn't exist!\n", op->path);
-        log_printf(1, "ERROR: Destination(%s) doesn't exist!\n", op->path);
-        notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=ENOENT\n", op->path, op->mode);
-        tbx_free(op->path);
-        *op->fd = NULL;
-        _op_set_status(status, OP_STATE_FAILURE, -ENOENT);
-        return(status);
     }
 
     if (dtype & (OS_OBJECT_FIFO_FLAG|OS_OBJECT_SOCKET_FLAG)) {
@@ -1658,23 +1817,9 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
         return(status);
     }
 
-    //** Handle special files
+    //** Handle special files.  Their local end is opened at the end, see _open_special_end()
     if (dtype & (OS_OBJECT_FIFO_FLAG|OS_OBJECT_SOCKET_FLAG)) {
         is_special = (dtype & OS_OBJECT_FIFO_FLAG) ? OS_OBJECT_FIFO_FLAG : OS_OBJECT_SOCKET_FLAG;
-        if (special_open(fd, op->mode, is_special, ino) != 0) {
-            apr_thread_mutex_unlock(lc->open_close_lock[ocl_slot]);
-            log_printf(0, "ERROR: Failed opening the special file! fname=%s is_special=%d\n", fd->path, is_special);
-            if (fd->ofd) gop_sync_exec(os_close_object(lc->os, fd->ofd));
-            tbx_free(fd);
-            *op->fd = NULL;
-            tbx_free(op->path);
-            if (data) tbx_free(data);
-            if (exnode) tbx_free(exnode);
-            _op_set_status(status, OP_STATE_FAILURE, -EIO);
-            notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
-            return(status);
-        }
-
     } else {
         is_special = 0;
     }
@@ -1689,7 +1834,6 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
         fprintf(stderr, "ERROR loading exnode! fname=%s\n", op->path);
         notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
         if (fd->ofd) gop_sync_exec(os_close_object(lc->os, fd->ofd));
-        if (fd->sfd != -1) tbx_io_close(fd->sfd);  //** A FIFO or socket's local end
         tbx_free(fd);
         *op->fd = NULL;
         tbx_free(op->path);
@@ -1728,6 +1872,11 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
                 _op_set_status(status, OP_STATE_FAILURE, -EIO);
                 return(status);
             }
+        }
+
+        if ((is_special) && ((err = _open_special_end(op, fd, is_special)) != 0)) {  //** Nothing's locked now
+            _op_set_status(status, OP_STATE_FAILURE, err);
+            return(status);
         }
 
         notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=SUCCESS\n", op->path, op->mode);
@@ -1839,6 +1988,11 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
 
     lio_exnode_exchange_destroy(exp);  //** Clean up
 
+    if ((is_special) && ((err = _open_special_end(op, fd, is_special)) != 0)) {  //** Nothing's locked now
+        _op_set_status(status, OP_STATE_FAILURE, err);
+        return(status);
+    }
+
     notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s fd=" XIDT " mode=%d size=" XOT " STATUS=SUCCESS\n", op->path, fd->id, op->mode, fsize);
     return(status);
 
@@ -1853,7 +2007,6 @@ cleanup:  //** We only make it here on a failure
     lio_exnode_destroy(fh->ex);
     lio_exnode_exchange_destroy(exp);
     if (fd->ofd) gop_sync_exec(os_close_object(lc->os, fd->ofd));
-    if (fd->sfd != -1) tbx_io_close(fd->sfd);  //** A FIFO or socket's local end
     apr_thread_cond_destroy(fh->cond);
     tbx_apr_pool_destroy(fh->mpool);
     tbx_free(fd->path);
@@ -1865,12 +2018,12 @@ cleanup:  //** We only make it here on a failure
 
     return(status);
 
-no_realpath:  //** Kick out since we can't map the file
-    log_printf(1, "ERROR: Unable to get the realpath! fname=%s\n", op->path);
-    notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d STATUS=EIO\n", op->path, op->mode);
+no_realpath:  //** Kick out since we can't map the file.  err has the errno
+    log_printf(1, "ERROR: Unable to get the realpath! fname=%s target=%s\n", op->path, target);
+    notify_printf(lc->notify, 1, op->creds, "OPEN: fname=%s mode=%d errno=%d\n", op->path, op->mode, err);
     tbx_free(op->path);
     *op->fd = NULL;
-    _op_set_status(status, OP_STATE_FAILURE, -EIO);
+    _op_set_status(status, OP_STATE_FAILURE, -err);
     return(status);
 }
 
@@ -2235,6 +2388,17 @@ static gop_op_generic_t *_lio_rw_too_big(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t
 }
 
 //*************************************************************************
+// _lio_write_nothing - A write of 0 bytes does nothing and returns 0, like write().  Otherwise the segment fails it and data
+//    stored as metadata grows to the write's offset.  A handle that can't write still gets its error.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_write_nothing(lio_fd_t *fd, ex_off_t size)
+{
+    if ((size != 0) || ((fd->mode & LIO_WRITE_MODE) == 0)) return(NULL);
+    return(gop_dummy(gop_success_status));
+}
+
+//*************************************************************************
 
 gop_op_generic_t *lio_read_ex_gop(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *ex_iov, tbx_tbuf_t *buffer, ex_off_t boff, lio_segment_rw_hints_t *rw_hints)
 {
@@ -2474,8 +2638,12 @@ gop_op_generic_t *lio_write_ex_gop(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov,
 {
     lio_rw_op_t *op;
     gop_op_generic_t *gop;
+    ex_off_t total;
+    int i;
 
     if ((gop = _lio_rw_too_big(fd, n_iov, iov)) != NULL) return(gop);
+    for (total=0, i=0; i<n_iov; i++) total += iov[i].len;
+    if ((gop = _lio_write_nothing(fd, total)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
 
@@ -2509,6 +2677,9 @@ gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_o
     tbx_iovec_t *my_iov;
     ex_off_t offset, n;
     int i;
+    gop_op_generic_t *gop;
+
+    if ((gop = _lio_write_nothing(fd, size)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
 
@@ -2555,6 +2726,9 @@ gop_op_generic_t *lio_write_gop(lio_fd_t *fd, char *buf, ex_off_t size, off_t of
 {
     lio_rw_op_t *op;
     ex_off_t offset;
+    gop_op_generic_t *gop;
+
+    if ((gop = _lio_write_nothing(fd, size)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
 
@@ -3420,7 +3594,12 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
 
             if (status.op_status == OP_STATE_SUCCESS) {
                 if ((ftype & OS_OBJECT_EXEC_FLAG) != (already_exists & OS_OBJECT_EXEC_FLAG)) { //** Need to either set or unset the exec flag
-                    if (ftype & OS_OBJECT_EXEC_FLAG) chmod(cp->dest_tuple.path, stat_object.st_mode);
+                    if (ftype & OS_OBJECT_EXEC_FLAG) {
+                        chmod(cp->dest_tuple.path, stat_object.st_mode);
+                    } else if (os_local_filetype_stat(cp->dest_tuple.path, &stat_link, &stat_object) != 0) {  //** The source isn't executable so none of the destination's exec bits should be set
+                        stat_object.st_mode &= ~(S_IXUSR|S_IXGRP|S_IXOTH);
+                        chmod(cp->dest_tuple.path, stat_object.st_mode);
+                    }
                 }
             }
         }
@@ -3944,6 +4123,13 @@ gop_op_status_t lio_truncate_fn(void *arg, int id)
 gop_op_generic_t *lio_truncate_full_gop(lio_fd_t *fd, ex_off_t newsize, int do_lock)
 {
     lio_cp_fn_t *op;
+    gop_op_status_t status;
+
+    if (newsize < 0) {  //** Like ftruncate().  Otherwise data stored as metadata is cleared from before its buffer and the file emptied
+        log_printf(1, "ERROR: Negative size! fname=%s size=" XOT "\n", fd->path, newsize);
+        _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+        return(gop_dummy(status));
+    }
 
     tbx_type_malloc_clear(op, lio_cp_fn_t, 1);
 

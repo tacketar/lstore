@@ -74,6 +74,8 @@ LIO_API int lio_write_ex(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_
 LIO_API int lio_stat(lio_config_t *lc, lio_creds_t *creds, char *fname, struct stat *stat, char **readlink, int stat_symlink, int no_cache_stat_if_file);
 LIO_API int lio_wq_enable(lio_fd_t *fd, int max_in_flight);
 LIO_API void lio_append_enable(lio_fd_t *fd, int enable);
+LIO_API int lio_nonblock_enable(lio_fd_t *fd, int enable);
+LIO_API int lio_open_special_end(lio_fd_t *fd);
 
 LIO_API void lio_store_stat_size(struct stat *stat, ex_off_t nbytes);
 LIO_API void lio_update_stat_open_file_size(lio_config_t *lc, ex_id_t ino, struct stat *stat, int do_lock);
@@ -126,6 +128,7 @@ LIO_API int lio_exists(lio_config_t *lc, lio_creds_t *creds, char *path);
 LIO_API gop_op_generic_t *lio_exists_gop(lio_config_t *lc, lio_creds_t *creds, char *path);
 LIO_API int lio_realpath(lio_config_t *lc, lio_creds_t *creds, const char *path, char *realpath);
 LIO_API gop_op_generic_t *lio_realpath_gop(lio_config_t *lc, lio_creds_t *creds, const char *path, char *realpath);
+LIO_API int lio_symlink_target(lio_config_t *lc, lio_creds_t *creds, const char *path, char *target);
 LIO_API gop_op_status_t lio_file_copy_op(void *arg, int id);
 LIO_API int lio_fopen_flags(const char *sflags);
 LIO_API int lio_open_flags(int flags, mode_t mode);
@@ -214,6 +217,8 @@ typedef enum lio_fsck_error_flags_t lio_fsck_error_flags_t;
 #define LIO_FIFO_MODE         512
 #define LIO_ILOCK_MODE       1024    // **Use internal R/W locking
 #define LIO_ILOCK_TRACK_MODE 2048    // **Internal tracking mode. Only acquire a global READ lock no matter if it's opened for writing
+#define LIO_NONBLOCK_MODE    4096    // **O_NONBLOCK.  Only a FIFO or socket uses it, for its local end
+#define LIO_DEFER_SPECIAL_MODE 8192  // **Don't open a FIFO or socket's local end.  The caller does it with lio_open_special_end()
 #define LIO_RW_MODE       (LIO_READ_MODE|LIO_WRITE_MODE)
 
 // Global variables

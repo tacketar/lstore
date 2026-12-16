@@ -512,6 +512,8 @@ error:  //** Only make it here on an error
 //*************************************************************************
 //  special_write - Just used for FIFO SOCKET files and only via native or LD_PRELOAD.
 //     FUSE directly handles it bypassing the framework
+//
+//     Returns the bytes written or -errno.
 //*************************************************************************
 
 ex_off_t special_write(lio_rw_op_t *op)
@@ -521,7 +523,7 @@ ex_off_t special_write(lio_rw_op_t *op)
 
     if (op->n_iov > 1) {
         log_printf(0, "ERROR: n_iov>1!!! n_iov=%d\n", op->n_iov);
-        return(-1);
+        return(-EINVAL);
     }
 
     tbx_tbuf_var_init(&tbv);
@@ -530,6 +532,7 @@ ex_off_t special_write(lio_rw_op_t *op)
     tbx_tbuf_next(op->buffer, op->boff, &tbv);
     if (tbv.n_iov > IOV_MAX) tbv.n_iov = IOV_MAX;  //** Make sure we don't have to many entries
     n = tbx_io_writev(op->fd->sfd, tbv.buffer, tbv.n_iov);
+    if (n < 0) n = (errno > 0) ? -errno : -EIO;
 
     return(n);
 }
@@ -545,6 +548,7 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
     tbx_tbuf_t *buffer = op->buffer;
     gop_op_status_t status;
     int i, err, in_flight;
+    int werr = -EIO;  //** What a failed write returns.  A FIFO or socket returns its own error
     ex_off_t size;  //** The write's at most LIO_RW_MAX so it fits in the status
     apr_time_t now;
     double dt;
@@ -552,7 +556,7 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
 
     in_flight = 0;
 
-    if ((fd->mode & LIO_WRITE_MODE) == 0) { _op_set_status(status, OP_STATE_FAILURE, -EINVAL); return(status); }
+    if ((fd->mode & LIO_WRITE_MODE) == 0) { _op_set_status(status, OP_STATE_FAILURE, -EBADF); return(status); }  //** Not open for writing, like write()
     if (op->n_iov <=0) return(gop_success_status);
 
     t1 = iov[0].len;
@@ -578,7 +582,8 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
     //** Do the write op
     if (fd->fh->is_special) {
         size = special_write(op);
-        if (size < 0) {
+        if (size < 0) {  //** It's -errno
+            werr = size;
             size = 0;
             err = OP_STATE_FAILURE;
         } else {
@@ -643,8 +648,8 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
 
 done:
     if (err != OP_STATE_SUCCESS) {
-        log_printf(1, "ERROR with write! fname=%s\n", fd->path);
-        _op_set_status(status, OP_STATE_FAILURE, -EIO);
+        log_printf(1, "ERROR with write! fname=%s err=%d\n", fd->path, werr);
+        _op_set_status(status, OP_STATE_FAILURE, werr);
         apr_thread_mutex_lock(fd->fh->lock);
         segment_lock(fd->fh->seg);
         fd->tally_error_ops[1]++;
