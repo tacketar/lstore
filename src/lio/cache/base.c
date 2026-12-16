@@ -56,6 +56,26 @@ void cache_base_destroy(lio_cache_t *c)
 }
 
 //*************************************************************************
+// The segment list's keys are copies of the segment IDs.  More than one segment can have the same ID, like a file
+// that's open while its exnode is loaded to remove it, so the list allows that.  They come and go in any order so
+// the key can't point at one of their IDs.  It'd be left pointing at freed memory when that one went first.
+//*************************************************************************
+
+static tbx_sl_key_t *_cache_segment_key_dup(tbx_sl_key_t *key)
+{
+    ex_id_t *id;
+
+    tbx_type_malloc(id, ex_id_t, 1);
+    *id = *(ex_id_t *)key;
+    return((tbx_sl_key_t *)id);
+}
+
+static void _cache_segment_key_free(tbx_sl_key_t *key)
+{
+    tbx_free(key);
+}
+
+//*************************************************************************
 // cache_base_create - Creates the base cache elements
 //*************************************************************************
 
@@ -71,7 +91,7 @@ void cache_base_create(lio_cache_t *c, data_attr_t *da, int timeout)
     }
 
     //** Create segments list with error checking
-    c->segments = tbx_list_create(0, &skiplist_compare_ex_id, NULL, NULL, NULL);
+    c->segments = tbx_list_create(1, &skiplist_compare_ex_id, _cache_segment_key_dup, _cache_segment_key_free, NULL);
     if (c->segments == NULL) {
         log_printf(0, "ERROR: Failed to create cache segments list\n");
         apr_thread_mutex_destroy(c->lock);

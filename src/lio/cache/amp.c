@@ -722,6 +722,28 @@ gop_op_status_t amp_prefetch_fn(void *arg, int id)
 }
 
 //*******************************************************************************
+// _amp_segment_listed - Returns 1 if the segment is in the cache's list and 0 if it's been taken off for removal.
+//   More than one segment can have the same ID so it's the segment itself that's looked for.
+//   NOTE : Assumes the cache is locked!
+//*******************************************************************************
+
+static int _amp_segment_listed(lio_cache_t *c, lio_segment_t *seg)
+{
+    tbx_list_iter_t it;
+    ex_id_t *id;
+    lio_segment_t *seg2;
+
+    it = tbx_list_iter_search(c->segments, &(segment_id(seg)), 0);
+    tbx_list_next(&it, (tbx_list_key_t **)&id, (tbx_list_data_t **)&seg2);
+    while ((id != NULL) && (*id == segment_id(seg))) {
+        if (seg2 == seg) return(1);
+        tbx_list_next(&it, (tbx_list_key_t **)&id, (tbx_list_data_t **)&seg2);
+    }
+
+    return(0);
+}
+
+//*******************************************************************************
 // _amp_prefetch - Prefetch the given range
 //   NOTE : ASsumes the cache is locked!
 //*******************************************************************************
@@ -785,7 +807,7 @@ void _amp_prefetch(lio_segment_t *seg, ex_off_t lo, ex_off_t hi, int start_prefe
 
     //** Let's make sure the segment isn't marked for removal.  This has to come before the prefetch is counted
     //** since nothing would ever take it back off, and that would block prefetching for the whole cache.
-    if (tbx_list_search(s->c->segments, &(segment_id(seg))) == NULL) return;
+    if (_amp_segment_listed(s->c, seg) == 0) return;
 
     cp->prefetch_in_process += nbytes;  //** Adjust the prefetch size
 
