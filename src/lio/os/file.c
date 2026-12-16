@@ -4711,7 +4711,7 @@ gop_op_status_t osfile_create_object_fn(void *arg, int id)
         }
 
         if (op->type & OS_OBJECT_EXEC_FLAG) { //** See if we need to set the executable bit
-            osf_object_exec_modify(op->os, fname, op->type, NULL);
+            osf_object_exec_modify(op->os, fname, 1, NULL);  //** 1 sets it.  It's not the object type
         }
 
         //** Also need to make the attributes directory
@@ -7404,11 +7404,11 @@ gop_op_status_t osfile_lock_user_object_fn(void *arg, int id)
                 tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: UPGRADE-RELOCK fname=%s curr_user_mode=%d new_user_mode=%d err=%d\n",op->fd->opath, umode, op->mode, err);
                 dt = apr_time_now() - dt;
                 if (err == 0) {
-                    tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: LOCK fname=%s user_mode=%d dt=%d\n", op->fd->opath, op->mode, apr_time_sec(dt));
+                    tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: LOCK fname=%s user_mode=%d dt=" TT "\n", op->fd->opath, op->mode, apr_time_sec(dt));
                     tbx_atomic_set(op->fd->user_mode, op->mode);
                     status = gop_success_status;
                 } else {
-                    tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: ERROR: LOCK fname=%s new_mode=%d old_mode=%d dt=%d\n",op->fd->opath, op->mode, umode, apr_time_sec(dt));
+                    tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: ERROR: LOCK fname=%s new_mode=%d old_mode=%d dt=" TT "\n",op->fd->opath, op->mode, umode, apr_time_sec(dt));
                     tbx_atomic_set(op->fd->user_mode, 0);
                     status = gop_failure_status;
                 }
@@ -7425,7 +7425,7 @@ gop_op_status_t osfile_lock_user_object_fn(void *arg, int id)
         }
     } else if (op->mode & OS_MODE_UNLOCK) {  //** No previous lock held so just ignore it
         dt = apr_time_now() - dt;
-        tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: NOLOCK fname=%s user_mode=%d dt=%d\n", op->fd->opath, op->mode, apr_time_sec(dt));
+        tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: NOLOCK fname=%s user_mode=%d dt=" TT "\n", op->fd->opath, op->mode, apr_time_sec(dt));
         return(gop_success_status);
     }
 
@@ -7433,11 +7433,11 @@ gop_op_status_t osfile_lock_user_object_fn(void *arg, int id)
     err = full_object_lock(FOL_USER, osf->os_lock_user, op->fd, op->mode, op->max_wait, 1);
     dt = apr_time_now() - dt;
     if (err == 0) {
-        tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: LOCK fname=%s user_mode=%d dt=%d\n", op->fd->opath, op->mode, apr_time_sec(dt));
+        tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: LOCK fname=%s user_mode=%d dt=" TT "\n", op->fd->opath, op->mode, apr_time_sec(dt));
         tbx_atomic_set(op->fd->user_mode, op->mode);
         status = gop_success_status;
     } else {
-        tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: ERROR: LOCK fname=%s new_mode=%d old_mode=%d dt=%d\n",op->fd->opath, op->mode, umode, apr_time_sec(dt));
+        tbx_notify_printf(osf->olog, 1, op->fd->id, "FLOCK: ERROR: LOCK fname=%s new_mode=%d old_mode=%d dt=" TT "\n",op->fd->opath, op->mode, umode, apr_time_sec(dt));
         tbx_atomic_set(op->fd->user_mode, 0);
         status = gop_failure_status;
     }
@@ -7883,7 +7883,7 @@ void get_shard_usage(lio_object_service_fn_t *os, shard_stats_t *shard_info, dou
         avg  = shard_info[i].used / avg;
         shard_info[i].used_fraction = avg;
     } else {
-        tbx_notify_printf(osf->rebalance_log, 1,  "", "Namespace ERROR with statfs=%d\n", i, osf->n_shard_prefix, errno);
+        tbx_notify_printf(osf->rebalance_log, 1,  "", "NAMESPACE=%s ERROR with statfs=%d\n", osf->base_path, errno);
     }
 
     //** Calculate the average target
