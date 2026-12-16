@@ -234,7 +234,7 @@ int _safe_page_copy(lio_segment_t *seg, lio_cache_page_t *p, int src_is_page, vo
 {
     if ((dest == NULL) || (src == NULL)) {
         if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL,
-            "ERROR: HARD_ERROR!!!! NULL ptr! seg=" XIDT " src=%p dest=%d n=" ST " off=" XOT " src_is_page=%d\n",
+            "ERROR: HARD_ERROR!!!! NULL ptr! seg=" XIDT " src=%p dest=%p n=" ST " off=" XOT " src_is_page=%d\n",
             segment_id(seg), src, dest, n, p->offset, src_is_page);
         return(1);
     }
@@ -4909,15 +4909,14 @@ int lio_cache_stats_get(lio_cache_t *c, lio_cache_stats_get_t *cs)
     tbx_list_iter_t it;
     lio_segment_t *seg2;
     ex_id_t *sid2;
-    int i, n;
 
     cache_lock(c);
 
     *cs = c->stats;
-    n = tbx_list_key_count(c->segments);
     it = tbx_list_iter_search(c->segments, NULL, 0);
-    for (i=0; i<n; i++) {
+    for (;;) {  //** Segments can share an ID so there can be more of them than keys.  So go until the end
         tbx_list_next(&it, (tbx_list_key_t **)&sid2, (tbx_list_data_t **)&seg2);
+        if (sid2 == NULL) break;
 
         if (seg2 != NULL) {
             //** Only the stats lock is needed.  It's never held for long, unlike the segment lock which can be
