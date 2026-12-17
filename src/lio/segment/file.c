@@ -40,6 +40,7 @@
 #include <tbx/string_token.h>
 #include <tbx/transfer_buffer.h>
 #include <tbx/type_malloc.h>
+#include <errno.h>
 #include <unistd.h>
 
 #include "ex3.h"
@@ -92,13 +93,20 @@ gop_op_status_t segfile_rw_func(void *arg, int id)
     segfile_rw_op_t *srw = (segfile_rw_op_t *)arg;
     segfile_priv_t *s = (segfile_priv_t *)srw->seg->priv;
     ex_off_t bleft, boff;
-    size_t nbytes, blen;
+    ssize_t nbytes;  //** readv()/writev() give -1 on an error
+    size_t blen;
     tbx_tbuf_var_t tbv;
     int i, err_cnt;
     gop_op_status_t err;
 
     FILE *fd = tbx_io_fopen(s->fname, "r+");
     if (fd == NULL) fd = tbx_io_fopen(s->fname, "w+");
+    if (fd == NULL) {  //** Neither open worked so the op fails without any I/O
+        log_printf(0, "ERROR: fname=%s can't be opened errno=%d mode=%d\n", s->fname, errno, srw->mode);
+        tbx_atomic_inc(s->hard_errors);
+        if (srw->mode != 0) tbx_atomic_inc(s->write_errors);
+        return(gop_failure_status);
+    }
 
     log_printf(15, "segfile_rw_func: fname=%s n_iov=%d off[0]=" XOT " len[0]=" XOT " mode=%d\n", s->fname, srw->n_iov, srw->iov[0].offset, srw->iov[0].len, srw->mode);
     tbx_log_flush();
