@@ -57,6 +57,7 @@
 #include <gop/gop.h>
 #include <gop/mq.h>
 #include <grp.h>
+#include <limits.h>
 #include <lio/visibility.h>
 #include <lio/fs.h>
 #include <lio/segment.h>
@@ -2633,6 +2634,11 @@ ssize_t lio_fs_pread(lio_fs_t *fs, lio_fd_t *fd, char *buf, size_t size, off_t o
         return(-EBADF);
     }
 
+    if (size > SSIZE_MAX) {  //** No buffer is that big so Linux fails it too.  lio_read() would get a negative size
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EFAULT");
+        return(-EFAULT);
+    }
+
     if ((off >= 0) && (fd->fh->is_special)) {  //** A FIFO or socket has no position, like a pipe
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ESPIPE");
         return(-ESPIPE);
@@ -2674,7 +2680,11 @@ ssize_t lio_fs_readv(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int io
     apr_time_t now;
 
     nbytes = 0;
-    for (i=0; i<iovcnt; i++) nbytes += iov[i].iov_len;
+    for (i=0; i<iovcnt; i++) {  //** The total has to fit in a ssize_t.  These are the errors Linux gives
+        if (iov[i].iov_len > SSIZE_MAX) return(-EINVAL);
+        if (iov[i].iov_len > (size_t)(SSIZE_MAX - nbytes)) return(-EFAULT);  //** No buffers are that big
+        nbytes += iov[i].iov_len;
+    }
 
     FS_MON_OBJ_CREATE_IRATE(nbytes, "FS_READV: n_iov=%d off=" OT " size=" XOT, iovcnt, offset, nbytes);
     if ((offset >= 0) && (fd->fh->is_special)) {  //** A FIFO or socket has no position, like a pipe
@@ -2767,6 +2777,11 @@ ssize_t lio_fs_pwrite(lio_fs_t *fs, lio_fd_t *fd, const char *buf, size_t size, 
         return(-EBADF);
     }
 
+    if (size > SSIZE_MAX) {  //** No buffer is that big so Linux fails it too.  lio_write() would get a negative size
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EFAULT");
+        return(-EFAULT);
+    }
+
     if ((off >= 0) && (fd->fh->is_special)) {  //** A FIFO or socket has no position, like a pipe
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ESPIPE");
         return(-ESPIPE);
@@ -2819,7 +2834,11 @@ ssize_t lio_fs_writev(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int i
     apr_time_t now;
 
     nbytes = 0;
-    for (i=0; i<iovcnt; i++) nbytes += iov[i].iov_len;
+    for (i=0; i<iovcnt; i++) {  //** The total has to fit in a ssize_t.  These are the errors Linux gives
+        if (iov[i].iov_len > SSIZE_MAX) return(-EINVAL);
+        if (iov[i].iov_len > (size_t)(SSIZE_MAX - nbytes)) return(-EFAULT);  //** No buffers are that big
+        nbytes += iov[i].iov_len;
+    }
 
     FS_MON_OBJ_CREATE_IRATE(nbytes, "FS_WRITEV: n_iov=%d off=" OT " size=" XOT, iovcnt, offset, nbytes);
     if ((offset >= 0) && (fd->fh->is_special)) {  //** A FIFO or socket has no position, like a pipe
