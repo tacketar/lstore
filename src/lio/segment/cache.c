@@ -1205,7 +1205,8 @@ static void cache_rw_op_stats_finish(lio_cache_segment_t *s, int stat_index, apr
 }
 
 //*******************************************************************************
-// cache_direct_rw_func - Function for reading/writing and bypass the cache
+// cache_direct_rw_func - Reads or writes the ranges directly with the child, bypassing the cache.  A read range
+//     that runs past the end of the buffer reads only what fits.
 //*******************************************************************************
 
 gop_op_status_t cache_direct_rw_func(void *arg, int id)
@@ -1216,7 +1217,7 @@ gop_op_status_t cache_direct_rw_func(void *arg, int id)
     gop_op_status_t status;
     int i, err, tb_err;
     dio_range_lock_t drng;
-    ex_off_t dt, nbytes, bpos;
+    ex_off_t dt, nbytes, bpos, bsize, len;
     TBX_STATS_CODE(int stat_index;)
     TBX_STATS_CODE(stat_index = (cop->rw_mode == CACHE_READ) ? CACHE_OP_SLOT_DIRECT_READ_OP : CACHE_OP_SLOT_DIRECT_WRITE_OP; )
 
@@ -1229,11 +1230,20 @@ gop_op_status_t cache_direct_rw_func(void *arg, int id)
     TBX_STATS_ADD(s->c->stats.op_stats.op[stat_index+1].submitted, nbytes);
 
     tb_err = err = 0;
+    bsize = tbx_tbuf_size(cop->buf);
     bpos = cop->boff;  //** Each iov's data follows the previous one's in the buffer, same as cache_rw_func()
     for (i=0; i<cop->n_iov; i++) {
-        dio_range_lock_set(&drng, cop->rw_mode, cop->iov[i].offset, cop->iov[i].offset+cop->iov[i].len-1, s->dio_execing, s->page_size);
+        len = cop->iov[i].len;
+        if (cop->rw_mode == CACHE_READ) {  //** A read stores only what fits in the buffer, the same as cache_rw_func()
+            if (len > bsize - bpos) len = bsize - bpos;
+            if (len <= 0) {  //** None of it fits
+                bpos += cop->iov[i].len;
+                continue;
+            }
+        }
+        dio_range_lock_set(&drng, cop->rw_mode, cop->iov[i].offset, cop->iov[i].offset+len-1, s->dio_execing, s->page_size);
         dio_range_lock(seg, &drng);
-        err += cache_direct_rw_op(seg, cop->da, cop->rw_hints, cop->rw_mode, cop->iov[i].offset, cop->iov[i].offset+cop->iov[i].len-1, cop->iov[i].len, bpos, cop->buf, &tb_err, &drng);
+        err += cache_direct_rw_op(seg, cop->da, cop->rw_hints, cop->rw_mode, cop->iov[i].offset, cop->iov[i].offset+len-1, len, bpos, cop->buf, &tb_err, &drng);
         dio_range_unlock(seg, &drng);
         bpos += cop->iov[i].len;
     }
@@ -1482,7 +1492,10 @@ void s_cache_page_init(lio_segment_t *seg, lio_cache_page_t *p, ex_off_t poff)
 }
 
 //*******************************************************************************
-// cache_rw_direct - Bypasses the cache and directly reads pages
+// cache_rw_direct - Does [*lo, *hi] directly with the child if it's at least min_direct bytes.  Cached pages at the
+//     ends are merged first, which moves *lo and *hi in to what's left and *bpos to where *lo's data is in the buffer.
+//     Returns 0 if it's done.  Otherwise the caller does [*lo, *hi] through the cache pages from *bpos: it's too small,
+//     it has dirty pages inside, or the direct I/O failed.
 //*******************************************************************************
 
 int cache_rw_direct(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t *rw_hints, int rw_mode, ex_off_t *lo, ex_off_t *hi, ex_off_t *len, ex_off_t *bpos, tbx_tbuf_t *tbuf, int *tb_err, dio_range_lock_t *r)
@@ -1502,15 +1515,15 @@ int cache_rw_direct(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
     tb_err2 = cache_direct_pages_merge(seg, rw_hints, &drng, &lo_hole, &hi_hole, tbuf, *bpos, &interior_dirty);
     *tb_err += tb_err2;
 
-    skip_bytes = lo_hole - *lo; //** Get the bpos offset based on what was read from cache
+    skip_bytes = lo_hole - *lo; //** The cache had what's before lo_hole, so the rest starts that far into the buffer
     *lo = lo_hole; *hi = hi_hole;
+    *bpos += skip_bytes;
     nbytes = *hi - *lo + 1;
 
     if (interior_dirty) {
         err = 1;
-        *bpos += skip_bytes;
     } else {
-        err = (*lo <= *hi) ? cache_direct_rw_op(seg, da, rw_hints, rw_mode, *lo, *hi, nbytes, *bpos + skip_bytes, tbuf, tb_err, r) : 0;
+        err = (*lo <= *hi) ? cache_direct_rw_op(seg, da, rw_hints, rw_mode, *lo, *hi, nbytes, *bpos, tbuf, tb_err, r) : 0;
     }
 
     return((err == 0) ? 0 : 1);
@@ -4225,7 +4238,9 @@ gop_op_status_t cache_rw_func(void *arg, int id)
         //** cache_rw_func() leading to a DIO deadlock
         j = (cop->skip_ppages == 0) ? cache_ppages_handle(seg, cop->da, cop->rw_mode, &lo, &hi, &len, &bpos2, cop->buf, &tb_err) : 0;
         if (j == 0) { //** Check if the ppages slurped it up
-            if ((s->c->min_direct > 0) && (len >= s->c->min_direct) && ((ex_off_t)tbx_tbuf_size(cop->buf) >= len)) {  //** We have to acquire a lock for the I/O
+            //** Direct I/O needs the whole range in the buffer.  A read range that runs past the buffer's end, like
+            //** readahead or a lio_read_ex() range, goes through the cache pages, which store only what fits.
+            if ((s->c->min_direct > 0) && (len >= s->c->min_direct) && (((ex_off_t)tbx_tbuf_size(cop->buf) - bpos2) >= len)) {  //** We have to acquire a lock for the I/O
                 dio_range_lock_set(&drng, cop->rw_mode, lo, hi, s->dio_execing, s->page_size);
                 dio_range_lock(seg, &drng);
                 j = cache_rw_direct(seg, cop->da, cop->rw_hints, cop->rw_mode, &lo, &hi, &len, &bpos2, cop->buf, &tb_err, &drng);

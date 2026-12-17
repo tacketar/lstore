@@ -880,19 +880,45 @@ static void crypt_xor(crypt_rw_t *rwb, ex_off_t chunk_lun, ex_off_t lo, ex_off_t
 }
 
 //*******************************************************************************
+// crypt_user_has - Returns 1 if the caller's buffer has all n bytes at pos.  tbx_tbuf_copy() stops quietly where a
+//     buffer runs out, so the crypt routines check first.
+//*******************************************************************************
+
+static int crypt_user_has(tbx_tbuf_t *tb, ex_off_t pos, ex_off_t n)
+{
+    tbx_tbuf_var_t tbv;
+    ex_off_t got;
+    int i;
+
+    tbx_tbuf_var_init(&tbv);
+    while (n > 0) {
+        tbv.nbytes = n;
+        if (tbx_tbuf_next(tb, pos, &tbv) != TBUFFER_OK) return(0);
+        for (i=0, got=0; i<tbv.n_iov; i++) got += tbv.buffer[i].iov_len;
+        if (got > (ex_off_t)tbv.nbytes) got = tbv.nbytes;  //** The pieces can run past what was handed back
+        if (got <= 0) return(0);  //** Nothing handed back, so asking again would get the same
+        pos += got;
+        n -= got;
+    }
+    return(1);
+}
+
+//*******************************************************************************
 // crypt_read_finish - Decrypts the piece of a chunk that was read into crypt_buffer and copies it to the caller's
 //     buffer.  A piece that's all 0's is taken to be a hole that was never written, so it's left as 0's.  A whole
 //     chunk of written data is never all 0's but a few bytes can be.  Then that part of crypt_buffer is cleared for
-//     the next piece.
+//     the next piece.  Returns 1 if the caller's buffer doesn't have all of the piece, after copying what fits, or a
+//     part of it with no memory (a NULL iov_base).
 //*******************************************************************************
 
-static void crypt_read_finish(crypt_rw_t *rwb)
+static int crypt_read_finish(crypt_rw_t *rwb)
 {
     crypt_spot_t sp;
     tbx_tbuf_t tbc;
     ex_off_t clo, chi, i;
+    int err = 0;
 
-    if (rwb->prev_bufoff < 0) return;
+    if (rwb->prev_bufoff < 0) return(0);
 
     if (crypt_spot(rwb, rwb->prev_bufoff, &sp) == 0) {
         clo = sp.coff;  //** prev_bufoff is where the piece starts so it's sp.lo
@@ -902,21 +928,25 @@ static void crypt_read_finish(crypt_rw_t *rwb)
         }
         if (i < chi) crypt_xor(rwb, sp.chunk_lun, clo, chi);
 
+        if (crypt_user_has(&(rwb->tbuf_crypt), sp.lo, sp.hi - sp.lo) == 0) err = 1;
         tbx_tbuf_single(&tbc, rwb->info->chunk_size, rwb->crypt_buffer);
-        tbx_tbuf_copy(&tbc, clo, &(rwb->tbuf_crypt), sp.lo, sp.hi - sp.lo, 1);
+        if (tbx_tbuf_copy(&tbc, clo, &(rwb->tbuf_crypt), sp.lo, sp.hi - sp.lo, 1) != 0) err = 1;
 
         i = (clo / 64) * 64;  //** crypt_xor() started at the block holding clo
         memset(rwb->crypt_buffer + i, 0, chi - i);
     }
 
     rwb->prev_bufoff = -1;
+    return(err);
 }
 
 //*******************************************************************************
 // crypt_read_op_next_block - Transfer buffer function to handle reading an encryption at rest data stream.  Each piece
 //     of a chunk, the part of a range in one chunk, is read into crypt_buffer at its place in the chunk.  When the
 //     next piece starts, or for the final call with crypt_flush set, it's decrypted and copied to the caller's buffer.
-//     A position that's not in a range is TBUFFER_OUTOFSPACE.
+//     A position that's not in a range is TBUFFER_OUTOFSPACE.  So is the call that finishes a piece the caller's
+//     buffer can't take all of (see crypt_read_finish()), so the read fails like one into the caller's buffer itself
+//     would.  The caller has to check the final call's result too.
 //*******************************************************************************
 
 int crypt_read_op_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
@@ -925,13 +955,12 @@ int crypt_read_op_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
     crypt_spot_t sp;
 
     if (rwb->crypt_flush) {  //** The read's done so finish the last piece.  tbv isn't used
-        crypt_read_finish(rwb);
-        return(TBUFFER_OK);
+        return((crypt_read_finish(rwb) == 0) ? TBUFFER_OK : TBUFFER_OUTOFSPACE);
     }
 
     if (crypt_spot(rwb, pos, &sp) != 0) return(TBUFFER_OUTOFSPACE);
     if (rwb->prev_bufoff != sp.lo) {  //** Starting a new piece
-        crypt_read_finish(rwb);
+        if (crypt_read_finish(rwb) != 0) return(TBUFFER_OUTOFSPACE);
         rwb->prev_bufoff = sp.lo;
     }
 
@@ -950,7 +979,8 @@ int crypt_read_op_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
 // crypt_write_op_next_block - Transfer buffer function to handle writing an encryption at rest data stream.  When a
 //     new piece of a chunk starts, the part of a range in one chunk, it's copied from the caller's buffer into
 //     crypt_buffer at its place in the chunk and encrypted.  What's handed back comes from there.  A position that's
-//     not in a range is TBUFFER_OUTOFSPACE.
+//     not in a range is TBUFFER_OUTOFSPACE, and so is a piece the caller's buffer doesn't have all of, or has a part
+//     of with no memory (a NULL iov_base).
 //*******************************************************************************
 
 int crypt_write_op_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
@@ -963,8 +993,9 @@ int crypt_write_op_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
     if (crypt_spot(rwb, pos, &sp) != 0) return(TBUFFER_OUTOFSPACE);
     if (rwb->prev_bufoff != sp.lo) {  //** A new piece so encrypt it
         clo = sp.coff - (pos - sp.lo);
+        if (crypt_user_has(&(rwb->tbuf_crypt), sp.lo, sp.hi - sp.lo) == 0) return(TBUFFER_OUTOFSPACE);
         tbx_tbuf_single(&tbc, rwb->info->chunk_size, rwb->crypt_buffer);
-        tbx_tbuf_copy(&(rwb->tbuf_crypt), sp.lo, &tbc, clo, sp.hi - sp.lo, 1);
+        if (tbx_tbuf_copy(&(rwb->tbuf_crypt), sp.lo, &tbc, clo, sp.hi - sp.lo, 1) != 0) return(TBUFFER_OUTOFSPACE);
         crypt_xor(rwb, sp.chunk_lun, clo, clo + sp.hi - sp.lo);
         rwb->prev_bufoff = sp.lo;
     }

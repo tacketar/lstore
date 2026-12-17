@@ -539,7 +539,7 @@ gop_op_status_t seglin_read_func(void *arg, int id)
     ex_off_t lo, hi, start, end, blen, bpos, loff, rpos;
     gop_op_status_t err;
     char *cbuffer;
-    int i, j, nops, nops_before;
+    int i, j, nops, nops_before, flush_err;
 
     segment_lock(sr->seg);
 
@@ -619,15 +619,16 @@ gop_op_status_t seglin_read_func(void *arg, int id)
 
     gop_waitall(gop);
 
-    //** cycle through and flush te buffers
+    //** cycle through and flush te buffers.  It fails if the last piece of a block's data didn't fit in the buffer
+    flush_err = 0;
     if (s->crypt_enabled) {
         for (i=0; i<j; i++) {
             crwb[i].crypt_flush = 1;
-            crypt_read_op_next_block(&(tbuffer[i]), 0, NULL);
+            if (crypt_read_op_next_block(&(tbuffer[i]), 0, NULL) != TBUFFER_OK) flush_err = 1;
         }
     }
 
-    if (gop_completed_successfully(gop)) {
+    if ((flush_err == 0) && (gop_completed_successfully(gop))) {
         err = gop_success_status;
     } else {
         err = gop_failure_status;
