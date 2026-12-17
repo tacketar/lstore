@@ -337,38 +337,45 @@ int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d
 }
 
 //***************************************************************************
-// tbuffer_memset - Similar to memset but for tbuffers
+// tbuffer_memset - Similar to memset but for tbuffers.  Returns 0, or -1 if the range runs past the buffer, and then
+//     nothing is set.  It's also -1 if the buffer's pieces run out before its size does, after setting what they hold.
+//     A piece with no memory is skipped.
+//
+//     A start past the end used to wrap the size_t math so it looked like it fit, and then it looped forever since
+//     tbx_tbuf_next() had nothing to give it.  It also set all of the last piece it was given, and counted it, even
+//     if that was more than was asked for.  The pieces can hold more than the buffer's size.
 //***************************************************************************
 
 int tbx_tbuf_memset(tbx_tbuf_t *tb, size_t off, int c, size_t nbytes)
 {
     tbx_iovec_t *v;
     int i;
-    size_t nleft, dn, nclear, pos;
+    size_t nleft, dn, nclear, pos, size;
     tbx_tbuf_var_t tbv;
 
     tbx_tbuf_var_init(&tbv);
 
     //** Make sure the buffer has enough space
-    nleft = tbx_tbuf_size(tb) - off;
-    if (nleft < nbytes) return(-1);
+    size = tbx_tbuf_size(tb);
+    if ((off > size) || (nbytes > (size - off))) return(-1);
 
     //** Now actually do the setting
     nleft = nbytes;
     pos = off;
     while (nleft > 0) {
         tbv.nbytes = nleft;
-        tbx_tbuf_next(tb, pos, &tbv);
+        if (tbx_tbuf_next(tb, pos, &tbv) != TBUFFER_OK) return(-1);  //** The pieces ran out before the size did
         v = tbv.buffer;
         nclear = 0;
-        for (i=0; i<tbv.n_iov; i++) {
+        for (i=0; (i<tbv.n_iov) && (nleft > 0); i++) {
             dn = v[i].iov_len;
+            if (dn > nleft) dn = nleft;  //** Just what was asked for
             if (v[i].iov_base != NULL) memset(v[i].iov_base, c, dn);
-            nleft = nleft - dn;
-            nclear = nclear + dn;
-            pos = pos + dn;
-            if (nleft <= 0) break;
+            nleft -= dn;
+            nclear += dn;
+            pos += dn;
         }
+        if (nclear == 0) return(-1);  //** Nothing more to set.  Otherwise it would loop forever
     }
 
     return(0);
