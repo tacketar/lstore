@@ -563,52 +563,17 @@ void dio_range_unlock(lio_segment_t *seg, dio_range_lock_t *r)
 }
 
 //*******************************************************************************
-// dio_next_block_merged - Direct I/O transfer buffer function to handle edges
-//*******************************************************************************
-
-int dio_next_block_merged(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
-{
-    dio_tbuf_t *tdio = (dio_tbuf_t *)tb->arg;
-    size_t c1, c2, bpos, nbytes;
-
-    c1 = tdio->lo_extra + tdio->blen;
-    c2 = c1 + tdio->hi_extra;
-
-    if (pos < tdio->lo_extra) {  //** We start in the lo buffer
-        nbytes = tdio->lo_extra - pos;
-        tbv->n_iov = 1;
-        tbv->buffer = &(tbv->priv.single);
-        tbv->priv.single.iov_len = (nbytes > tbv->nbytes) ? tbv->nbytes : nbytes;  //** return just enough bytes to hit the buffer
-        tbv->priv.single.iov_base = tdio->lo_buf + pos;
-        tbv->nbytes = tbv->priv.single.iov_len;
-        return(TBUFFER_OK);
-    } else if (pos < c1) {  //** Starting in the user tbuf
-        bpos = tdio->tbuf_bpos + pos - tdio->lo_extra; //** This is the starting position relative to the original tbu
-        nbytes = tdio->blen - bpos + 1;    //** Max bytes we can transfer
-        if (nbytes > tbv->nbytes) tbv->nbytes = nbytes;  //** Truncate if needed
-        return(tbx_tbuf_next(tdio->tbuf, bpos, tbv));  //** Return the original tbuf
-    } else if (pos < c2) {  //** Starting in the hi buffer
-        bpos = pos - tdio->lo_extra - tdio->blen;
-        nbytes = tdio->hi_extra - bpos;
-        tbv->n_iov = 1;
-        tbv->buffer = &(tbv->priv.single);
-        tbv->priv.single.iov_len = (nbytes > tbv->nbytes) ? tbv->nbytes : nbytes;  //** return just enough bytes to hit the end
-        tbv->priv.single.iov_base = tdio->hi_buf + tdio->hi_poff + bpos;
-        tbv->nbytes = tbv->priv.single.iov_len;
-        return(TBUFFER_OK);
-    }
-
-    return(TBUFFER_OUTOFSPACE);
-}
-
-//*******************************************************************************
-// dio_next_block - Direct I/O transfer buffer function to handle edges
+// dio_next_block - Direct I/O transfer buffer function to handle edges.  The buffer is the whole pages the range
+//     touches.  A partial 1st page comes from lo_buf, a partial last page from hi_buf, and the rest is the user's tbuf.
+//     At or past the end of the pages it's TBUFFER_OUTOFSPACE, so nothing past the range is handed back.
 //*******************************************************************************
 
 int dio_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
 {
     dio_tbuf_t *tdio = (dio_tbuf_t *)tb->arg;
     size_t c1, bpos, nbytes;
+
+    if (pos >= tbx_tbuf_size(tb)) return(TBUFFER_OUTOFSPACE);  //** The pages end there
 
     c1 = (tdio->lo_extra > 0) ? tdio->page_size : 0;
 
