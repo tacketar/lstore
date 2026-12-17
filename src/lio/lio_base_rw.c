@@ -230,6 +230,21 @@ int _stream_add_dirty(lio_fd_t *fd, ex_off_t lo, ex_off_t hi)
 }
 
 //*************************************************************************
+// _tbuf_zero - Zeros len bytes of the buffer at off, or what of it is in the buffer.  A range can be longer than the
+//    buffer, like lio_read()'s readahead or a lio_read_ex() range, and only what fits is stored.  tbx_tbuf_memset() does
+//    nothing if it doesn't all fit, so a read that lost a race with a truncate left the end of the buffer as it was and
+//    said it read it.  If it started past the buffer it looped forever, holding the fh lock.
+//*************************************************************************
+
+static void _tbuf_zero(tbx_tbuf_t *buffer, ex_off_t off, ex_off_t len)
+{
+    ex_off_t room = (ex_off_t)tbx_tbuf_size(buffer) - off;
+
+    if (len > room) len = room;
+    if (len > 0) tbx_tbuf_memset(buffer, off, 0, len);
+}
+
+//*************************************************************************
 // stream_read - Does the read using the stream buffer
 //
 //    Returns OP_STATE_RETRY if the caller should read it from the segment instead
@@ -295,7 +310,12 @@ int stream_read(lio_rw_op_t *op)
                 err = OP_STATE_RETRY;
                 goto failure;
             }
-            tbx_tbuf_copy(&(stream->tbuf), 0, buffer, boff+dm, len, 1);
+            if (stream->used >= len) {
+                tbx_tbuf_copy(&(stream->tbuf), 0, buffer, boff+dm, len, 1);
+            } else {  //** It was truncated after the size was checked.  What's past the new end is gone so it reads as 0's
+                tbx_tbuf_copy(&(stream->tbuf), 0, buffer, boff+dm, stream->used, 1);
+                _tbuf_zero(buffer, boff+dm+stream->used, len - stream->used);
+            }
         }
 
         boff += iov[i].len;
@@ -420,12 +440,62 @@ ex_off_t special_read(lio_rw_op_t *op)
 }
 
 //*************************************************************************
+// _lio_segment_read - Reads the op's ranges from the segment.
+//
+//    The size is checked when the op is made, but a truncate can shrink the file before the read gets here, and the
+//    segment fails a read past its end.  So if it fails and a range now goes past the end, the ranges are read again
+//    cut off there, and the rest reads as 0's, like data stored as metadata and the stream buffer do.  Each range is
+//    read by itself since it keeps its place in the buffer.  Before, a read that lost the race failed with EIO.  If all
+//    of it is there it's a real error.  It gives up if the size keeps changing.
+//
+//    NOTE: The data is held in the segment so it can't change tiers
+//*************************************************************************
+
+static int _lio_segment_read(lio_rw_op_t *op)
+{
+    lio_fd_t *fd = op->fd;
+    lio_config_t *lc = fd->lc;
+    ex_tbx_iovec_t cut;
+    ex_off_t ssize, have, bpos, n;
+    int i, err, tries;
+
+    err = gop_sync_exec(segment_read(fd->fh->seg, lc->da, op->rw_hints, op->n_iov, op->iov, op->buffer, op->boff, lc->timeout));
+
+    have = tbx_tbuf_size(op->buffer);
+    for (tries=0; (err != OP_STATE_SUCCESS) && (tries < 5); tries++) {
+        ssize = segment_size(fd->fh->seg);
+        for (i=0; i<op->n_iov; i++) {
+            if ((op->iov[i].offset + op->iov[i].len) > ssize) break;
+        }
+        if (i == op->n_iov) return(err);  //** It's all there so it didn't lose a race
+
+        log_printf(1, "Read past the end after a truncate.  Reading what's there.  fname=%s size=" XOT "\n", fd->path, ssize);
+        err = OP_STATE_SUCCESS;
+        bpos = op->boff;
+        for (i=0; (i<op->n_iov) && (err == OP_STATE_SUCCESS); i++) {
+            n = ssize - op->iov[i].offset;  //** How much of it is there and fits in the buffer
+            if (n > op->iov[i].len) n = op->iov[i].len;
+            if (n > (have - bpos)) n = have - bpos;
+            if (n > 0) {
+                ex_iovec_single(&cut, op->iov[i].offset, n);
+                err = gop_sync_exec(segment_read(fd->fh->seg, lc->da, op->rw_hints, 1, &cut, op->buffer, bpos, lc->timeout));
+            } else {
+                n = 0;
+            }
+            _tbuf_zero(op->buffer, bpos + n, op->iov[i].len - n);
+            bpos += op->iov[i].len;
+        }
+    }
+
+    return(err);
+}
+
+//*************************************************************************
 
 gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
 {
     lio_rw_op_t *op = (lio_rw_op_t *)arg;
     lio_fd_t *fd = op->fd;
-    lio_config_t *lc = fd->lc;
     ex_tbx_iovec_t *iov = op->iov;
     tbx_tbuf_t *buffer = op->buffer;
     gop_op_status_t status;
@@ -475,11 +545,9 @@ gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
         goto done;
     } else if ((err = lio_tier_check_and_handle(op, 0, &in_flight)) == OP_STATE_RETRY) {
         if (fd->fh->stream) {
-            if ((err = stream_read(op)) == OP_STATE_RETRY) {
-                err = gop_sync_exec(segment_read(fd->fh->seg, lc->da, op->rw_hints, op->n_iov, iov, buffer, op->boff, lc->timeout));
-            }
+            if ((err = stream_read(op)) == OP_STATE_RETRY) err = _lio_segment_read(op);
         } else {
-            err = gop_sync_exec(segment_read(fd->fh->seg, lc->da, op->rw_hints, op->n_iov, iov, buffer, op->boff, lc->timeout));
+            err = _lio_segment_read(op);
         }
     }
 
@@ -495,9 +563,11 @@ gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
     }
 
     //** Update the stats.  A read at the file position already moved it when it was made
-    t2 = tbx_tbuf_size(buffer);
-    ret_size = size;
-    if ((op->n_iov == 1) && (t2 < iov[0].len)) ret_size = t2;  //** This is if we are doing a readahead
+    //** Only what fits in the buffer past boff is stored.  lio_read()'s readahead goes past it, and lio_read_ex() can
+    //** have ranges longer than it.  Its count used to leave out boff so it said more was stored than was.
+    t2 = tbx_tbuf_size(buffer) - op->boff;
+    if (t2 < 0) t2 = 0;
+    ret_size = (size > t2) ? t2 : size;
 done:
     apr_thread_mutex_lock(fd->fh->lock);
     segment_lock(fd->fh->seg);
@@ -619,15 +689,19 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
             err = gop_sync_exec(segment_write(fd->fh->seg, lc->da, op->rw_hints, op->n_iov, iov, op->buffer, op->boff, lc->timeout));
         }
     }
+    if (err < 0) {  //** It's -errno.  Like an append past the biggest a file can be, which is EFBIG
+        werr = err;
+        err = OP_STATE_FAILURE;
+    }
 
     dt = apr_time_now() - now;
     dt /= APR_USEC_PER_SEC;
     log_printf(2, "END fname=%s seg=" XIDT " dt=%lf\n", fd->path, segment_id(fd->fh->seg), dt);
     tbx_log_flush();
 
-    if (fd->fh->write_table != NULL) {
+    if ((fd->fh->write_table != NULL) && (err == OP_STATE_SUCCESS)) {  //** Only what was written goes in the checksum
         tbx_tbuf_t tb;
-        lfs_adler32_t *a32;
+        lfs_adler32_t *a32, *old_a32;
         unsigned char *buf = NULL;
         ex_off_t blen = 0;
         ex_off_t bpos = op->boff;
@@ -647,11 +721,18 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
             tbx_tbuf_single(&tb, a32->len, (char *)buf);
             tbx_tbuf_copy(buffer, bpos, &tb, 0, a32->len, 1);
             a32->adler32 = adler32(a32->adler32, buf, a32->len);
+            bpos += a32->len;  //** Done with it before it's put in the table, which can free it
             segment_lock(fd->fh->seg);
-            tbx_list_insert(fd->fh->write_table, &(a32->offset), a32);
+            //** A write at the same offset replaces the old one.  The list doesn't free what it replaces, and its key points
+            //** into the old one, so that's updated in place instead.
+            old_a32 = tbx_list_search(fd->fh->write_table, &(a32->offset));
+            if (old_a32) {
+                *old_a32 = *a32;
+                tbx_free(a32);
+            } else {
+                tbx_list_insert(fd->fh->write_table, &(a32->offset), a32);
+            }
             segment_unlock(fd->fh->seg);
-
-            bpos += a32->len;
         }
 
         if (buf != NULL) tbx_free(buf);
@@ -800,8 +881,9 @@ wq_context_t *wq_context_create(lio_fd_t *fd, int max_tasks)
     *ctx->fd = *fd;
     ctx->fd->id = 1;  //** This flags that the work is being done by a WQ vs normail I/O for reporting
     //** Every handle on the file shares the CTX, so it can't keep the open mode of the one that made it.  Otherwise a
-    //** read only handle opened first makes everyone's writes fail.  Each handle's own mode is checked when it queues a write.
-    ctx->fd->mode |= LIO_WRITE_MODE;
+    //** read only handle opened first makes everyone's writes fail, or a write only one everyone's reads.  Each handle's
+    //** own mode is checked before its read or write is queued.
+    ctx->fd->mode |= LIO_READ_MODE|LIO_WRITE_MODE;
     ctx->fd->path = tbx_stk_strdup(fd->path);
     //** The OS FD isn't ours.  It's closed with the handle it belongs to, which can happen while the others still use the CTX.
     //** Without one the attributes are stored by the file's name, which doesn't wait on the handles' locks.
@@ -861,7 +943,7 @@ gop_op_generic_t *wq_op_new(wq_context_t *ctx, lio_rw_op_t *rw_op, int rw_mode)
     //** Make our own list of the buffer's pieces for the I/O.  tbx_tbuf_next() can hand back an iovec that's kept in tv,
     //** which is gone once we return, and the pieces can run past the end of the I/O.  Those extra bytes would end up
     //** in front of the next task's data when the tasks are merged.  The buffer's sanity checked and gracefully handled
-    //** earlier, so it has all the bytes.
+    //** earlier, so it has all the bytes.  See lio_read_ex_gop_wq() and lio_write_ex_gop_wq().
     pos = rw_op->boff;
     left = rw_op->iov->len;
     n_max = 0;
@@ -1082,6 +1164,7 @@ void wq_execute_tasks(wq_context_t *ctx)
     wq_merged_t *m;
     wq_op_t *t, **tasks;
     lio_rw_op_t *op;
+    ex_off_t mend, n;
 
     q = gop_opque_new();
     for (rw=0; rw<2; rw++) {
@@ -1121,13 +1204,20 @@ void wq_execute_tasks(wq_context_t *ctx)
         //** merged task (m), so get what we need to finish the loop now and don't touch either after that.
         tasks = ctx->work[rw].tasks;
         end_index = m->task_end_index;
+        mend = m->offset + status.error_code;  //** Where a read ended.  If it came back short the tasks past that get less
         for (i=m->task_start_index; i<=end_index; i++) {
             t = tasks[i];
             if (status.op_status == OP_STATE_SUCCESS) {
-                status.error_code = t->rw->iov->len;  //** Store the bytes read corresponding to the task.
+                n = t->rw->iov->len;
+                if (rw == OP_READ) {
+                    n = mend - t->rw->iov->offset;
+                    if (n > t->rw->iov->len) n = t->rw->iov->len;
+                    if (n < 0) n = 0;
+                }
+                status.error_code = n;  //** Store the bytes read or written corresponding to the task.
                 segment_lock(t->rw->fd->fh->seg);  //** A task at the file position moved it when it was made
                 t->rw->fd->tally_ops[rw]++;
-                t->rw->fd->tally_bytes[rw] += t->rw->iov->len;
+                t->rw->fd->tally_bytes[rw] += n;
                 segment_unlock(t->rw->fd->fh->seg);
             } else {
                 if (status.error_code >= 0) status.error_code = -EIO;  //** A 0 would look like an EOF
@@ -1184,7 +1274,8 @@ void wq_process(wq_global_t *wq, apr_hash_t *table, apr_pool_t *mpool)
     q = gop_opque_new();
     n = 0;
     n_max = (wq->n_parallel > 0) ? wq->n_parallel : 1;  //** How many files can have their tasks run at once
-    for (hi=apr_hash_first(mpool, table); hi; hi = apr_hash_next(hi)) {
+    //** The table's own iterator is used.  Only this thread touches the table, and one made from mpool would never be freed
+    for (hi=apr_hash_first(NULL, table); hi; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, NULL, NULL, (void **)&ctx);
         apr_hash_set(table, &ctx, sizeof(ctx), NULL);
 

@@ -31,6 +31,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/xattr.h>
+#include <unistd.h>
 #include <tbx/assert_result.h>
 #include <tbx/atomic_counter.h>
 #include <tbx/direct_io.h>
@@ -544,8 +547,8 @@ int lio_load_file_handle_attrs(lio_config_t *lc, lio_creds_t *creds, char *fname
     int err, v_size[3];
     char *val[3];
 
-    //** Get the attributes
-    v_size[LFH_KEY_INODE] = sizeof(vino);
+    //** Get the attributes.  The inode leaves room for the NUL
+    v_size[LFH_KEY_INODE] = sizeof(vino)-1;
     val[LFH_KEY_INODE] = vino;
     v_size[LFH_KEY_EXNODE] = -lc->max_attr;
     val[LFH_KEY_EXNODE] = NULL;
@@ -574,6 +577,7 @@ int lio_load_file_handle_attrs(lio_config_t *lc, lio_creds_t *creds, char *fname
 
     if (v_size[LFH_KEY_INODE] > 0) {
         *inode = 0;
+        vino[(v_size[LFH_KEY_INODE] < (int)sizeof(vino)) ? v_size[LFH_KEY_INODE] : (int)sizeof(vino)-1] = '\0';  //** It's not terminated if it filled the buffer
         sscanf(vino, XIDT, inode);
     } else {
         generate_ex_id(inode);
@@ -1219,29 +1223,36 @@ int _lio_adjust_segment_snap(lio_fd_t *fd)
 }
 
 //*************************************************************************
-//  lio_adjust_data_tier - Shuffles the *existing* data to the appropriate
+//  _lio_adjust_data_tier - Shuffles the *existing* data to the appropriate
 //     Tier based on the new size.  The files size itself is not adjusted.
 //     The new_size is justused to determine which tier the data should
 //     be located.
 //
+//     If someone else is already changing tiers it waits for them to finish and
+//     leaves the data where they put it, and *skipped is set to 1.  Then the data
+//     can be in either tier, since another change could have gotten in before
+//     we got the lock back.
+//
 //  Return - If the data is shuffled it returns 1 otherwise 0 and always
 //     sets teh modified flag on the FH.
+//
+//  NOTE: Assumes the fh lock is held.  It's released while waiting.
 //*************************************************************************
 
-int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
+static int _lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int *skipped)
 {
     lio_file_handle_t *fh = fd->fh;
     int err, changed;
     ex_off_t used;
 
     changed = 0;
+    *skipped = 0;
 
-    if (do_lock) apr_thread_mutex_lock(fh->lock);
     if (new_size > fh->lc->small_files_in_metadata_max_size) {  //** Needs to be in the segment tier
         if (fh->data_size == 0) {  //** Currently empty
             fh->data_size = -1;  //** Flags that the new size is to dump it into the segment
         } else if (fh->data_size > 0) { //** Need to move it to the segment
-            if (_lio_wait_for_tier_change_ok(fh) == 0) {
+            if ((*skipped = _lio_wait_for_tier_change_ok(fh)) == 0) {
                 //** copy the data to the segment
                 err = _lio_adjust_segment_snap(fd);
                 if (err == OP_STATE_SUCCESS) {
@@ -1257,7 +1268,7 @@ int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
         }
     } else { //** Needs to be in the data tier
         if (fh->data_size < 0) {   //** Currently in the segment
-            if (_lio_wait_for_tier_change_ok(fh) == 0) {
+            if ((*skipped = _lio_wait_for_tier_change_ok(fh)) == 0) {
                 //** Get the data from the segment
                 err = _lio_adjust_data_snap(fd, new_size, &used);
                 if (err == OP_STATE_SUCCESS) {
@@ -1283,8 +1294,21 @@ int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
             _metadata_grow(fh, new_size);
         }
     }
-    if (do_lock) apr_thread_mutex_unlock(fh->lock);
 
+    return(changed);
+}
+
+//*************************************************************************
+//  lio_adjust_data_tier - Same as above but it can get the lock
+//*************************************************************************
+
+int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
+{
+    int changed, skipped;
+
+    if (do_lock) apr_thread_mutex_lock(fd->fh->lock);
+    changed = _lio_adjust_data_tier(fd, new_size, &skipped);
+    if (do_lock) apr_thread_mutex_unlock(fd->fh->lock);
 
     return(changed);
 }
@@ -1295,16 +1319,26 @@ int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
 //    good and where it was.  But a caller that's about to put data directly in
 //    the new tier can't, since no one will ever look there for it.
 //
+//    If someone else was changing tiers we wait for them and then look again,
+//    since another change can get in before we have the lock back.  Only a move
+//    into the metadata can wait.  A move into the segment never does, since
+//    nothing's in flight while the data's in the metadata.  Before, a local2lio
+//    copy with truncate failed if, while it waited for another move into the
+//    metadata, a write moved the data back to the segment, and a truncate left
+//    the small file in the segment.
+//
 //    NOTE: Assumes the fh lock is held.  Use lio_set_data_tier if it isn't.
 //*************************************************************************
 
 int _lio_set_data_tier(lio_fd_t *fd, ex_off_t new_size)
 {
-    int want_segment;
+    int want_segment, skipped;
 
-    lio_adjust_data_tier(fd, new_size, 0);
     want_segment = (new_size > fd->fh->lc->small_files_in_metadata_max_size) ? 1 : 0;
-    if (want_segment == (fd->fh->data_size == -1)) return(OP_STATE_SUCCESS);
+    do {
+        _lio_adjust_data_tier(fd, new_size, &skipped);
+        if (want_segment == (fd->fh->data_size == -1)) return(OP_STATE_SUCCESS);
+    } while (skipped);  //** It was left to someone else so it could be in either tier
 
     log_printf(0, "ERROR: Unable to move the data to the %s! fname=%s new_size=" XOT "\n", ((want_segment) ? "segment" : "metadata"), fd->path, new_size);
     return(OP_STATE_FAILURE);
@@ -1399,6 +1433,9 @@ static void lio_segment_release(lio_fd_t *fd)
 //     If the operation was handled internally then OP_STATE_SUCCESS is returned.
 //     OP_STATE_RETRY means the data is in the segment and the caller should handle it
 //     and OP_STATE_FAILURE that the tier couldn't be changed so it can't be done.
+//     An append that would go past the biggest a file can be, lc->max_file_size, returns
+//     -EFBIG.  The other writes are checked when they're made.  An append's offset isn't
+//     known until now.  It isn't cut short like write() would since its range is set.
 //
 //     NOTE: If it's an append the caller needs to call _lio_resize_end when finished
 //         no matter what's returned.
@@ -1433,6 +1470,12 @@ int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight)
     if (op->append) {
         _lio_resize_start(fh);
         iov[0].offset = _lio_append_offset(fh);
+        if (iov[0].len > fh->lc->max_file_size - iov[0].offset) {  //** It would go past the biggest a file can be
+            log_printf(1, "ERROR: The append goes past max_file_size! fname=%s offset=" XOT " len=" XOT "\n", op->fd->path, iov[0].offset, iov[0].len);
+            apr_thread_mutex_unlock(fh->lock);
+            *in_flight = 0;
+            return(-EFBIG);
+        }
     }
 
     //** Flag it as modified.  We have to have the lock to do this.  Flushing data stored as metadata clears the flag, so if it was
@@ -1631,6 +1674,7 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
     gop_op_status_t status;
     char rpath[OS_PATH_MAX], target[OS_PATH_MAX];
     int dtype, err, exec_flag, is_special, rw_mode, do_lock, ilock_mode, tries, links;
+    int create_tries = 0;
     int ocl_slot = -1;
     const int max_tries = 10;  //** For when what we're opening keeps getting replaced while we look it up
     const int max_links = 40;  //** Links followed before it's ELOOP, like Linux
@@ -1639,6 +1683,7 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
 
     CIO_DEBUG_NOTIFY("OPEN: fname=%s START\n", op->path);
 
+look_again:  //** Someone else made it while we were.  See below
     //** Check if it exists
     _open_exists_inode(lc, op->creds, op->path, &dtype, &ino);
 
@@ -1712,6 +1757,13 @@ gop_op_status_t lio_myopen_fn(void *arg, int id)
                 dtype = OS_OBJECT_FILE_FLAG;
             }
             status = gop_sync_exec_status(lio_create_inode_gop(lc, op->creds, op->path, dtype|exec_flag, NULL, op->id, &ino, NULL, NULL, NULL, 0));
+            if ((status.op_status != OP_STATE_SUCCESS) && (status.error_code == EEXIST) && ((op->mode & LIO_EXCL_MODE) == 0) && (create_tries < max_tries)) {
+                //** Someone else made it after we looked.  Without O_EXCL we open theirs, like open().  Only one of us
+                //** gets to make it, so otherwise everyone else racing to open it would fail.
+                create_tries++;
+                status = gop_success_status;
+                goto look_again;
+            }
             if (status.op_status != OP_STATE_SUCCESS) {
                 if (status.error_code) {
                     info_printf(lio_ifd, 1, "ERROR creating file(%s) errno=%d!\n", op->path, status.error_code);
@@ -2354,11 +2406,13 @@ gop_op_generic_t *lio_read_ex_gop_wq(lio_rw_op_t *op)
     tbx_tbuf_var_t tv;
     ex_off_t total;
 
-    //** Handle some edge cases using the old method
-    if (op->n_iov > 1) return(lio_read_ex_gop_aio(op));
+    //** Handle some edge cases using the old method.  That includes a range longer than the buffer, which the queue can't do.
+    //** The queue only takes 1 range.  lio_read_ex_gop() handles no ranges, but with 0 it used to read iov[0] anyway.
+    if (op->n_iov != 1) return(lio_read_ex_gop_aio(op));
 
     tbx_tbuf_var_init(&tv);
     total = tbx_tbuf_size(op->buffer);
+    if (op->iov[0].len > (total - op->boff)) return(lio_read_ex_gop_aio(op));
     tv.nbytes = total;
     if (tbx_tbuf_next(op->buffer, op->boff, &tv) != TBUFFER_OK) return(lio_read_ex_gop_aio(op));
     if ((ex_off_t)tv.nbytes != (total-op->boff)) return(lio_read_ex_gop_aio(op));
@@ -2369,7 +2423,11 @@ gop_op_generic_t *lio_read_ex_gop_wq(lio_rw_op_t *op)
 // _lio_rw_too_big - A read or write does at most LIO_RW_MAX bytes since the count goes back in an int.  lio_read() and the
 //    others that take a size do that much and return the short count, like Linux.  The *_ex calls take a list of ranges
 //    and some callers only check the status, so if they ask for more they fail with EINVAL instead of doing part of it.
-//    A negative length fails with EINVAL too.
+//    A negative length fails with EINVAL too, and so does a negative number of ranges, like pwritev() with a negative
+//    count.  lio_write_ex() returned 0 for that.  So does a range at a negative offset or one ending past the biggest
+//    offset, like preadv() and pwritev().  Its end wrapped and looked like it was before the end of the file.  Data
+//    stored as metadata said it was written and wasn't, grew the file with 0's, or said it was read and left the
+//    buffer as it was.  Data in the segment would get the bad offset.
 //*************************************************************************
 
 static gop_op_generic_t *_lio_rw_too_big(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov)
@@ -2378,10 +2436,21 @@ static gop_op_generic_t *_lio_rw_too_big(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t
     ex_off_t total;
     int i;
 
+    if (n_iov < 0) {
+        log_printf(1, "ERROR: Negative number of ranges in a read or write! fname=%s n_iov=%d\n", fd->path, n_iov);
+        _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+        return(gop_dummy(status));
+    }
+
     total = 0;
     for (i=0; i<n_iov; i++) {
         if (iov[i].len < 0) {
             log_printf(1, "ERROR: Negative length in a read or write! fname=%s i=%d len=" XOT "\n", fd->path, i, iov[i].len);
+            _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+            return(gop_dummy(status));
+        }
+        if ((iov[i].offset < 0) || (iov[i].len > EX_OFF_MAX - iov[i].offset)) {
+            log_printf(1, "ERROR: Bad offset in a read or write! fname=%s i=%d offset=" XOT " len=" XOT "\n", fd->path, i, iov[i].offset, iov[i].len);
             _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
             return(gop_dummy(status));
         }
@@ -2423,20 +2492,148 @@ static gop_op_generic_t *_lio_bad_size(lio_fd_t *fd, ex_off_t size)
 }
 
 //*************************************************************************
+// _lio_cant_write - A handle that wasn't opened for writing can't write, like write() on an O_RDONLY descriptor.
+//    lio_write_ex() and lio_writev() check it first so it's EBADF before a bad range or iovec list is EINVAL, like
+//    Linux.  The other writes get it when they run, since one at the file position has to give its range back.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_cant_write(lio_fd_t *fd)
+{
+    gop_op_status_t status;
+
+    if (fd->mode & LIO_WRITE_MODE) return(NULL);
+    _op_set_status(status, OP_STATE_FAILURE, -EBADF);
+    return(gop_dummy(status));
+}
+
+//*************************************************************************
+// _lio_buffer_short - lio_write_ex() takes ranges and a buffer with their data.  Ranges longer than what the buffer
+//    has past boff are the caller's mistake, like a negative length, so it fails with EINVAL.  Otherwise only what's
+//    there was stored, or 0's for the rest with the stream buffer, and it said it wrote it all.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_buffer_short(lio_fd_t *fd, ex_off_t total, tbx_tbuf_t *buffer, ex_off_t boff)
+{
+    gop_op_status_t status;
+    ex_off_t have;
+
+    have = tbx_tbuf_size(buffer);
+    if ((boff >= 0) && (boff <= have) && (total <= (have - boff))) return(NULL);
+    log_printf(1, "ERROR: The ranges are longer than the buffer! fname=%s total=" XOT " buffer=" XOT " boff=" XOT "\n", fd->path, total, have, boff);
+    _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+    return(gop_dummy(status));
+}
+
+//*************************************************************************
+// _lio_iov_bad - lio_readv() and lio_writev() take an iovec list and the size to do.  A negative count fails with
+//    EINVAL, like readv().  So does a size bigger than the iovecs hold, like a short buffer for lio_write_ex().  Before,
+//    a negative count made the op too small for what was stored in it, and the I/O ran past the iovecs.  A size
+//    smaller than the iovecs is fine and just that much is done.  The size has already been checked that it's not negative.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_iov_bad(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_off_t size)
+{
+    gop_op_status_t status;
+    ex_off_t have;
+    int i;
+
+    if (n_iov >= 0) {
+        have = 0;
+        for (i=0; (i<n_iov) && (have < size); i++) {
+            if (iov[i].iov_len >= (size_t)(size - have)) {  //** It has the rest.  This way a huge iov_len can't overflow
+                have = size;
+            } else {
+                have += iov[i].iov_len;
+            }
+        }
+        if (have >= size) return(NULL);
+    }
+
+    log_printf(1, "ERROR: Bad iovec list! fname=%s n_iov=%d size=" XOT "\n", fd->path, n_iov, size);
+    _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+    return(gop_dummy(status));
+}
+
+//*************************************************************************
+// _lio_cant_read - A handle that wasn't opened for reading can't read, like read() on an O_WRONLY descriptor.
+//    It's checked first, even for a read of 0 bytes, like Linux.  A write on a read only handle gets EBADF the same way.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_cant_read(lio_fd_t *fd)
+{
+    gop_op_status_t status;
+
+    if (fd->mode & LIO_READ_MODE) return(NULL);
+    _op_set_status(status, OP_STATE_FAILURE, -EBADF);
+    return(gop_dummy(status));
+}
+
+//*************************************************************************
+// _lio_end_bad - Returns 1 if a read or write of size bytes at off, which isn't negative, ends past the biggest offset.
+//    Like pread(), pwrite() and the others it fails with EINVAL.  Its end wrapped, so data stored as metadata said it was
+//    written and wasn't, the file position went negative, and data in the segment would get the bad offset.
+//*************************************************************************
+
+static int _lio_end_bad(ex_off_t off, ex_off_t size)
+{
+    return((size > EX_OFF_MAX - off) ? 1 : 0);
+}
+
+//*************************************************************************
+// _lio_write_max - Like write(), a write starting at or past the biggest a file can be, lc->max_file_size, is EFBIG and
+//    one crossing it is cut short there.  Returns 0 or -EFBIG, and the size, which can be cut.  It's checked after
+//    _lio_end_bad(), since Linux checks for EINVAL first.
+//*************************************************************************
+
+static int _lio_write_max(lio_fd_t *fd, ex_off_t off, ex_off_t *size)
+{
+    ex_off_t max = fd->lc->max_file_size;
+
+    if (off >= max) return(-EFBIG);
+    if (*size > max - off) *size = max - off;
+    return(0);
+}
+
+//*************************************************************************
+// _lio_rw_fail_gop - The failure, err, for a read or write with a bad offset.  A write on a handle that can't write
+//    gets EBADF first, like Linux.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_rw_fail_gop(lio_fd_t *fd, int is_write, int err)
+{
+    gop_op_status_t status;
+    gop_op_generic_t *gop;
+
+    if ((is_write) && ((gop = _lio_cant_write(fd)) != NULL)) return(gop);
+    log_printf(1, "ERROR: Bad offset for a read or write! fname=%s errno=%d\n", fd->path, -err);
+    _op_set_status(status, OP_STATE_FAILURE, err);
+    return(gop_dummy(status));
+}
+
+//*************************************************************************
 // _lio_pos_claim - A read or write at the file position, like read() and write(), takes its range when it's made and
 //    moves the position past it.  So threads sharing a handle each get their own range, one after the other, like Linux
 //    does for a shared descriptor, instead of all using the same offset.  A read is clipped to the data, which ends at
-//    eof.  A write uses -1 for eof.  It returns the offset, and the size if it was clipped.  If the op fails,
-//    lio_base_rw.c moves the position back as long as nothing has moved it since.  The caller records the range in the
-//    op with _lio_pos_record().
+//    eof.  A write uses -1 for eof, and is cut short, or fails, at the biggest a file can be.  See _lio_write_max().
+//    It returns the offset, and the size if it was clipped.  If the op fails, lio_base_rw.c moves the position back as
+//    long as nothing has moved it since.  The caller records the range in the op with _lio_pos_record().  If the range
+//    ends past the biggest offset it's -EINVAL, like read() and write(), and the position stays put.  So does a write
+//    that's -EFBIG.  See _lio_end_bad().
 //*************************************************************************
 
 static ex_off_t _lio_pos_claim(lio_fd_t *fd, ex_off_t *size, ex_off_t eof)
 {
     ex_off_t off;
+    int err;
 
     segment_lock(fd->fh->seg);
     off = fd->curr_offset;
+    err = (_lio_end_bad(off, *size)) ? -EINVAL : 0;
+    if ((err == 0) && (eof < 0)) err = _lio_write_max(fd, off, size);
+    if (err != 0) {
+        segment_unlock(fd->fh->seg);
+        return(err);
+    }
     if ((eof >= 0) && (*size > eof - off)) *size = eof - off;
     if (*size < 0) *size = 0;
     fd->curr_offset = off + *size;
@@ -2457,23 +2654,95 @@ static void _lio_pos_record(lio_rw_op_t *op, ex_off_t off, ex_off_t size)
 //*************************************************************************
 // _lio_write_pos - Returns a write's offset.  One at the file position takes its range now, unless it's an append,
 //    which gets its offset when it's written and moves the position then.  A FIFO or socket has no position.
-//    Explicit offsets, like pwrite(), leave the position alone.  op->fd and op->append have to be set.
+//    Explicit offsets, like pwrite(), leave the position alone.  op->fd and op->append have to be set.  It's -EINVAL
+//    if the write ends past the biggest offset, see _lio_end_bad(), and -EFBIG if it starts at or past the biggest a
+//    file can be.  One that crosses that is cut short and *size says how much is left.  See _lio_write_max().  An
+//    append's checked when it's written.
 //*************************************************************************
 
-static ex_off_t _lio_write_pos(lio_rw_op_t *op, ex_off_t size, off_t off)
+static ex_off_t _lio_write_pos(lio_rw_op_t *op, ex_off_t *size, off_t off)
 {
     lio_fd_t *fd = op->fd;
+    int err;
 
-    if (off >= 0) return(off);
-    if (fd->fh->is_special) return(0);
+    if (fd->fh->is_special) return((off >= 0) ? off : 0);
+    if (off >= 0) {
+        if (_lio_end_bad(off, *size)) return(-EINVAL);
+        err = _lio_write_max(fd, off, size);
+        return((err != 0) ? err : off);
+    }
     if (op->append) {  //** The end of the file replaces it when it's written
         op->at_pos = 1;
         return(0);
     }
 
-    off = _lio_pos_claim(fd, &size, -1);
-    _lio_pos_record(op, off, size);
+    off = _lio_pos_claim(fd, size, -1);
+    if (off >= 0) _lio_pos_record(op, off, *size);
     return(off);
+}
+
+//*************************************************************************
+// _lio_write_ex_past_max - lio_write_ex() fails with EFBIG if a range goes past the biggest a file can be.  It takes a
+//    list of ranges and some callers only check the status, so it isn't cut short like lio_write().  See
+//    _lio_write_max().  The ranges have been checked by _lio_rw_too_big().  A FIFO or socket has no size.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_write_ex_past_max(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov)
+{
+    int i;
+
+    if (fd->fh->is_special) return(NULL);
+    for (i=0; i<n_iov; i++) {
+        if ((iov[i].len > 0) && (iov[i].offset + iov[i].len > fd->lc->max_file_size)) return(_lio_rw_fail_gop(fd, 1, -EFBIG));
+    }
+
+    return(NULL);
+}
+
+//*************************************************************************
+// _lio_read_ex_bad - lio_read_ex() can't have a negative number of ranges, like preadv() with a negative count, or
+//    a boff outside its buffer.  Both fail with EINVAL.  A range longer than what's left of the buffer past boff is
+//    allowed.  Only what fits is stored and the count says so.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_read_ex_bad(lio_fd_t *fd, int n_iov, tbx_tbuf_t *buffer, ex_off_t boff)
+{
+    gop_op_status_t status;
+    ex_off_t have;
+
+    have = tbx_tbuf_size(buffer);
+    if ((n_iov >= 0) && (boff >= 0) && (boff <= have)) return(NULL);
+    log_printf(1, "ERROR: Bad read! fname=%s n_iov=%d boff=" XOT " buffer=" XOT "\n", fd->path, n_iov, boff, have);
+    _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+    return(gop_dummy(status));
+}
+
+//*************************************************************************
+// _lio_read_ex_eof - lio_read_ex() stops at the end of the file like pread().  The ranges are read in order until one
+//    reaches past the end.  That one is cut off there and the rest aren't read, so the count is how much of the buffer
+//    past boff has data, with nothing after it, like pread()'s short count.  A read starting at or past the end returns 0.
+//    Before, data stored as metadata read 0's past the end and returned the full count, and data in the segment
+//    failed with EIO.  It returns the number of ranges to read and the cut off length of the last one in *last_len, or
+//    -1 if none was cut off.  The size is checked when the op is made.  A FIFO or socket has no size so it's left alone.
+//*************************************************************************
+
+static int _lio_read_ex_eof(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *ex_iov, ex_off_t *last_len)
+{
+    ex_off_t eof;
+    int i;
+
+    *last_len = -1;
+    if ((fd->fh->is_special) || (n_iov <= 0)) return(n_iov);
+
+    eof = lio_size(fd);
+    for (i=0; i<n_iov; i++) {
+        if (ex_iov[i].offset + ex_iov[i].len > eof) break;
+    }
+    if (i == n_iov) return(n_iov);  //** All there
+    if (ex_iov[i].offset >= eof) return(i);  //** Starts at or past the end so it and the rest aren't read
+
+    *last_len = eof - ex_iov[i].offset;  //** It crosses the end so it's cut off there
+    return(i+1);
 }
 
 //*************************************************************************
@@ -2482,16 +2751,30 @@ gop_op_generic_t *lio_read_ex_gop(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *ex_io
 {
     lio_rw_op_t *op;
     gop_op_generic_t *gop;
+    ex_off_t last_len;
 
+    if ((gop = _lio_cant_read(fd)) != NULL) return(gop);
+    if ((gop = _lio_read_ex_bad(fd, n_iov, buffer, boff)) != NULL) return(gop);
     if ((gop = _lio_rw_too_big(fd, n_iov, ex_iov)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
 
-    tbx_type_malloc_clear(op, lio_rw_op_t, 1);
+    n_iov = _lio_read_ex_eof(fd, n_iov, ex_iov, &last_len);
+    if (n_iov == 0) return(gop_dummy(gop_success_status));  //** Nothing to read.  A count of 0, like pread() at the end
+
+    if (last_len < 0) {
+        tbx_type_malloc_clear(op, lio_rw_op_t, 1);
+        op->iov = ex_iov;
+    } else {  //** The last range is cut off so it needs its own copy.  It's tacked on to the end of the op so it's freed along with it
+        tbx_malloc(op, sizeof(lio_rw_op_t) + n_iov*sizeof(ex_tbx_iovec_t));
+        memset(op, 0, sizeof(lio_rw_op_t));
+        op->iov = (ex_tbx_iovec_t *)(op + 1);
+        memcpy(op->iov, ex_iov, n_iov*sizeof(ex_tbx_iovec_t));
+        op->iov[n_iov-1].len = last_len;
+    }
 
     op->fd = fd;
     op->n_iov = n_iov;
-    op->iov = ex_iov;
     op->buffer = buffer;
     op->boff = boff;
     op->rw_hints = rw_hints;
@@ -2519,7 +2802,9 @@ gop_op_generic_t *lio_readv_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_of
     int i, at_pos;
     gop_op_generic_t *gop;
 
+    if ((gop = _lio_cant_read(fd)) != NULL) return(gop);
     if ((gop = _lio_bad_size(fd, size)) != NULL) return(gop);
+    if ((gop = _lio_iov_bad(fd, iov, n_iov, size)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
 
@@ -2530,8 +2815,10 @@ gop_op_generic_t *lio_readv_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_of
         offset = (off < 0) ? 0 : off;  //** A FIFO or socket has no position
     } else if (off < 0) {
         offset = _lio_pos_claim(fd, &size, lio_size(fd));
+        if (offset < 0) return(_lio_rw_fail_gop(fd, 0, offset));
         at_pos = 1;
     } else {
+        if (_lio_end_bad(off, size)) return(_lio_rw_fail_gop(fd, 0, -EINVAL));  //** It returned 0 like it was past the end
         offset = off;
         n = lio_size(fd) - offset;
         if (size > n) size = n;
@@ -2584,6 +2871,7 @@ int _lio_read_gop(lio_rw_op_t *op, lio_fd_t *fd, char *buf, ex_off_t size, off_t
 {
     ex_off_t ssize, pend, rsize, rend, dr, off, readahead, n;
 
+    if ((fd->mode & LIO_READ_MODE) == 0) return(-EBADF);  //** Not open for reading, like read().  See _lio_cant_read()
     if (size < 0) return(-EINVAL);  //** A size_t count past SSIZE_MAX.  Otherwise it would return 0, which looks like the EOF
     if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
 
@@ -2602,8 +2890,10 @@ int _lio_read_gop(lio_rw_op_t *op, lio_fd_t *fd, char *buf, ex_off_t size, off_t
     if (user_off < 0) {
         n = size;
         off = _lio_pos_claim(fd, &n, ssize);
+        if (off < 0) return(off);  //** It ends past the biggest offset.  See _lio_end_bad()
         _lio_pos_record(op, off, n);
     } else {
+        if (_lio_end_bad(user_off, size)) return(-EINVAL);  //** It returned 0 like it was past the end
         off = user_off;
         n = ssize - off;
         if (n > size) n = size;
@@ -2710,10 +3000,12 @@ gop_op_generic_t *lio_write_ex_gop_wq(lio_rw_op_t *op)
 
     //** Handle some edge cases using the old method.  Appends can't be sorted and merged since they don't have an offset yet.
     //** A handle that can't write also goes the old way so it gets its error.  The queue's own handle can always write.
+    //** So does a range longer than the buffer, which the queue can't do.
     if ((op->n_iov > 1) || (op->append) || ((op->fd->mode & LIO_WRITE_MODE) == 0)) return(lio_write_ex_gop_aio(op));
 
     tbx_tbuf_var_init(&tv);
     total = tbx_tbuf_size(op->buffer);
+    if (op->iov[0].len > (total - op->boff)) return(lio_write_ex_gop_aio(op));
     tv.nbytes = total;
     if (tbx_tbuf_next(op->buffer, op->boff, &tv) != TBUFFER_OK) return(lio_write_ex_gop_aio(op));
     if ((ex_off_t)tv.nbytes != (total-op->boff)) return(lio_write_ex_gop_aio(op));
@@ -2730,8 +3022,11 @@ gop_op_generic_t *lio_write_ex_gop(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov,
     ex_off_t total;
     int i;
 
+    if ((gop = _lio_cant_write(fd)) != NULL) return(gop);
     if ((gop = _lio_rw_too_big(fd, n_iov, iov)) != NULL) return(gop);
+    if ((gop = _lio_write_ex_past_max(fd, n_iov, iov)) != NULL) return(gop);
     for (total=0, i=0; i<n_iov; i++) total += iov[i].len;
+    if ((gop = _lio_buffer_short(fd, total, buffer, boff)) != NULL) return(gop);
     if ((gop = _lio_write_nothing(fd, total)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
@@ -2768,7 +3063,9 @@ gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_o
     int i;
     gop_op_generic_t *gop;
 
+    if ((gop = _lio_cant_write(fd)) != NULL) return(gop);
     if ((gop = _lio_bad_size(fd, size)) != NULL) return(gop);
+    if ((gop = _lio_iov_bad(fd, iov, n_iov, size)) != NULL) return(gop);
     if ((gop = _lio_write_nothing(fd, size)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
@@ -2795,7 +3092,11 @@ gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_o
 
     tbx_tbuf_vec(&(op->buffer_dummy), size, i, my_iov);
     op->append = ((fd->mode & LIO_APPEND_MODE) && (fd->fh->is_special == 0)) ? 1 : 0;
-    offset = _lio_write_pos(op, size, off);
+    offset = _lio_write_pos(op, &size, off);  //** This can cut the size.  The buffer can be bigger than the write
+    if (offset < 0) {  //** A bad offset.  Nothing was claimed so there's nothing to give back
+        tbx_free(op);
+        return(_lio_rw_fail_gop(fd, 1, offset));
+    }
     ex_iovec_single(op->iov, offset, size);
     return(fd->write_gop(op));
 }
@@ -2835,7 +3136,11 @@ gop_op_generic_t *lio_write_gop(lio_fd_t *fd, char *buf, ex_off_t size, off_t of
     if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
     tbx_tbuf_single(op->buffer, size, buf);
     op->append = ((fd->mode & LIO_APPEND_MODE) && (fd->fh->is_special == 0)) ? 1 : 0;
-    offset = _lio_write_pos(op, size, off);
+    offset = _lio_write_pos(op, &size, off);  //** This can cut the size.  The buffer can be bigger than the write
+    if (offset < 0) {  //** A bad offset.  Nothing was claimed so there's nothing to give back
+        tbx_free(op);
+        return(_lio_rw_fail_gop(fd, 1, offset));
+    }
     ex_iovec_single(op->iov, offset, size);
     return(fd->write_gop(op));
 }
@@ -2855,6 +3160,25 @@ int lio_write(lio_fd_t *fd, char *buf, ex_off_t size, off_t off, lio_segment_rw_
 //***********************************************************************
 
 #define LIO_COPY_BUFSIZE (20*1024*1024)
+#define LIO_COPY_BUFSIZE_MIN 2  //** local2local splits it in 2 and the others use all but a byte, so less copies nothing
+
+//***********************************************************************
+// _lio_cp_bufsize - The copies take an optional buffer and its size.  Without a buffer one's made that size, or
+//    LIO_COPY_BUFSIZE if it's 0 or less.  One smaller than LIO_COPY_BUFSIZE_MIN, including a size of 0 or less, can't
+//    be used, so one's made with the default size instead.  Before, a buffer with a size of 0 or less was used as if
+//    it had the default size, writing past it, and local2local with a size of 1 copied nothing and said it worked.
+//    Returns the size to use and sets *mine if the copy has to make the buffer, and free it.
+//***********************************************************************
+
+static ex_off_t _lio_cp_bufsize(char *buffer, ex_off_t bufsize, int *mine)
+{
+    if (bufsize < LIO_COPY_BUFSIZE_MIN) {
+        *mine = 1;
+        return(LIO_COPY_BUFSIZE);
+    }
+    *mine = (buffer == NULL) ? 1 : 0;
+    return(bufsize);
+}
 
 typedef struct {
     FILE *sffd, *dffd;
@@ -2869,6 +3193,50 @@ typedef struct {
     int truncate;
     int which_align;    //** Also used as to control locking for lio_flush
 } lio_cp_fn_t;
+
+//***********************************************************************
+// _lio_cp_range_bad - The copies to or from an LStore file take an offset in it and a length, which is -1 for all of
+//    it.  Like pread() and pwrite(), a negative offset is EINVAL.  So is any other negative length, or a range that runs
+//    past the biggest offset there is.  Before, a negative offset on a small file stored as metadata copied from or into
+//    the memory in front of its data, like lio_get or lio_put with -o, and a negative length tried to allocate a
+//    negative size.  lio2lio has 2 offsets.  The others pass 0 for the 2nd.
+//
+//    Before it, like a read or write, a copy from an LStore handle that wasn't opened for reading, or into one that
+//    wasn't opened for writing, is EBADF.  See _lio_cant_read() and _lio_cant_write().  Before, the copies didn't look,
+//    so a read only handle could be copied into.  lio_fs_copy_file_range() checks its own, and also turns down a
+//    destination opened for appending, like copy_file_range().
+//***********************************************************************
+
+static gop_op_generic_t *_lio_cp_range_bad(lio_fd_t *fd, ex_off_t off1, ex_off_t off2, ex_off_t len)
+{
+    gop_op_status_t status;
+
+    if ((off1 >= 0) && (off2 >= 0) && (len >= -1) && ((len <= 0) || ((len <= EX_OFF_MAX - off1) && (len <= EX_OFF_MAX - off2)))) return(NULL);
+
+    log_printf(1, "ERROR: Bad copy range! fname=%s offset=" XOT " offset2=" XOT " len=" XOT "\n", fd->path, off1, off2, len);
+    _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+    return(gop_dummy(status));
+}
+
+//***********************************************************************
+// _lio_cp_dest_past_max - A copy into an LStore file can't go past the biggest a file can be, lc->max_file_size.  It's
+//    EFBIG, like a write.  With a length of -1 the copy's size isn't known yet, so it's only turned down if it starts at
+//    or past it.  lio2lio checks again in lio_cp_lio2lio_fn() once it knows the source's size, and local2lio in
+//    lio_cp_local2lio_fn() if the source is a normal file.  A pipe's size isn't known.  The range has been checked by
+//    _lio_cp_range_bad().
+//***********************************************************************
+
+static gop_op_generic_t *_lio_cp_dest_past_max(lio_fd_t *fd, ex_off_t off, ex_off_t len)
+{
+    gop_op_status_t status;
+    ex_off_t max = fd->lc->max_file_size;
+
+    if ((len == 0) || ((len == -1) ? (off < max) : (len <= max - off))) return(NULL);
+
+    log_printf(1, "ERROR: The copy goes past max_file_size! fname=%s offset=" XOT " len=" XOT " max=" XOT "\n", fd->path, off, len, max);
+    _op_set_status(status, OP_STATE_FAILURE, -EFBIG);
+    return(gop_dummy(status));
+}
 
 //***********************************************************************
 // local2local_real - Does the actual local2local copy operation
@@ -3022,11 +3390,12 @@ gop_op_status_t lio_cp_local2local_fn(void *arg, int id)
     gop_op_status_t status;
     char *buffer;
     ex_off_t bufsize;
+    int mine;
 
     buffer = op->buffer;
-    bufsize = (op->bufsize <= 0) ? LIO_COPY_BUFSIZE : op->bufsize;
+    bufsize = _lio_cp_bufsize(op->buffer, op->bufsize, &mine);
 
-    if (buffer == NULL) { //** Need to make it ourself
+    if (mine) { //** Need to make it ourself
         tbx_type_malloc(buffer, char, bufsize);
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LOCAL2LOCAL].submitted);
     }
@@ -3034,7 +3403,7 @@ gop_op_status_t lio_cp_local2local_fn(void *arg, int id)
     status = local2local_real(op, buffer, bufsize);
 
     //** Clean up
-    if (op->buffer == NULL) {
+    if (mine) {
         tbx_free(buffer);
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LOCAL2LOCAL].finished);
     }
@@ -3084,25 +3453,7 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
 
     cp_read = (op->cp_hints & LIO_COPY_DIRECT_IO_READ) ? tbx_dio_read : tbx_normal_read;
 
-    if (stream_drop(op->dlfd) != OP_STATE_SUCCESS) return(gop_failure_status);  //** We don't go through the stream buffer
-
-    //** We make our own buffer if we weren't given one or it's too small.  localbuf says we made it so it's freed at the end
-    localbuf = 0;
-    buffer = op->buffer;
-    bufsize = (op->bufsize <= 0) ? LIO_COPY_BUFSIZE-1 : op->bufsize-1;
-    if (bufsize < lfh->lc->small_files_in_metadata_max_size) {
-        bufsize = lfh->lc->small_files_in_metadata_max_size;
-        localbuf = 1;
-    }
-    if (buffer == NULL) localbuf = 1;
-    if (localbuf) { //** Need to make it ourself
-        tbx_type_malloc(buffer, char, bufsize+1);
-        TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LOCAL2LIO].submitted);
-    }
-
-    tbx_tbuf_single(&tbuf, bufsize, buffer);
-
-    //** See if we have a pipe or a normal file
+    //** See if we have a pipe or a normal file.  A normal file's length is from where it's at to its end
     len = 0;
     if (op->len == -1) {
         nfd = fileno(ffd);
@@ -3113,6 +3464,30 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
             lseek(nfd, len, SEEK_SET);
         }
     }
+
+    //** Now that a normal file's length is known it can't go past the biggest a file can be, like lio2lio.  Before, only
+    //** where it started was checked when it was -1.  See _lio_cp_dest_past_max().  A pipe's isn't known so it can.
+    if ((op->len > 0) && (op->len > lfh->lc->max_file_size - op->offset)) {
+        log_printf(1, "ERROR: The copy goes past max_file_size! fname=%s offset=" XOT " len=" XOT " max=" XOT "\n", op->dlfd->path, op->offset, op->len, lfh->lc->max_file_size);
+        _op_set_status(status, OP_STATE_FAILURE, -EFBIG);
+        return(status);  //** Nothing's been changed so the destination isn't flagged as modified
+    }
+
+    if (stream_drop(op->dlfd) != OP_STATE_SUCCESS) return(gop_failure_status);  //** We don't go through the stream buffer
+
+    //** We make our own buffer if we weren't given one or it's too small.  localbuf says we made it so it's freed at the end
+    buffer = op->buffer;
+    bufsize = _lio_cp_bufsize(op->buffer, op->bufsize, &localbuf) - 1;
+    if (bufsize < lfh->lc->small_files_in_metadata_max_size) {
+        bufsize = lfh->lc->small_files_in_metadata_max_size;
+        localbuf = 1;
+    }
+    if (localbuf) { //** Need to make it ourself
+        tbx_type_malloc(buffer, char, bufsize+1);
+        TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LOCAL2LIO].submitted);
+    }
+
+    tbx_tbuf_single(&tbuf, bufsize, buffer);
 
     //** Read the initial block to determine where the data goes metadata vs depot.  Whenever the data goes in the segment
     //** it's held there until it's written.  Otherwise a truncate could move what's there to the metadata and empty the
@@ -3230,6 +3605,11 @@ cleanup:
 gop_op_generic_t *lio_cp_local2lio_gop(FILE *sfd, lio_fd_t *dfd, ex_off_t bufsize, char *buffer, ex_off_t offset, ex_off_t len, int truncate, lio_copy_hint_t cp_hints, lio_segment_rw_hints_t *rw_hints)
 {
     lio_cp_fn_t *op;
+    gop_op_generic_t *gop;
+
+    if ((gop = _lio_cant_write(dfd)) != NULL) return(gop);  //** See _lio_cp_range_bad()
+    if ((gop = _lio_cp_range_bad(dfd, offset, 0, len)) != NULL) return(gop);
+    if ((gop = _lio_cp_dest_past_max(dfd, offset, len)) != NULL) return(gop);
 
     tbx_type_malloc_clear(op, lio_cp_fn_t, 1);
 
@@ -3287,6 +3667,7 @@ gop_op_status_t lio_cp_lio2local_fn(void *arg, int id)
     gop_op_status_t status;
     char *buffer;
     ex_off_t bufsize;
+    int mine;
     lio_file_handle_t *lfh = op->slfd->fh;
     FILE *ffd = op->dffd;
     segment_copy_write_fn_t cp_write;
@@ -3299,8 +3680,8 @@ gop_op_status_t lio_cp_lio2local_fn(void *arg, int id)
     if (_lio_segment_hold(lfh)) {   //** Data stored in the segment.  It's held there until we're done.
         apr_thread_mutex_unlock(lfh->lock);
         buffer = op->buffer;
-        bufsize = (op->bufsize <= 0) ? LIO_COPY_BUFSIZE-1 : op->bufsize-1;
-        if (buffer == NULL) { //** Need to make it ourself
+        bufsize = _lio_cp_bufsize(op->buffer, op->bufsize, &mine) - 1;
+        if (mine) { //** Need to make it ourself
             tbx_type_malloc(buffer, char, bufsize+1);
             TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LIO2LOCAL].submitted);
         }
@@ -3309,7 +3690,7 @@ gop_op_status_t lio_cp_lio2local_fn(void *arg, int id)
         lio_segment_release(op->slfd);
 
         //** Clean up
-        if (op->buffer == NULL) {
+        if (mine) {
             tbx_free(buffer);
             TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LIO2LOCAL].finished);
         }
@@ -3328,6 +3709,10 @@ gop_op_status_t lio_cp_lio2local_fn(void *arg, int id)
 gop_op_generic_t *lio_cp_lio2local_gop(lio_fd_t *sfd, FILE *dfd, ex_off_t bufsize, char *buffer, ex_off_t offset, ex_off_t len, lio_copy_hint_t cp_hints, lio_segment_rw_hints_t *rw_hints)
 {
     lio_cp_fn_t *op;
+    gop_op_generic_t *gop;
+
+    if ((gop = _lio_cant_read(sfd)) != NULL) return(gop);  //** See _lio_cp_range_bad()
+    if ((gop = _lio_cp_range_bad(sfd, offset, 0, len)) != NULL) return(gop);
 
     tbx_type_malloc_clear(op, lio_cp_fn_t, 1);
 
@@ -3384,7 +3769,7 @@ static gop_op_status_t cp_put_buffer(lio_cp_fn_t *op, char *buf, ex_off_t dend)
 
     apr_thread_mutex_lock(dfh->lock);
     dsize = ((op->truncate == 1) || (dend > dfh->data_size)) ? dend : dfh->data_size;  //** The size when we're done
-    if ((dfh->data_size != -1) && (dsize < dfh->lc->small_files_in_metadata_max_size)) {  //** It goes in the metadata
+    if ((dfh->data_size != -1) && (dsize <= dfh->lc->small_files_in_metadata_max_size)) {  //** It goes in the metadata, which holds up to the limit
         if (dsize > dfh->max_data_allocated) _metadata_grow(dfh, dsize);
         if (op->len > 0) memcpy(dfh->data + op->offset2, buf, op->len);
         if (dfh->data_size > dsize) memset(dfh->data + dsize, 0, dfh->data_size - dsize);  //** Truncated so keep what's past the end zeroed
@@ -3433,7 +3818,7 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     char *buffer, *sbuf;
     ex_off_t bufsize;
     ex_off_t dend, dsize, ssize;
-    int used, sheld;
+    int used, sheld, mine;
     const int sigsize = 10*1024;
     char sig1[sigsize], sig2[sigsize];
 
@@ -3450,6 +3835,11 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     if ((op->len == 0) && (op->truncate == 0)) {  //** Nothing to copy so leave the destination alone
         status = gop_success_status;
         goto finished;
+    }
+    if (op->len > dfh->lc->max_file_size - op->offset2) {  //** Past the biggest a file can be.  A length of -1 wasn't known until now.  See _lio_cp_dest_past_max()
+        log_printf(1, "ERROR: The copy goes past max_file_size! fname=%s offset=" XOT " len=" XOT " max=" XOT "\n", op->dlfd->path, op->offset2, op->len, dfh->lc->max_file_size);
+        _op_set_status(status, OP_STATE_FAILURE, -EFBIG);
+        return(status);  //** Nothing's been changed so the destination isn't flagged as modified
     }
     dend = op->offset2 + op->len;
     dsize = lio_size(op->dlfd);
@@ -3473,7 +3863,7 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     //** The destination's final size tells us where its data should go, so a small range copied into a big file leaves
     //** the file in the segment.  If it's small enough for the metadata the source data is read into a buffer first.  The
     //** size is just a guide since the destination can change.  cp_put_buffer works out where it goes with the lock held.
-    if ((sheld == 1) && (dsize < dfh->lc->small_files_in_metadata_max_size)) {
+    if ((sheld == 1) && (dsize <= dfh->lc->small_files_in_metadata_max_size)) {  //** The metadata holds up to the limit, like a write
         tbx_type_malloc(sbuf, char, op->len+1);
         sheld = 0;
         status = cp_seg2buffer(op, sbuf);  //** This releases the source
@@ -3517,9 +3907,9 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
     //** If the signatures don't match or the clone failed do a slow indirect copy passing through the client
     if (status.op_status == OP_STATE_FAILURE) {
         buffer = op->buffer;
-        bufsize = (op->bufsize <= 0) ? LIO_COPY_BUFSIZE-1 : op->bufsize-1;
+        bufsize = _lio_cp_bufsize(op->buffer, op->bufsize, &mine) - 1;
 
-        if (buffer == NULL) { //** Need to make it ourself
+        if (mine) { //** Need to make it ourself
             tbx_type_malloc(buffer, char, bufsize+1);
             TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LIO2LIO].submitted);
         }
@@ -3527,7 +3917,7 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
         status = gop_sync_exec_status(lio_segment_copy_gop(dfh->lc->tpc_unlimited, dfh->lc->da, op->rw_hints, sfh->seg, dfh->seg, op->offset, op->offset2, op->len, bufsize, buffer, op->truncate, dfh->lc->timeout));
 
         //** Clean up
-        if (op->buffer == NULL) {
+        if (mine) {
             tbx_free(buffer);
             TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_LIO2LIO].finished);
         }
@@ -3554,6 +3944,12 @@ finished:
 gop_op_generic_t *lio_cp_lio2lio_gop(lio_fd_t *sfd, lio_fd_t *dfd, ex_off_t bufsize, char *buffer, ex_off_t src_offset, ex_off_t dest_offset, ex_off_t len, lio_copy_hint_t cp_hints, lio_segment_rw_hints_t *rw_hints)
 {
     lio_cp_fn_t *op;
+    gop_op_generic_t *gop;
+
+    if ((gop = _lio_cant_read(sfd)) != NULL) return(gop);  //** See _lio_cp_range_bad()
+    if ((gop = _lio_cant_write(dfd)) != NULL) return(gop);
+    if ((gop = _lio_cp_range_bad(dfd, src_offset, dest_offset, len)) != NULL) return(gop);
+    if ((gop = _lio_cp_dest_past_max(dfd, dest_offset, len)) != NULL) return(gop);
 
     tbx_type_malloc_clear(op, lio_cp_fn_t, 1);
 
@@ -3592,23 +3988,141 @@ int _cp_same_file(lio_path_tuple_t *src, lio_path_tuple_t *dest)
 }
 
 //*************************************************************************
+// _cp_local_is_lio - Checks if a local file is the LIO file seen through an LStore FUSE mount.  The mount gives
+//    the file's inode as its system.inode attribute.  Copying it to itself would truncate it before it's read.
+//    The paths aren't translated when auto_translate is off or the mount isn't in the config.
+//*************************************************************************
+
+#ifndef FUSE_SUPER_MAGIC
+#define FUSE_SUPER_MAGIC 0x65735546
+#endif
+
+static int _cp_local_is_lio(const char *local_path, lio_path_tuple_t *lt)
+{
+    char rp[PATH_MAX], val[64];
+    struct statfs sfs;
+    ssize_t n;
+    int ftype;
+    ex_id_t local_ino, ino;
+
+    if (statfs(local_path, &sfs) != 0) return(0);  //** It's not there
+    if (sfs.f_type != FUSE_SUPER_MAGIC) return(0);  //** Can only be one of ours through FUSE
+    n = getxattr(local_path, "system.inode", val, sizeof(val)-1);  //** It follows links like lio_realpath() does
+    if (n <= 0) return(0);
+    val[n] = '\0';
+    if (sscanf(val, XIDT, &local_ino) != 1) return(0);
+
+    if (lio_realpath(lt->lc, lt->creds, lt->path, rp) != 0) return(0);
+    ino = 0;
+    _open_exists_inode(lt->lc, lt->creds, rp, &ftype, &ino);
+    return((ino != 0) && (ino == local_ino));
+}
+
+//*************************************************************************
+// _cp_same_dest - Checks if the copy's destination, which is there, is its source.  Opening it truncates it
+//*************************************************************************
+
+static int _cp_same_dest(lio_cp_file_t *cp)
+{
+    struct stat ss, ds;
+
+    if (cp->dest_tuple.is_lio) {
+        return((cp->src_tuple.is_lio) ? _cp_same_file(&(cp->src_tuple), &(cp->dest_tuple)) : _cp_local_is_lio(cp->src_tuple.path, &(cp->dest_tuple)));
+    } else if (cp->src_tuple.is_lio) {
+        return(_cp_local_is_lio(cp->dest_tuple.path, &(cp->src_tuple)));
+    }
+
+    //** Both local.  The same file has the same device and inode, which also catches hard links.  stat() follows symlinks
+    if (stat(cp->src_tuple.path, &ss) != 0) return(0);
+    if (stat(cp->dest_tuple.path, &ds) != 0) return(0);
+    return(((ss.st_dev == ds.st_dev) && (ss.st_ino == ds.st_ino)) ? 1 : 0);
+}
+
+//*************************************************************************
+// _cp_lio_dest_open and _cp_local_dest_open - Open the copy's destination.  A new one is made with O_EXCL so we know
+//    it's ours and can remove it if the copy fails.  If someone else makes it first it's just opened and truncated,
+//    like cp does, and left alone on a failure.  *created says which it was.  *already_exists is updated if it
+//    shows up.  One that's there is only opened if it isn't the source, and *same says if it was.  That includes one
+//    we didn't see at first, like a FUSE mount that had cached that the name wasn't there.
+//*************************************************************************
+
+static lio_fd_t *_cp_lio_dest_open(lio_cp_file_t *cp, int *already_exists, int *created, int *same)
+{
+    lio_path_tuple_t *dest = &(cp->dest_tuple);
+    lio_fd_t *fd = NULL;
+
+    *created = 0;
+    *same = 0;
+    if (*already_exists == 0) {
+        gop_sync_exec(lio_open_gop(dest->lc, dest->creds, dest->path, lio_fopen_flags("wx"), NULL, &fd, 60));
+        if (fd) {
+            *created = 1;
+            return(fd);
+        }
+        *already_exists = lio_exists(dest->lc, dest->creds, dest->path);
+        if (*already_exists == 0) return(NULL);  //** It failed for some other reason
+    }
+
+    *same = _cp_same_dest(cp);
+    if (*same) return(NULL);
+    gop_sync_exec(lio_open_gop(dest->lc, dest->creds, dest->path, lio_fopen_flags("w"), NULL, &fd, 60));
+    return(fd);
+}
+
+static FILE *_cp_local_dest_open(lio_cp_file_t *cp, int *already_exists, int *created, int *same)
+{
+    const char *path = cp->dest_tuple.path;
+    FILE *fd;
+
+    *created = 0;
+    *same = 0;
+    if (*already_exists == 0) {
+        fd = tbx_io_fopen(path, "wx");
+        if (fd) {
+            *created = 1;
+            return(fd);
+        }
+        if (errno != EEXIST) return(NULL);  //** It failed for some other reason
+        *already_exists = lio_os_local_filetype(path);
+    }
+
+    *same = _cp_same_dest(cp);
+    if (*same) return(NULL);
+    return(tbx_io_fopen(path, "w"));
+}
+
+//*************************************************************************
+// _cp_local_dest_close_failed - Closing a local destination can fail, and the copy with it.  The data's written
+//    straight to the descriptor, so the close is where a write error the file system put off shows up, like on NFS.
+//    Before, it was ignored, so the copy said it worked and a destination we made with part of the data was kept.
+//    Like cp, it's an error.
+//*************************************************************************
+
+static void _cp_local_dest_close_failed(lio_cp_file_t *cp)
+{
+    info_printf(lio_ifd, 0, "ERROR: Failed closing destination file!  path=%s errno=%d\n", cp->dest_tuple.path, errno);
+    log_printf(0, "ERROR: Failed closing destination file!  path=%s errno=%d\n", cp->dest_tuple.path, errno);
+}
+
+//*************************************************************************
 // lio_file_copy_op - Actual cp function.  Copies a regex to a dest *dir*
 //*************************************************************************
 
 gop_op_status_t lio_file_copy_op(void *arg, int id)
 {
     lio_cp_file_t *cp = (lio_cp_file_t *)arg;
-    char rp_src[PATH_MAX], rp_dest[PATH_MAX];
     gop_op_status_t status, close_status;
     FILE *sffd, *dffd;
     lio_fd_t *slfd, *dlfd;
-    int already_exists, ftype, flag, same;
+    int already_exists, created, ftype, flag, same;
     char *buffer;
     struct stat stat_link, stat_object;
 
     //** The destination's only opened once the source is.  Opening it truncates it, so if the source can't be opened
     //** an existing destination is left alone.
     buffer = NULL;
+    created = 0;  //** Only a destination we made is removed if the copy fails
+    same = 0;
     sffd = dffd = NULL;
     slfd = dlfd = NULL;
 
@@ -3617,7 +4131,7 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         return(gop_failure_status);
     }
 
-    already_exists = 0;  //** Let's us know if we remove the destination in case of a failure.
+    already_exists = 0;  //** The destination's type if it's already there
 
     if (cp->src_tuple.is_lio == 0) {  //** Source is a local file and dest is lio (or local if enabled)
         ftype = lio_os_local_filetype(cp->src_tuple.path);
@@ -3627,9 +4141,13 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         if (cp->dest_tuple.is_lio == 1) {
             info_printf(lio_ifd, 0, "copy %s %s@%s:%s\n", cp->src_tuple.path, an_cred_get_id(cp->dest_tuple.creds, NULL), cp->dest_tuple.lc->obj_name, cp->dest_tuple.path);
             already_exists = lio_exists(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path); //** Track if the file was already there for cleanup
-            if (sffd) gop_sync_exec(lio_open_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, lio_fopen_flags("w"), NULL, &dlfd, 60));
 
-            if ((sffd == NULL) || (dlfd == NULL)) { //** Got an error
+            if (sffd) dlfd = _cp_lio_dest_open(cp, &already_exists, &created, &same);  //** This checks it's not the source
+
+            if (same) {  //** Src/dest are the same
+                info_printf(lio_ifd, 0, "ERROR: Source and destination are the same! src=%s dest=%s\n", cp->src_tuple.path, cp->dest_tuple.path);
+                status = gop_failure_status;
+            } else if ((sffd == NULL) || (dlfd == NULL)) { //** Got an error
                 if (sffd == NULL) {
                     info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
                 } else {
@@ -3657,12 +4175,7 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
             ftype = os_local_filetype_stat(cp->src_tuple.path, &stat_link, &stat_object);
             already_exists = lio_os_local_filetype(cp->dest_tuple.path); //** Track if the file was already there for cleanup
 
-            //** Check if the src and dest are the same if so kick out.  This has to be done before opening the dest since that truncates it
-            if (realpath(cp->src_tuple.path, rp_src) == NULL) rp_src[0] = '\0';
-            if (realpath(cp->dest_tuple.path, rp_dest) == NULL) rp_dest[0] = '\0';
-            same = (strcmp(rp_src, rp_dest) == 0) ? 1 : 0;
-
-            dffd = ((same) || (sffd == NULL)) ? NULL : tbx_io_fopen(cp->dest_tuple.path, "w");
+            dffd = (sffd) ? _cp_local_dest_open(cp, &already_exists, &created, &same) : NULL;  //** This checks it's not the source
             if ((dffd) && (cp->cp_hints & LIO_COPY_DIRECT_IO_WRITE)) tbx_dio_init(dffd);
 
             if (same) {  //** Src/dest are the same
@@ -3680,7 +4193,10 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
                 TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_FILE_COPY].submitted);
                 status = gop_sync_exec_status(lio_cp_local2local_gop(sffd, dffd, cp->bufsize, buffer, 0, 0, -1, 1, cp->cp_hints, cp->rw_hints, 0));
             }
-            if (dffd != NULL) { tbx_io_fclose(dffd); }
+            if ((dffd != NULL) && (tbx_io_fclose(dffd) != 0)) {  //** See _cp_local_dest_close_failed()
+                _cp_local_dest_close_failed(cp);
+                status = gop_failure_status;
+            }
             if (sffd != NULL) { tbx_io_fclose(sffd); }
 
             if (status.op_status == OP_STATE_SUCCESS) {
@@ -3700,10 +4216,14 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         ftype = lio_exists(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path); //** Get the source's type
 
         gop_sync_exec(lio_open_gop(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path, lio_fopen_flags("r"), NULL, &slfd, 60));
-        dffd = (slfd) ? tbx_io_fopen(cp->dest_tuple.path, "w") : NULL;
+
+        dffd = (slfd) ? _cp_local_dest_open(cp, &already_exists, &created, &same) : NULL;  //** This checks it's not the source
         if ((dffd) && (cp->cp_hints & LIO_COPY_DIRECT_IO_WRITE)) tbx_dio_init(dffd);
 
-        if ((dffd == NULL) || (slfd == NULL)) { //** Got an error
+        if (same) {  //** Src/dest are the same
+            info_printf(lio_ifd, 0, "ERROR: Source and destination are the same! src=%s dest=%s\n", cp->src_tuple.path, cp->dest_tuple.path);
+            status = gop_failure_status;
+        } else if ((dffd == NULL) || (slfd == NULL)) { //** Got an error
             if (slfd == NULL) {
                 info_printf(lio_ifd, 0, "ERROR: Failed opening source file!  path=%s\n", cp->src_tuple.path);
             } else {
@@ -3716,7 +4236,10 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
             status = gop_sync_exec_status(lio_cp_lio2local_gop(slfd, dffd, cp->bufsize, buffer, 0, -1, cp->cp_hints, cp->rw_hints));
         }
         if (slfd != NULL) gop_sync_exec(lio_close_gop(slfd));
-        if (dffd != NULL) { tbx_io_fclose(dffd); }
+        if ((dffd != NULL) && (tbx_io_fclose(dffd) != 0)) {  //** See _cp_local_dest_close_failed()
+            _cp_local_dest_close_failed(cp);
+            status = gop_failure_status;
+        }
         if (status.op_status == OP_STATE_SUCCESS) {
             if ((ftype & OS_OBJECT_EXEC_FLAG) != (already_exists & OS_OBJECT_EXEC_FLAG)) { //** Need to either set or unset the exec flag
                 already_exists = os_local_filetype_stat(cp->dest_tuple.path, &stat_link, &stat_object);
@@ -3737,9 +4260,7 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         already_exists = lio_exists(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path); //** Track if the file was already there for cleanup
         gop_sync_exec(lio_open_gop(cp->src_tuple.lc, cp->src_tuple.creds, cp->src_tuple.path, LIO_READ_MODE, NULL, &slfd, 60));
 
-        //** Check if the src and dest are the same if so kick out.  This has to be done before opening the dest since that truncates it
-        same = ((slfd) && (already_exists)) ? _cp_same_file(&(cp->src_tuple), &(cp->dest_tuple)) : 0;
-        if ((slfd) && (!same)) gop_sync_exec(lio_open_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, lio_fopen_flags("w"), NULL, &dlfd, 60));
+        if (slfd) dlfd = _cp_lio_dest_open(cp, &already_exists, &created, &same);  //** This checks it's not the source
 
         if (same) {  //** Src/dest are the same
             info_printf(lio_ifd, 0, "ERROR: Source and destination are the same! src=%s dest=%s\n", cp->src_tuple.path, cp->dest_tuple.path);
@@ -3774,9 +4295,13 @@ gop_op_status_t lio_file_copy_op(void *arg, int id)
         TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LIO_FILE_COPY].finished);
     }
 
-    if ((status.op_status != OP_STATE_SUCCESS) && (already_exists == 0) && (cp->dest_tuple.is_lio != 0)) { //** Copy failed so remove the destination if needed
+    if ((status.op_status != OP_STATE_SUCCESS) && (created)) { //** Copy failed so remove the destination we made
         log_printf(5, "Failed with copy. Removing destination: %s\n", cp->dest_tuple.path);
-        gop_sync_exec(lio_remove_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, NULL, 0));
+        if (cp->dest_tuple.is_lio) {
+            gop_sync_exec(lio_remove_gop(cp->dest_tuple.lc, cp->dest_tuple.creds, cp->dest_tuple.path, NULL, 0));
+        } else {
+            unlink(cp->dest_tuple.path);
+        }
     }
 
     return(status);
@@ -3804,10 +4329,11 @@ int lio_cp_create_dir(tbx_list_t *table, lio_path_tuple_t tuple)
                 skip_insert = 0;
                 if (tuple.is_lio == 0) { //** Local dir
                     err = mkdir(dname, S_IRWXU|S_IRGRP|S_IXGRP|S_IROTH|S_IXOTH);
-                    if (err != 0) { //** Check if it was already created by someone else
-                        err = stat(dname, &s);
+                    if (err != 0) { //** Check if it was already created by someone else.  A file there isn't a directory
+                        err = ((stat(dname, &s) == 0) && (S_ISDIR(s.st_mode))) ? 0 : -1;
                     }
                     err = (err == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;
+                    if (err != OP_STATE_SUCCESS) skip_insert = 1;  //** It's not there so don't add it to the list, like below
                 } else {
                     err = gop_sync_exec(lio_create_gop(tuple.lc, tuple.creds, dname, OS_OBJECT_DIR_FLAG, NULL, NULL, NULL, NULL, NULL, 0));
                     if (err != OP_STATE_SUCCESS) {  //** See if it was created by someone else
@@ -3826,6 +4352,20 @@ int lio_cp_create_dir(tbx_list_t *table, lio_path_tuple_t tuple)
     }
 
     return(error_code);
+}
+
+//*************************************************************************
+// _cp_dir_made - Returns 1 if the directory lio_cp_create_dir() was asked for is there.  It's in the table if it was
+//    made or found.  A path that's just "/" never goes in the table, so then it's looked up.
+//*************************************************************************
+
+static int _cp_dir_made(tbx_list_t *table, lio_path_tuple_t *t)
+{
+    struct stat s;
+
+    if (tbx_list_search(table, t->path) != NULL) return(1);
+    if (t->is_lio) return((lio_exists(t->lc, t->creds, t->path) & OS_OBJECT_DIR_FLAG) ? 1 : 0);
+    return(((stat(t->path, &s) == 0) && (S_ISDIR(s.st_mode))) ? 1 : 0);
 }
 
 //*************************************************************************
@@ -3859,13 +4399,20 @@ gop_op_status_t lio_path_copy_op(void *arg, int id)
     tbx_type_malloc_clear(cplist, lio_cp_file_t, cp->max_spawn);
     dir_table = tbx_list_create(0, &tbx_list_string_compare, tbx_list_string_dup, tbx_list_simple_free, NULL);
 
+    q = gop_opque_new();
+    nerr = 0;
+
+    //** A directory that can't be made is an error.  The files in it fail on their own, but an empty one would be skipped
+    //** without a word.  It's judged by whether the directory itself is there, not by its parents.
     if (cp->force_dest_create) {
         create_tuple = cp->dest_tuple;
         lio_cp_create_dir(dir_table, create_tuple);
+        if (!_cp_dir_made(dir_table, &create_tuple)) {
+            info_printf(lio_ifd, 0, "ERROR: Failed creating the directory %s\n", cp->dest_tuple.path);
+            nerr++;
+        }
     }
 
-    q = gop_opque_new();
-    nerr = 0;
     slot = 0;
     count = 0;
     while ((ftype = lio_unified_next_object(it, &fname, &prefix_len)) > 0) {
@@ -3877,6 +4424,10 @@ gop_op_status_t lio_path_copy_op(void *arg, int id)
                 create_tuple = cp->dest_tuple;
                 create_tuple.path = dname;
                 lio_cp_create_dir(dir_table, create_tuple);
+                if (!_cp_dir_made(dir_table, &create_tuple)) {  //** See above
+                    info_printf(lio_ifd, 0, "ERROR: Failed creating the directory %s\n", dname);
+                    nerr++;
+                }
             }
 
             tbx_free(fname);  //** Clean up
@@ -3986,12 +4537,20 @@ ex_off_t lio_seek(lio_fd_t *fd, ex_off_t offset, int whence)
         break;
     case (SEEK_CUR) :  //** The position is read and moved with the lock held so a move made in between isn't lost
         segment_lock(fd->fh->seg);
+        if ((fd->curr_offset > 0) && (offset > EX_OFF_MAX - fd->curr_offset)) {  //** See below
+            segment_unlock(fd->fh->seg);
+            return(-ERANGE);
+        }
         moveto = offset + fd->curr_offset;
         if (moveto >= 0) fd->curr_offset = moveto;
         segment_unlock(fd->fh->seg);
         return((moveto < 0) ? -ERANGE : moveto);
     case (SEEK_END) :  //** Small files are kept in the metadata so the segment can be empty.  lio_size() handles that
-        moveto = lio_size(fd) + offset;
+        moveto = lio_size(fd);
+        //** Past the biggest offset is out of range too.  It's checked before adding since the sum wrapped, which C
+        //** doesn't define.  It only came back negative, and out of range, by luck.
+        if ((moveto > 0) && (offset > EX_OFF_MAX - moveto)) return(-ERANGE);
+        moveto += offset;
         break;
     default :
         return(-EINVAL);
@@ -4134,6 +4693,13 @@ gop_op_generic_t *lio_flush_full_gop(lio_fd_t *fd, ex_off_t lo, ex_off_t hi, int
 
 gop_op_generic_t *lio_flush_gop(lio_fd_t *fd, ex_off_t lo, ex_off_t hi)
 {
+    gop_op_status_t status;
+
+    if (fd->fh->is_special) {  //** A FIFO or socket has nothing to write out.  fsync() fails it with EINVAL.  Closing one uses lio_flush_full_gop() and is fine
+        _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+        return(gop_dummy(status));
+    }
+
     return(lio_flush_full_gop(fd, lo, hi, 1));
 }
 
@@ -4234,6 +4800,23 @@ gop_op_generic_t *lio_truncate_full_gop(lio_fd_t *fd, ex_off_t newsize, int do_l
 
 gop_op_generic_t *lio_truncate_gop(lio_fd_t *fd, ex_off_t newsize)
 {
+    gop_op_status_t status;
+
+    if (fd->fh->is_special) {  //** A FIFO or socket has no size.  ftruncate() fails it with EINVAL.  Opening one with O_TRUNC uses lio_truncate_full_gop() and is fine
+        _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+        return(gop_dummy(status));
+    }
+
+    //** Growing a file past the biggest it can be, lc->max_file_size, is EFBIG.  Like ftruncate() only growing is checked,
+    //** so a file that's already bigger, from a client with a bigger limit or before it was lowered, can still be cut
+    //** down.  It's checked here and not in lio_truncate_full_gop() since close and open with O_TRUNC call that with the
+    //** fh lock held, which lio_size() takes, and they never grow the file.  Close truncates to the size the file is.
+    if ((newsize > fd->lc->max_file_size) && (newsize > lio_size(fd))) {
+        log_printf(1, "ERROR: Past max_file_size! fname=%s size=" XOT " max=" XOT "\n", fd->path, newsize, fd->lc->max_file_size);
+        _op_set_status(status, OP_STATE_FAILURE, -EFBIG);
+        return(gop_dummy(status));
+    }
+
     return(lio_truncate_full_gop(fd, newsize, 1));
 }
 

@@ -2904,6 +2904,7 @@ int lio_fs_write_ex(lio_fs_t *fs, lio_fd_t *fd, int n_ex_iov, ex_tbx_iovec_t *ex
 int lio_fs_flush(lio_fs_t *fs, lio_fd_t *fd)
 {
     int err;
+    gop_op_status_t status;
     apr_time_t now;
     double dt;
 
@@ -2919,7 +2920,8 @@ int lio_fs_flush(lio_fs_t *fs, lio_fd_t *fd)
     tbx_monitor_obj_reference(&mo, &(fd->fh->mo));
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FLUSH].submitted);
-    err = gop_sync_exec(lio_flush_gop(fd, 0, -1));
+    status = gop_sync_exec_status(lio_flush_gop(fd, 0, -1));
+    err = status.op_status;
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FLUSH].finished);
     segment_lock(fd->fh->seg);
     fd->tally_dt[2] += (apr_time_now() - now);
@@ -2927,8 +2929,12 @@ int lio_fs_flush(lio_fs_t *fs, lio_fd_t *fd)
     segment_unlock(fd->fh->seg);
 
     if (err != OP_STATE_SUCCESS) {
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EIO");
         TBX_STATS_INC(fs->stats.op[FS_SLOT_FLUSH].errors);
+        if (status.error_code == -EINVAL) {  //** A FIFO or socket, like fsync()
+            FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EINVAL");
+            return(-EINVAL);
+        }
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EIO");
         return(-EIO);
     }
 
@@ -2964,11 +2970,34 @@ ex_off_t lio_fs_copy_file_range(lio_fs_t *fs, lio_fd_t *fd_in, off_t offset_in, 
 
     log_printf(2, "START copy_file_range src=%s dest=%s\n", fd_in->path, fd_out->path);
 
+    //** Like copy_file_range() the source has to be open for reading and the destination for writing, but not
+    //** appending, or it's EBADF.  That comes before the offsets, like Linux.  Before, the copy was done anyway, so a
+    //** handle opened read only could be written.  FUSE never sends these since the kernel checks first.
+    if (((fd_in->mode & LIO_READ_MODE) == 0) || ((fd_out->mode & LIO_WRITE_MODE) == 0) || (fd_out->mode & LIO_APPEND_MODE)) {
+        log_printf(1, "ERROR: Bad handle mode! src=%s mode=%d dest=%s mode=%d\n", fd_in->path, fd_in->mode, fd_out->path, fd_out->mode);
+        return(-EBADF);
+    }
+
+    //** Like copy_file_range() a negative offset is EINVAL, even with nothing to copy.  The copy fails it and that came
+    //** back as EIO.  Before that, a small file's copy read or wrote the memory in front of its data.
+    if ((offset_in < 0) || (offset_out < 0)) {
+        log_printf(1, "ERROR: Negative offset! src=%s dest=%s offset_in=" OT " offset_out=" OT "\n", fd_in->path, fd_out->path, offset_in, offset_out);
+        return(-EINVAL);
+    }
+
     //** Only what's in the source can be copied.  Like copy_file_range() we return how much that was, so it comes up
     //** short at the end of the source and is 0 past it, which tells the caller it's done.
     ssize = lio_size(fd_in);
     nbytes = (offset_in < ssize) ? ssize - offset_in : 0;
     if (size < (size_t)nbytes) nbytes = size;
+
+    //** Like a write, it's EFBIG if the destination starts at or past the biggest a file can be, even with nothing to
+    //** copy, and it's cut short if it crosses it.  Otherwise the copy fails it and that's EIO.
+    if (offset_out >= fd_out->lc->max_file_size) {
+        log_printf(1, "ERROR: Past max_file_size! dest=%s offset_out=" OT "\n", fd_out->path, offset_out);
+        return(-EFBIG);
+    }
+    if (nbytes > fd_out->lc->max_file_size - offset_out) nbytes = fd_out->lc->max_file_size - offset_out;
     if (nbytes == 0) return(0);
 
     FS_MON_OBJ_CREATE_IRATE(size, "FS_COPY_FILE_RANGE: fin=%s fout=%s off_in=" OT " off_out=" OT " size=" ST, fd_in->fh->fname, fd_out->fh->fname, offset_in, offset_out, size);
@@ -3380,10 +3409,12 @@ int lio_fs_truncate(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, o
     }
 
     result = 0;
-    if (gop_sync_exec(lio_truncate_gop(fd, new_size)) != OP_STATE_SUCCESS) {
+    status = gop_sync_exec_status(lio_truncate_gop(fd, new_size));
+    if (status.op_status != OP_STATE_SUCCESS) {
         log_printf(0, "Failed truncating file!  path=%s\n", fname);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
-        result = -EIO;
+        //** EINVAL is a FIFO or socket and EFBIG past the biggest a file can be, like truncate()
+        result = ((status.error_code == -EINVAL) || (status.error_code == -EFBIG)) ? status.error_code : -EIO;
     }
 
     if (gop_sync_exec(lio_close_gop(fd)) != OP_STATE_SUCCESS) {
@@ -3403,7 +3434,7 @@ int lio_fs_truncate(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, o
 
 int lio_fs_ftruncate(lio_fs_t *fs, lio_fd_t *fd, off_t new_size)
 {
-    int err;
+    gop_op_status_t status;
 
     if (fd == NULL) {
         log_printf(0, "ERROR: Got a null FS fd handle\n");
@@ -3420,17 +3451,20 @@ int lio_fs_ftruncate(lio_fs_t *fs, lio_fd_t *fd, off_t new_size)
 
     if (fd->mode & LIO_WRITE_MODE) {
         TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].submitted);
-        err = gop_sync_exec(lio_truncate_gop(fd, new_size));
+        status = gop_sync_exec_status(lio_truncate_gop(fd, new_size));
         TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].finished);
         FS_MON_OBJ_DESTROY();
-        if (err != OP_STATE_SUCCESS) TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
+        if (status.op_status == OP_STATE_SUCCESS) return(0);
 
-        return((err == OP_STATE_SUCCESS) ? 0 : -EIO);
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
+        //** EINVAL is a FIFO or socket and EFBIG past the biggest a file can be, like ftruncate()
+        return(((status.error_code == -EINVAL) || (status.error_code == -EFBIG)) ? status.error_code : -EIO);
     }
 
+    //** Not open for writing.  ftruncate() fails that with EINVAL, not a permission error
     TBX_STATS_INC(fs->stats.op[FS_SLOT_TRUNCATE].errors);
-    FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
-    return(-EACCES);
+    FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EINVAL");
+    return(-EINVAL);
 }
 
 
