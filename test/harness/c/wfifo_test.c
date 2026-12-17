@@ -2,6 +2,8 @@
 //** with ESPIPE, and a rename while a reader waits for a writer in this process.  usage: wfifo_test PATH [LOCAL_FILE]
 //** The wrapper doesn't wrap mkfifo() so the FIFO's made with open(O_CREAT) and S_IFIFO in the mode, which the wrapper
 //** passes to LStore
+//** A FIFO has no size and nothing to write out, so ftruncate(), fsync() and fdatasync() fail with EINVAL, like Linux, and
+//** syncfs() works.  ftruncate() used to say it worked, and the syncs failed with EBADF since the wrapper didn't wrap them.
 //** With LOCAL_FILE it also writes through a 2nd handle after the 1st is closed and a local file opened.  With the work
 //** queue on (lfs/n_merge) a FIFO's I/O went through the 1st handle's local end, which a reader had opened read only.
 //** Once it was closed the number could be reused, so the write landed in LOCAL_FILE.
@@ -97,6 +99,22 @@ int main(int argc, char **argv)
     l = -2; e = 0;
     if (fp) { errno = 0; l = ftell(fp); e = errno; fclose(fp); }
     check("ftell() on a stream is ESPIPE", fp && (l == -1) && (e == ESPIPE), "fopen=%d ftell=%ld errno=%d", fp ? 1 : 0, l, e);
+
+    w = open(p, O_RDWR|O_TRUNC);   //** O_TRUNC is ignored
+    check("O_RDWR|O_TRUNC opens it", w >= 0, "fd=%d errno=%d", w, errno);
+    if (w >= 0) {
+        errno = 0; m = ftruncate(w, 0); e = errno;
+        check("   ftruncate() is EINVAL", (m == -1) && (e == EINVAL), "returned %d errno=%d", m, e);
+        errno = 0; m = fsync(w); e = errno;
+        check("   fsync() is EINVAL", (m == -1) && (e == EINVAL), "returned %d errno=%d", m, e);
+        errno = 0; m = fdatasync(w); e = errno;
+        check("   fdatasync() is EINVAL", (m == -1) && (e == EINVAL), "returned %d errno=%d", m, e);
+        errno = 0; m = syncfs(w); e = errno;
+        check("   syncfs() works", m == 0, "returned %d errno=%d", m, e);
+        n = write(w, "hello", 5); memset(b, 0, sizeof(b)); m = read(w, b, 5);
+        check("   the data still gets through", (n == 5) && (m == 5) && !memcmp(b, "hello", 5), "write=%d read=%d got=%.5s", n, m, b);
+        close(w);
+    }
 
     rfd_t = -1; pthread_create(&th, NULL, reader, (void *)p);
     usleep(500000);  //** So the reader's waiting for a writer

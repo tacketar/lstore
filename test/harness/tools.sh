@@ -97,6 +97,10 @@ lio_mkdir -ex {W}/empty {X}
 lio_touch -ex {W}/no_such {X}
 lio_touch -ex {W}/empty {X}
 lio_mv -
+lio_rw_test -aio -params {W}/no_such
+lio_rw_test -aio -params {W}/empty
+lio_rw_test -wq -params {W}
+lio_rw_test -aio -params
 TOOLS
 
 #** None of them should have made it, but if one did, don't leave it behind

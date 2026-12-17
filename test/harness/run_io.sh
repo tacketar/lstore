@@ -3,17 +3,22 @@
 #** Needs a server.
 #** usage: run_io.sh [section ...]      Default: all of them, in this order
 #**   symlinks  sym_test in both areas with five setups, sym_test lock with lock modes 1 and 2, psym.sh
-#**   race      race_test: closes racing the write queue, truncate hangs, reads past the end, failed writes and appends,
+#**   race      race_test: closes racing the write queue, truncate hangs, reads past the end (lio_read_ex() stops there
+#**             like pread(), and reads that lost a race with a truncate), failed writes and appends,
 #**             the stream buffer on and off, flushes, the write queue with read only handles, after the handle that
 #**             started it closes, with I/O from the middle of longer buffers and how many files it works on at once
 #**             (wq_n), copies of small files racing tier changes, segment copies with nothing to copy, seeking from the
 #**             end, SEEK_CUR from many threads and the position after a truncate, the position with reads and writes
-#**             at an offset and threads sharing a handle, negative sizes, file copies whose source can't be
-#**             opened, local copies that fail, copies without a buffer, the exec bits a copy to a local file gets,
+#**             at an offset and threads sharing a handle, negative sizes, bad iovec lists for lio_readv() and
+#**             lio_writev(), reads and writes at a negative offset or ending past the biggest offset, the biggest a file
+#**             can be (max_file_size) with writes, truncates and copies past it, file copies whose source can't be
+#**             opened, local copies that fail, copy ranges with a negative offset or length, copies without a buffer, the exec bits a copy to a local file gets,
 #**             files made with the exec flag, segment tool changes, truncates that can't empty the segment, the size and
-#**             data attrs while a small file's data moves to the segment, negative truncates, 0 byte writes, opening a
-#**             file that isn't there without the create flag, lio_open_flags() with O_RDONLY, I/O over 2G in one call,
-#**             transfer buffers past 2G and the bytes their copies skip, the position of a FIFO, FIFO reads, writes and
+#**             data attrs while a small file's data moves to the segment, writes, truncates and copies moving a small
+#**             file's data between the tiers at once, negative truncates, 0 byte writes, opening a
+#**             file that isn't there without the create flag, lio_open_flags() with O_RDONLY, threads opening the same
+#**             missing file with O_CREAT at once, I/O over 2G in one call,
+#**             transfer buffers past 2G and the bytes their copies skip, tbx_tbuf_memset(), the position of a FIFO, FIFO reads, writes and
 #**             opens that fail, a FIFO's 2 ends opened by 2 threads, aborting a flock, FIFOs opened with O_NONBLOCK, a
 #**             FIFO renamed or removed through lio_fs while its reader waits, FIFO reads, writes and seeks with an offset
 #**             through lio_fs, O_CREAT on a file that's there checking its own ACL and links checking where they lead,
@@ -21,7 +26,7 @@
 #**             a path ACL file that doesn't load, lio_shutdown() with writes still queued or dirty data in a file left
 #**             open
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
-#**   open      open_test: opening with truncate while it's open or not, failed I/O; cpself.sh in both areas; tools.sh
+#**   open      open_test: opening with truncate while it's open or not, failed I/O; cpself.sh in both areas (also through FUSE, failed copies, and directories that can't be made); tools.sh
 #**             (the LIO tools with no paths or bad input)
 #**   wrapper   posix_test, wrap_test and wfifo_test through the LD_PRELOAD wrapper, posix_test position and wfifo_test
 #**             also with the work queue
@@ -63,7 +68,8 @@ race() {
     echo "=== closes racing the write queue"; for d in 0 100 1000 5000 20000; do h $F wqclose $d; h $ON $F wqclose $d; done
     echo "=== truncate hangs"; for i in 1 2 3 4; do h $F trunc 8; done; h $ON $F trunc 8; h $E trunc 8
     for n in 16 64; do h $F starve $n; h $ON $F starve $n; done; h $F copystress 20; h $ON $F copystress 20
-    echo "=== reads past the end"; h $F pastend; h $E pastend; h $F truncz 8; h $F copyfail; h $ON $F fail
+    echo "=== reads past the end, lio_read_ex() stopping there like pread(), reads that lost a race with a truncate"; h $F pastend; h $E pastend; r $F rexeof; r $E rexeof; r $ON $F rexeof
+    r $F pastseg; r $ON $F pastseg; r $E pastseg; r $ON $E pastseg; h $F truncz 8; h $F copyfail; h $ON $F fail
     echo "=== appends that fail"; h $F appfail; h $ON $F appfail; h $ON $E appfail; for n in 4 8; do h $F apptrunc $n; done
     echo "=== failed writes: encrypted, cache-direct"; r $ON $E fail; r $ON $DIRECT $F fail
     echo "=== stream buffer on"; r $ON $F paths; r $ON $F stress 30; r $ON $F stream 10; r $ON $F truncread 15
@@ -78,16 +84,23 @@ race() {
     echo "=== segment copies with nothing to copy"; r $F copyempty; r $E copyempty
     echo "=== seeking from the end"; r $F seekend; r $E seekend; r $ON $F seekend
     echo "=== SEEK_CUR from many threads, the position after a truncate"; r $F seekcur; r $E seekcur; r $ON $F seekcur
-    echo "=== the position with reads and writes at an offset, threads sharing a handle, negative sizes"; r $F fdpos; r $E fdpos; r $ON $F fdpos
-    echo "=== file copies whose source can't be opened, local copies that fail"; r $F cpsrc; r $E cpsrc; r $F l2lerr
+    echo "=== the position with reads and writes at an offset, threads sharing a handle, negative sizes, bad iovec lists and offsets"; r $F fdpos; r $E fdpos; r $ON $F fdpos; r $F iovbad; r $E iovbad
+    echo "=== the biggest a file can be (max_file_size): the default, a bad value, the cap, then writes, truncates and copies past it"
+    MX="--ini-hint-add lio/max_file_size=100000"   #** Small enough that the file's data stays in the metadata
+    r $F maxsize; r --ini-hint-add lio/max_file_size=-5 $F maxsize; r --ini-hint-add lio/max_file_size=9000000000000000000 $F maxsize -1
+    r $MX $F maxsize 100000; r $MX $E maxsize 100000; r $MX $ON $F maxsize 100000
+    echo "=== file copies whose source can't be opened, local copies that fail, copy ranges with a negative offset or length"
+    r $F cpsrc; r $E cpsrc; r $F l2lerr; r $F cpbad; r $E cpbad
     echo "=== copies without a buffer, the exec bits a copy to a local file gets, files made with the exec flag"
     r $F cpleak; r $E cpleak; r $F cpexec; r $E cpexec; r $F mkexec; r $E mkexec
     echo "=== truncates that can't empty the segment"; r $F tiertrunc; r $E tiertrunc; r $ON $F tiertrunc
     echo "=== the size and data attrs while a small file's data moves to the segment"; r $F tierattrs; r $E tierattrs
+    echo "=== writes, truncates and copies moving a small file's data between the tiers at once"; r $F tierflip 20; r $E tierflip 15
     echo "=== negative truncates, 0 byte writes, opening a file that isn't there without the create flag, lio_open_flags() with O_RDONLY"
     r $F negtrunc; r $E negtrunc; r $F zerowrite; r $E zerowrite; r $ON $F zerowrite; r $F openflags; r $E openflags
-    echo "=== I/O over 2G in one call, transfer buffers past 2G and the bytes their copies skip, segment tool changes"
-    r $F bigio; r $E bigio; r $F tbufbig; r $F tbufskip; r $F segtool
+    echo "=== threads opening the same missing file with O_CREAT at once"; r $F creatrace; r $E creatrace
+    echo "=== I/O over 2G in one call, transfer buffers past 2G, the bytes their copies skip and tbx_tbuf_memset(), segment tool changes"
+    r $F bigio; r $E bigio; r $F tbufbig; r $F tbufskip; r $F tbufset; r $F segtool
     echo "=== the position of a FIFO, FIFO reads, writes and opens that fail"; r $SP $F fifopos; r $SP $F fifoerr; r $SP $F fifoopen; r $SP $F fifobad
     echo "=== a FIFO's 2 ends opened by 2 threads, also with 1 open/close lock for every file, and aborting a flock"
     r $SP $F fifothread; r $SP --ini-hint-replace lio/open_close_lock_size=1 $F fifothread; r $F flockabort
@@ -99,7 +112,7 @@ race() {
     ht_lio lio_rm $F $F.2 $F.nosrc $F.nodst $F.fifo $F.fifo2 $E $E.2 $E.nosrc $E.nodst > /dev/null 2>&1
     ht_lio lio_rm -rd 5 $F.acl $F.aclr $F.bl $F.aclbad > /dev/null 2>&1
     ht_lio lio_rm $F.dupseg > /dev/null 2>&1
-    rm -f "$HT_WORK"/cpsrc_*.dat "$HT_WORK"/l2l_*.dat "$HT_WORK"/cpleak_*.dat "$HT_WORK"/cpexec_*.dat "$HT_WORK"/lfs_special.* "$HT_WORK"/openacl_*.acl "$HT_WORK"/openacl_*.ini "$HT_WORK"/aclbad_*.acl "$HT_WORK"/aclbad_*.ini
+    rm -f "$HT_WORK"/cpsrc_*.dat "$HT_WORK"/cpbad_*.dat "$HT_WORK"/maxsize_*.dat "$HT_WORK"/tierflip_*.dat "$HT_WORK"/l2l_*.dat "$HT_WORK"/cpleak_*.dat "$HT_WORK"/cpexec_*.dat "$HT_WORK"/lfs_special.* "$HT_WORK"/openacl_*.acl "$HT_WORK"/openacl_*.ini "$HT_WORK"/aclbad_*.acl "$HT_WORK"/aclbad_*.ini
 }
 append() {
     A=@:$HT_NORMAL/append_test_$HT_TAG.dat; AE=@:$HT_ENCRYPTED/append_test_$HT_TAG.dat
@@ -117,12 +130,12 @@ open() {
         "$H/open_test.sh" $x $m | grep -aE 'rc=|WRONG|RESULT|Sanitizer' | tr '\n' '|'; echo
     done; done
     ht_lio lio_rm $OT $OE > /dev/null 2>&1
-    echo "=== lio_cp onto itself"; "$H/cpself.sh" normal; "$H/cpself.sh" encrypted
+    echo "=== lio_cp onto itself, also through FUSE, copies that fail part way, and directories that can't be made"; "$H/cpself.sh" normal; "$H/cpself.sh" encrypted
     echo "=== the LIO tools with no paths, only options, an option missing its value, or bad input"; "$H/tools.sh"
 }
 wrapper() {
     echo "=== wrapper"
-    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges position; do
+    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges creatrace position; do
         WRAP_HINT="$x" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|'; echo
     done; done; done
     #** The work queue takes threads sharing a descriptor through another path
@@ -142,7 +155,7 @@ fuse() {
     echo "=== FUSE"
     for api in low high; do
         "$H/fuse.sh" start $api io > /dev/null || { echo "$api: mount failed"; continue; }
-        for m in trunc append readonly seekend edges position; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
+        for m in trunc append readonly seekend edges creatrace position; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
         rm -f "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat"; "$H/fuse.sh" stop io | grep -v unmounted
     done
 }

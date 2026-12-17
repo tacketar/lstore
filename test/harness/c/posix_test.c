@@ -120,13 +120,47 @@ static void edges()
     ERRNO("   writev() on O_RDONLY is EBADF", writev(fd, v, 1), EBADF);
     ERRNO("   pwritev() on O_RDONLY is EBADF", pwritev(fd, v, 1, 0), EBADF);
     ERRNO("   write() of 0 bytes on O_RDONLY is EBADF", write(fd, b, 0), EBADF);
+    ERRNO("   ftruncate() on O_RDONLY is EINVAL", ftruncate(fd, 10), EINVAL);
+    close(fd);
+    fd = open(f, O_WRONLY);
+    ERRNO("   read() of 0 bytes on O_WRONLY is EBADF", read(fd, b, 0), EBADF);
     close(fd);
     check_file("   after them", 'A', 5000);
+}
+
+//** Threads opening the same missing file with O_CREAT at once.  Without O_EXCL every open works, even though only one
+//** of them makes it.  With O_EXCL exactly one works and the rest get EEXIST.
+#define CR_T 8
+static pthread_barrier_t cr_bar;
+static int cr_flags, cr_errno[CR_T];
+static void *cr_open(void *a) { long me = (long)a; int fd; pthread_barrier_wait(&cr_bar); fd = open(f, cr_flags, 0644); cr_errno[me] = (fd < 0) ? errno : 0; if (fd >= 0) close(fd); return(NULL); }
+static void creat_race(int rounds)
+{
+    struct { const char *what; int flags, want; } c[] = {
+        { "O_WRONLY|O_CREAT", O_WRONLY|O_CREAT, CR_T }, { "O_RDWR|O_CREAT|O_TRUNC", O_RDWR|O_CREAT|O_TRUNC, CR_T },
+        { "O_WRONLY|O_CREAT|O_EXCL", O_WRONLY|O_CREAT|O_EXCL, 1 } };
+    pthread_t th[CR_T]; long i, k, r, nok, nbad, other; char w[256];
+
+    for (i=0; i<(long)(sizeof(c)/sizeof(c[0])); i++) {
+        cr_flags = c[i].flags; nbad = other = 0;
+        for (r=0; r<rounds; r++) {
+            unlink(f); pthread_barrier_init(&cr_bar, NULL, CR_T);
+            for (k=0; k<CR_T; k++) pthread_create(&th[k], NULL, cr_open, (void *)k);
+            for (k=0; k<CR_T; k++) pthread_join(th[k], NULL);
+            pthread_barrier_destroy(&cr_bar);
+            for (nok=0, k=0; k<CR_T; k++) { if (cr_errno[k] == 0) { nok++; } else if (cr_errno[k] != EEXIST) { other++; } }
+            if (nok != c[i].want) nbad++;
+        }
+        snprintf(w, sizeof(w), "%d threads opening a missing file with %s at once: rounds where %d didn't work", CR_T, c[i].what, c[i].want);
+        check(w, nbad == 0, nbad, 0);
+        snprintf(w, sizeof(w), "   errors other than EEXIST"); check(w, other == 0, other, 0);
+    }
 }
 
 //** The file position, like Linux.  pread(), pwrite() and the vector calls with an offset leave it alone, even on an
 //** O_APPEND descriptor where pwrite() still appends.  A write that fails leaves it alone, as do counts too big for a
 //** ssize_t, which fail like they do on Linux: EFAULT for read(), pread() and an iovec total, EINVAL for one iov_len.
+//** A negative iovec count is EINVAL too.
 //** Threads sharing a descriptor each get their own range, so all of their writes land and no read gets the same data
 //** as another.  Each record says which thread wrote it and its number, so each one has to be there exactly once.
 #define PT_N 1000
@@ -143,6 +177,7 @@ static void position(long sz)
     char b[100], c[16], *all; int fd; long p, r, t, i, wrong, total = 2*PT_N*PT_LEN; pthread_t th[2];
     struct iovec v[2] = { { b, 40 }, { b+40, 60 } }, vbig[2];
     volatile size_t big = SIZE_MAX, too_big = (size_t)SSIZE_MAX + 1;  //** volatile so the compiler doesn't see the buffer's too small
+    volatile int neg = -1;  //** A negative iovec count
 
     memset(b, 'B', sizeof(b)); printf(" %ld byte file\n", sz);
     #define POS(what, call, want_r, want_p) do { r = (call); p = lseek(fd, 0, SEEK_CUR); check(what, (r == (want_r)) && (p == (want_p)), (r == (want_r)) ? p : -1000-r, want_p); } while (0)
@@ -171,8 +206,34 @@ static void position(long sz)
     ERRNO("   readv() with an iov_len of SSIZE_MAX+1 is EINVAL", readv(fd, vbig, 1), EINVAL);
     vbig[0].iov_len = SSIZE_MAX; vbig[1].iov_base = b; vbig[1].iov_len = 10;
     ERRNO("   readv() of SSIZE_MAX and 10 bytes is EFAULT", readv(fd, vbig, 2), EFAULT);
+    ERRNO("   readv() with a count of -1 is EINVAL", readv(fd, v, neg), EINVAL);
+    ERRNO("   preadv() with a count of -1 is EINVAL", preadv(fd, v, neg, 0), EINVAL);
     p = lseek(fd, 0, SEEK_CUR); check("      and they leave the position alone", p == 10, p, 10);
     close(fd); check_file("   contents", 'A', sz);
+
+    fd = open(f, O_RDWR); lseek(fd, 10, SEEK_SET);  //** The wrapper did these as 0 bytes and returned 0
+    ERRNO("   writev() with a count of -1 is EINVAL", writev(fd, v, neg), EINVAL);
+    ERRNO("   pwritev() with a count of -1 is EINVAL", pwritev(fd, v, neg, 0), EINVAL);
+    p = lseek(fd, 0, SEEK_CUR); check("      and they leave the position alone", p == 10, p, 10);
+    close(fd); check_file("   contents", 'A', sz);
+
+    //** A read or write ending past the biggest offset is EINVAL.  The wrapper said a write was done when nothing was, and
+    //** the position went negative.  Only on the small file, so a wrapper without the fix keeps its data in the metadata.
+    if (sz < 1000000) {
+        volatile off_t far = INT64_MAX - 5;
+        fd = open(f, O_RDWR); lseek(fd, 10, SEEK_SET);
+        ERRNO("   pwrite() of 10 bytes at INT64_MAX-5 is EINVAL", pwrite(fd, b, 10, far), EINVAL);
+        ERRNO("   pread()", pread(fd, c, 10, far), EINVAL);
+        ERRNO("   pwritev()", pwritev(fd, v, 2, far), EINVAL);
+        ERRNO("   preadv()", preadv(fd, v, 2, far), EINVAL);
+        p = lseek(fd, 0, SEEK_CUR); check("      and they leave the position alone", p == 10, p, 10);
+        if (lseek(fd, far, SEEK_SET) == far) {  //** A local file system's limit can be lower.  ext4's is 16T
+            ERRNO("   write() of 10 bytes at a position of INT64_MAX-5 is EINVAL", write(fd, b, 10), EINVAL);
+            ERRNO("   read()", read(fd, c, 10), EINVAL);
+            p = lseek(fd, 0, SEEK_CUR); check("      and they leave the position alone", p == far, p, far);
+        }
+        close(fd); check_file("   contents", 'A', sz);
+    }
 
     fill(sz); memset(pt_seen, 0, sizeof(pt_seen)); memset(pt_bad, 0, sizeof(pt_bad));
     pt_fd = open(f, O_RDWR); lseek(pt_fd, sz, SEEK_SET);
@@ -208,6 +269,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[2], "append")) { append_fcntl(5000); append_fcntl(3000000); }
     if (!strcmp(argv[2], "seekend")) { seek_end(5000); seek_end(3000000); }
     if (!strcmp(argv[2], "edges")) edges();
+    if (!strcmp(argv[2], "creatrace")) creat_race((argc > 3) ? atoi(argv[3]) : 20);
     if (!strcmp(argv[2], "position")) { position(5000); position(3000000); }
     if (!strcmp(argv[2], "readonly")) {
         fill(5000); fd = open(f, O_RDONLY);
