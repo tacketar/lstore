@@ -588,7 +588,7 @@ gop_op_status_t seglin_read_func(void *arg, int id)
                 ex_iov[j].offset = start; ex_iov[j].len = blen;
                 crwb[j].crypt_buffer = cbuffer + j*s->stripe_size;
                 memcpy(&(crwb[j].tbuf_crypt), sr->buffer, sizeof(tbx_tbuf_t));
-                tbx_tbuf_fn(&(tbuffer[j]), blen, &(crwb[j]), crypt_read_op_next_block);
+                tbx_tbuf_fn(&(tbuffer[j]), bpos + blen, &(crwb[j]), crypt_read_op_next_block);  //** The range is at bpos in it, the same as in sr->buffer
                 gop = ds_read(b->data->ds, sr->da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_READ), start, &(tbuffer[j]), bpos, blen, sr->timeout);
                 j++;
             } else {
@@ -742,7 +742,7 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
                 crwb[j].crypt_buffer = cbuffer + j*s->stripe_size;
                 memset(&(tbuffer[j]), 0, sizeof(tbx_tbuf_t));
                 memcpy(&(crwb[j].tbuf_crypt), buffer, sizeof(tbx_tbuf_t));
-                tbx_tbuf_fn(&(tbuffer[j]), blen, &(crwb[j]), crypt_write_op_next_block);
+                tbx_tbuf_fn(&(tbuffer[j]), bpos + blen, &(crwb[j]), crypt_write_op_next_block);  //** The range is at bpos in it, the same as in buffer
                 gop = ds_write(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_WRITE), start, &(tbuffer[j]), bpos, blen, timeout);
                 j++;
             } else {
