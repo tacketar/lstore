@@ -34,6 +34,8 @@
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
 #**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas
+#**   crypt     crypt_unit (the encryption at rest code on its own, with known answers), crypt_test.sh (lio_inspect's
+#**             check modes on files in both areas and on encrypted files with n_shift=1 and with no n_shift)
 #**   counters  hit_test, ppage_test, user_test
 #**   rw        lio_rw_test with the write queue and with aio, if $HT_RW_PARAMS exists (default $HT_BUILD/rw_params.cfg)
 . "$(dirname "$0")/env.sh"
@@ -179,6 +181,16 @@ cache() {
     echo "=== copy cases"; "$H/copy_test.sh" normal
     echo "=== puts of local data"; "$H/put_test.sh" normal | grep -vw ok; "$H/put_test.sh" encrypted | grep -vw ok
 }
+
+crypt() {
+    echo "=== encryption at rest"
+    local p o=$HT_OUT/crypt_unit.out
+    if p=$(ht_prog crypt_unit); then
+        echo "crypt_unit: $(timeout 300 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+    "$H/crypt_test.sh"
+}
 counters() {
     echo "=== cache counters"
     echo "hit_test: $(timeout 300 "$HT_BIN/hit_test" -c "$HT_CFG" @:$HT_NORMAL/hit_test_$HT_TAG.tmp 2>&1 | grep RESULT)"
@@ -198,7 +210,7 @@ rw() {
 }
 
 for p in race_test append_test open_test posix_test wrap_test wfifo_test hit_test ppage_test user_test sym_test psym_test; do ht_prog $p > /dev/null || exit 1; done
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache counters rw)
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt counters rw)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }

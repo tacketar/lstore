@@ -104,6 +104,12 @@ also handles, and they pass both ways. To test those calls, rebuild them with `E
 Some programs include LIO's internal headers (`lio.h`, `os/file.h`, `cache.h`) to look at internal state, so they
 may need updating when those structures change.
 
+`crypt_unit` tests code that `liblio` doesn't export. `build.sh` copies the encryption at rest part of
+`src/lio/segment.c`, from its "encryption at rest helpers" banner to the next banner, to `$HT_BIN/crypt_code.c`, which
+`crypt_unit.c` includes. It's built with `liblio`'s memory tracking define and linked with libsodium and ZeroMQ.
+Rebuild it after changing that part of `segment.c`, or `crypt_rw_t` in `segment.h`. If the banners change,
+`build.sh` says it can't find the crypt routines.
+
 ## The server
 
 Most tests talk to whatever server `HT_CFG` points at. To test a server change end to end you need your own server
@@ -184,6 +190,7 @@ minutes of it `lio_rw_test`.
 | `wrapper` | `posix_test` (`trunc`, `append`, `readonly`, `seekend`, `edges`, `creatrace`, `position`), `wrap_test` and `wfifo_test` through the wrapper, and `posix_test position` and `wfifo_test` again with the work queue on (`lfs/n_merge=128`) |
 | `fuse` | `posix_test` (the same 7 modes) on both FUSE APIs |
 | `cache` | `size_test`, `trunc_test`, `sysstats_test`, `clone_test`, `fscopy_test`, `fsrange_test`, `conc_test`, `leak_test`, `stats_test`, every `range_test` case, `copy_test.sh`, `put_test.sh` in both areas |
+| `crypt` | `crypt_unit`, then `crypt_test.sh`, about 50 seconds |
 | `counters` | `hit_test`, `ppage_test`, `user_test` |
 | `rw` | `lio_rw_test` with the write queue and with aio, if `HT_RW_PARAMS` (default `$HT_BUILD/rw_params.cfg`) exists |
 
@@ -425,6 +432,8 @@ wait. Then it logs out with them still waiting, or sleeps to be killed.
 | `eof_probe` | Writes a small block well past the end of a new file and reports what the cache was asked to write. A probe, not a test |
 | `amp_pattern` | How the amp cache handles different read patterns (`create`, `seq`, `rand`, `multi`, `interleave`). It measures; it doesn't pass or fail |
 | `ampcfg` | Prints the live amp cache settings for the config |
+| `crypt_unit` | The encryption at rest code in `segment.c` on its own, with no server (`crypt_unit [iterations [seed]]`, default 300 ops per layout). Known answers: a key and nonce stored the way an exnode stores them, the scale for 9 devices of 16388 byte chunks (257), and the hash of the ciphertext of fixed data for whole chunks, 3 ranges like a repair's write, and devices rotating by 1 each stripe (`n_shift=1`). A round trip can't catch a change to where a chunk's keystream starts, since the same code writes and reads, and data already on the depots needs the same answers. The hashes were checked with a separate Python model. Then 300 random ops in each of 12 layouts, 6 with rotating devices: lists of one device's ranges of any size, alignment and order at an offset in the buffer, through a "transport" that asks for random amounts and sometimes starts over like a retry. Writes have to give each chunk's keystream and reads the data, or 0's for chunks never written. The seed is printed so a failure can be run again. A library with the scale off by one is caught by the known answers only, and one without the `n_shift` fix by the rotating layouts |
+| `crypt_test.sh` | Puts a 3 MB file in each area, with a part stripe at the end, reads it back and runs `lio_inspect`'s check modes on it: the quick check has to pass, and the scan, which reads 4 bytes of each chunk, and the full check have to find no bad stripes. Then makes 2 encrypted files with `lio_touch -ex` from the encrypted directory's exnode, one with `n_shift=1` and one with no `n_shift` line, which has to be saved as `n_shift=0`, and checks them the same way. Only check modes are used. A library from before the crypt range fix fails the scan in the encrypted area (32 bad stripes). One without the `n_shift` fix fails the scan of the `n_shift=1` file, though its `lio_get` and full check pass since it writes and reads whole stripes the same wrong way, and saves the file with no `n_shift` as `n_shift=1`. `CRYPT_SIZE` and `CRYPT_TMO` change the size and each tool's timeout |
 
 On dev2, files under 1 MiB are kept in the metadata, not in the cache, so tests of the cache use files bigger than
 that or the segment calls.

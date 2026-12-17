@@ -21,14 +21,32 @@ CFLAGS="-O0 -g -std=c11 -D_REENTRANT -D_GNU_SOURCE -Wall -Wno-unused-parameter -
 #** EXTRA=-D_FILE_OFFSET_BITS=64 ./build.sh posix_test wrap_test rdt
 PLAIN=" posix_test wrap_test rdt "
 
+#** crypt_unit tests the encryption at rest code in src/lio/segment.c, which liblio doesn't export.  That part of
+#** segment.c, from its "encryption at rest helpers" banner up to the next banner, is copied to $HT_BIN/crypt_code.c
+#** for crypt_unit.c to include.  It calls libsodium and ZeroMQ itself, so it links them too.  It frees strings the
+#** toolbox made, so it's built with liblio's memory tracking define, if liblio has it.
+crypt_code() {
+    local s=$HT_ROOT/src/lio/segment.c d=$HT_BIN/crypt_code.c f
+    sed -n '/^\/\/ *Below are all the encryption at rest helpers/,/^\/\/ *Below are helper routines for data placement/p' "$s" | sed '$d' > "$d"
+    for f in crypt_loadkeys crypt_read_op_next_block crypt_write_op_next_block; do
+        grep -q "^int $f(" "$d" || { echo "Can't find $f() between the banners in $s" > "$HT_OUT/build_crypt_unit.out"; return 1; }
+    done
+}
+
 names=("$@"); [ ${#names[@]} -eq 0 ] && names=($(cd "$HT_HOME/c" && ls *.c | sed 's/\.c$//'))
 nbad=0
 for n in "${names[@]}"; do
     n=${n%.c}; src=$HT_HOME/c/$n.c
     [ -f "$src" ] || { echo "No $src"; nbad=$((nbad+1)); continue; }
     lfs="-D_FILE_OFFSET_BITS=64"; [[ "$PLAIN" == *" $n "* ]] && lfs=""
-    if gcc $CFLAGS $lfs $EXTRA $INC -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 && \
-       gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
+    xinc=""; xlib=""
+    if [ "$n" = crypt_unit ]; then
+        crypt_code || { nbad=$((nbad+1)); echo "FAILED $n:"; cat "$HT_OUT/build_$n.out"; continue; }
+        xinc="-I$HT_BIN $(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
+        xlib="-lsodium -lzmq"
+    fi
+    if gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 && \
+       gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
         rm -f "$HT_BIN/$n.o"; echo "built $n"
     else
         nbad=$((nbad+1)); echo "FAILED $n:"; grep -E "error|undefined" "$HT_OUT/build_$n.out" | head -5
