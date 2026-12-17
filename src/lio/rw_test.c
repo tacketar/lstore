@@ -424,6 +424,12 @@ void io_open(target_t *t, rw_config_t *rwc)
                 snprintf(fname, sizeof(fname), "%s.%d", rwc->lio_fname, t->index);
             }
             t->tuple = lio_path_resolve(lio_gc->auto_translate, fname);
+            if ((t->tuple.is_lio == 0) || (t->tuple.path == NULL)) {  //** Opening it would crash
+                printf("[ti=%d] Not an LIO file(%s)!  Aborting!\n", t->index, fname);
+                tbx_log_flush();
+                fflush(stdout);
+                abort();
+            }
             err = gop_sync_exec(lio_open_gop(t->tuple.lc, t->tuple.creds, t->tuple.path, lio_fopen_flags("w+"), NULL, &t->fd, t->timeout));
             if (err != OP_STATE_SUCCESS) {
                 printf("[ti=%d] Failed opening LIO file(%s)!  Aborting!\n", t->index, t->tuple.path);
@@ -1361,6 +1367,7 @@ void rw_print_options(FILE *fd, char *group)
 int lio_rw_test_exec(int rw_mode, char *section, char *pfile)
 {
     int err, test_errors, i;
+    char *fname, *what;
     apr_pool_t *mpool;
     apr_thread_t **workers;
     target_t *target, *t;
@@ -1378,14 +1385,16 @@ int lio_rw_test_exec(int rw_mode, char *section, char *pfile)
         printf("ex_rw_test:  Missing config file!\n");
         tbx_log_flush();
         fflush(stdout);
+        tbx_apr_pool_destroy(mpool);
         return(-1);
     }
 
     fd = tbx_inip_file_read(pfile, 0);
-    if (lio_gc->ifd == NULL) {
-        printf("ex_rw_test:  Missing config file pfile=%s!\n", pfile);
+    if (fd == NULL) {  //** The params file is missing or can't be read
+        printf("ex_rw_test:  Can't read the params file pfile=%s!\n", pfile);
         tbx_log_flush();
         fflush(stdout);
+        tbx_apr_pool_destroy(mpool);
         return(-1);
     }
 
@@ -1398,7 +1407,23 @@ int lio_rw_test_exec(int rw_mode, char *section, char *pfile)
     rwc.n_parallel /= rwc.n_targets;
     if (rwc.n_parallel <= 0) rwc.n_parallel = 1;
 
-    if (rw_mode > 0) rwc.rw_mode = rw_mode;
+    if (rw_mode >= 0) rwc.rw_mode = rw_mode;  //** -1 is no option given, so the params decide.  -ex is 0
+
+    //** Make sure the params name a file for this mode.  An empty params file, or a directory, has none
+    switch (rwc.rw_mode) {
+        case RW_SEGMENT: fname = rwc.ex_fname; what = "ex_file"; break;
+        case RW_LIO_AIO:
+        case RW_LIO_WQ: fname = rwc.lio_fname; what = "lio_file"; break;
+        case RW_LOCAL: fname = rwc.local_fname; what = "local_file"; break;
+        default: fname = NULL; what = "a valid rw_mode"; break;
+    }
+    if ((fname == NULL) || (fname[0] == '\0')) {
+        printf("ex_rw_test:  The params file doesn't set %s in section %s! pfile=%s rw_mode=%d\n", what, section, pfile, rwc.rw_mode);
+        tbx_log_flush();
+        fflush(stdout);
+        tbx_apr_pool_destroy(mpool);
+        return(-1);
+    }
 
     //** Print the options to the screen
     printf("Configuration options: %s\n", section);

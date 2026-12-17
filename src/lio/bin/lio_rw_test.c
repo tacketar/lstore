@@ -88,6 +88,7 @@ int main(int argc, char **argv)
     }
 
     errors = lio_rw_test_exec(rw_mode, section, pfile);
+    if (errors < 0) errors = 1;  //** It couldn't run.  A negative exit code looks like it was killed
 
     lio_shutdown();
 
