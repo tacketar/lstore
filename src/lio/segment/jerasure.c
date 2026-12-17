@@ -2006,7 +2006,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
                         tbx_type_realloc(straddle_buffer, char *, straddle_size);
                     }
 
-                    tbx_type_malloc(straddle_ptr, char, s->data_size);
+                    tbx_type_malloc_clear(straddle_ptr, char, s->data_size);  //** If the buffer's pieces run out the rest is 0's, not old memory.  See segjerase_write()
                     straddle_buffer[straddle_used] = straddle_ptr;
                     straddle_offset[straddle_used] = boff;
                     tbx_tbuf_single(&straddle_tbuf, s->data_size, straddle_ptr);
@@ -2140,7 +2140,9 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
 
 //***********************************************************************
 // segjerase_write - Performs a segment write operation.  The ranges have to be whole stripes, or it returns NULL.
-//     The buffer has to hold all of them past boff, or it returns a failed op and writes nothing.
+//     The buffer has to hold all of them past boff, or it returns a failed op and writes nothing.  Known limitation:
+//     only the buffer's size is checked.  A buffer whose next_block routine can't supply as much as its size says
+//     gets the rest of a stripe it runs out partway through written as 0's, and the write still says it worked.
 //***********************************************************************
 
 gop_op_generic_t *segjerase_write(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t *rw_hints, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, int timeout)

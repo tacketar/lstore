@@ -4510,7 +4510,8 @@ gop_op_generic_t *cache_read(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
 
 
 //***********************************************************************
-// cache_write - Write to cache
+// cache_write - Writes to the cache, or straight to the child with direct_io.  Returns a failed op, and writes
+//     nothing, if the buffer is shorter than the ranges past boff.
 //***********************************************************************
 
 gop_op_generic_t *cache_write(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t *rw_hints, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, int timeout)
@@ -4518,8 +4519,22 @@ gop_op_generic_t *cache_write(lio_segment_t *seg, data_attr_t *da, lio_segment_r
     cache_rw_op_t *cop;
     lio_cache_segment_t *s = (lio_cache_segment_t *)seg->priv;
     gop_op_generic_t *gop;
-    ex_off_t len;
+    ex_off_t len, bsize;
     int i;
+
+    len = iov[0].len;
+    for (i=1; i<n_iov; i++) len += iov[i].len;
+
+    //** Neither write path checks the buffer as it copies from it.  Where the buffer ran out, a cache page, or a
+    //** direct write's partial edge page, would keep its old bytes and the write would still say it worked.  So a
+    //** buffer shorter than the ranges is turned away here.  lio_write_ex() already rejects one, so this only
+    //** matters to callers of the segment itself.  Known limitation: only the buffer's size is checked.  A buffer
+    //** whose next_block routine can't supply as much as its size says still gets the old bytes where it runs out.
+    bsize = tbx_tbuf_size(buffer);
+    if ((boff < 0) || (boff > bsize) || (len > (bsize - boff))) {
+        log_printf(1, "seg=" XIDT " ERROR the buffer is shorter than the ranges!  len=" XOT " boff=" XOT " buffer=" XOT "\n", segment_id(seg), len, boff, bsize);
+        return(gop_dummy(gop_failure_status));
+    }
 
     tbx_type_malloc_clear(cop, cache_rw_op_t, 1);
     cop->seg = seg;
@@ -4530,9 +4545,6 @@ gop_op_generic_t *cache_write(lio_segment_t *seg, data_attr_t *da, lio_segment_r
     cop->rw_mode = CACHE_WRITE;
     cop->boff = boff;
     cop->buf = buffer;
-
-    len = iov[0].len;
-    for (i=1; i<n_iov; i++) len += iov[i].len;
 
     if (s->direct_io == 1) {
         gop = gop_tp_op_new(s->tpc_unlimited, s->qname, cache_direct_rw_func, (void *)cop, tbx_free, 1);
