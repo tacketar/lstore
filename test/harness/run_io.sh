@@ -18,7 +18,8 @@
 #**             file's data between the tiers at once, negative truncates, 0 byte writes, opening a
 #**             file that isn't there without the create flag, lio_open_flags() with O_RDONLY, threads opening the same
 #**             missing file with O_CREAT at once, I/O over 2G in one call,
-#**             transfer buffers past 2G and the bytes their copies skip, tbx_tbuf_memset(), the position of a FIFO, FIFO reads, writes and
+#**             transfer buffers past 2G and the bytes their copies skip, tbx_tbuf_memset(), the edges of a transfer
+#**             buffer's pieces, the position of a FIFO, FIFO reads, writes and
 #**             opens that fail, a FIFO's 2 ends opened by 2 threads, aborting a flock, FIFOs opened with O_NONBLOCK, a
 #**             FIFO renamed or removed through lio_fs while its reader waits, FIFO reads, writes and seeks with an offset
 #**             through lio_fs, O_CREAT on a file that's there checking its own ACL and links checking where they lead,
@@ -99,8 +100,8 @@ race() {
     echo "=== negative truncates, 0 byte writes, opening a file that isn't there without the create flag, lio_open_flags() with O_RDONLY"
     r $F negtrunc; r $E negtrunc; r $F zerowrite; r $E zerowrite; r $ON $F zerowrite; r $F openflags; r $E openflags
     echo "=== threads opening the same missing file with O_CREAT at once"; r $F creatrace; r $E creatrace
-    echo "=== I/O over 2G in one call, transfer buffers past 2G, the bytes their copies skip and tbx_tbuf_memset(), segment tool changes"
-    r $F bigio; r $E bigio; r $F tbufbig; r $F tbufskip; r $F tbufset; r $F segtool
+    echo "=== I/O over 2G in one call, transfer buffers past 2G, the bytes their copies skip, tbx_tbuf_memset() and the edges of a transfer buffer's pieces, segment tool changes"
+    r $F bigio; r $E bigio; r $F tbufbig; r $F tbufskip; r $F tbufset; r $F tbufnext; r $F segtool
     echo "=== the position of a FIFO, FIFO reads, writes and opens that fail"; r $SP $F fifopos; r $SP $F fifoerr; r $SP $F fifoopen; r $SP $F fifobad
     echo "=== a FIFO's 2 ends opened by 2 threads, also with 1 open/close lock for every file, and aborting a flock"
     r $SP $F fifothread; r $SP --ini-hint-replace lio/open_close_lock_size=1 $F fifothread; r $F flockabort

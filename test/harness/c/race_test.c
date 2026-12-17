@@ -2515,6 +2515,104 @@ static void tbuf_set()
     #undef TS
 }
 
+//** --- tbx_tbuf_next() on a buffer made with tbx_tbuf_vec(), at its edges.  What it hands back has to hold exactly what
+//** it says, which is at most what was asked for and never past the buffer's size.  A request starting at a piece and
+//** running past the end was told it got more than its pieces held, so a copy walked off the end of the piece list.  The
+//** end was found with pos+nbytes, which wraps for a huge length.  Past the pieces, if they hold less than the size, it
+//** handed back the last piece again or memory past its end, and tbx_tbuf_memset() said it worked.  With no pieces it
+//** read the 1st anyway.  When the pieces hold more than the size it handed back all of them, which readv() and
+//** writev() fill or send.  tbx_tbuf_copy() looped forever on a next_block routine that hands back nothing, and walked
+//** off the end of pieces that hold less than the routine says.  Each piece is its own malloc() so ASAN stops a library
+//** without the fix.
+static int tn_zero(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)   //** Hands back nothing, like dio_next_block() at its end
+{
+    tbv->priv.single.iov_base = tb->arg; tbv->priv.single.iov_len = 0; tbv->buffer = &(tbv->priv.single); tbv->n_iov = 1; tbv->nbytes = 0;
+    return(TBUFFER_OK);
+}
+static int tn_none(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)   //** Says it has bytes but no pieces
+{
+    tbv->buffer = NULL; tbv->n_iov = 0;
+    return(TBUFFER_OK);
+}
+static int tn_short(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)  //** Says it has all that was asked for in a piece of 4
+{
+    tbv->priv.single.iov_base = (char *)tb->arg + pos; tbv->priv.single.iov_len = 4; tbv->buffer = &(tbv->priv.single); tbv->n_iov = 1;
+    return(TBUFFER_OK);
+}
+static void tbuf_next()
+{
+    char *p0 = malloc(50), *p1 = malloc(50), d[300], src[100]; tbx_iovec_t *v = malloc(3*sizeof(tbx_iovec_t)); tbx_tbuf_t tb, tb2; tbx_tbuf_var_t tv;
+    int e, i; size_t held, pos; ex_off_t first;
+    #define RF() do { memset(p0, 'A', 50); memset(p1, 'B', 50); memset(d, 'Z', sizeof(d)); } while (0)
+    #define NX(what, tbp, at, ask, want_n, want_at) do { tbx_tbuf_var_init(&tv); tv.nbytes = (ask); e = tbx_tbuf_next(tbp, at, &tv); \
+        for (held=0, i=0; (e == TBUFFER_OK) && (i<tv.n_iov); i++) held += tv.buffer[i].iov_len; \
+        check(what, ((want_n) < 0) ? (e == TBUFFER_OUTOFSPACE) : ((e == TBUFFER_OK) && (tv.nbytes == (size_t)(want_n)) && (held == tv.nbytes) && (tv.buffer[0].iov_base == (void *)(want_at))), \
+            "status=%d bytes=%zu the pieces hold %zu", e, (e == TBUFFER_OK) ? tv.nbytes : (size_t)0, held); } while (0)
+    #define CP(what, call, ok) do { e = call; check(what, (e == 0) && (ok), "returned %d", e); } while (0)
+
+    signal(SIGALRM, hung); alarm(60);
+    memset(src, 'S', sizeof(src));
+
+    v[0].iov_base = p0; v[0].iov_len = 50; v[1].iov_base = p1; v[1].iov_len = 50;
+    tbx_tbuf_vec(&tb, 100, 2, v); tbx_tbuf_single(&tb2, sizeof(d), d);
+    RF(); NX("80 bytes at 50 of 2 pieces of 50", &tb, 50, 80, 50, p1);
+    NX("   150 at 0", &tb, 0, 150, 100, p0);
+    NX("   a huge length at 50, like -5 as a size_t", &tb, 50, (size_t)-5, 50, p1);
+    RF(); CP("   copy 80 from 50, which copies the 50 there", tbx_tbuf_copy(&tb, 50, &tb2, 0, 80, 1), !seg_bad(d, sizeof(d), "50B"));
+    RF(); memset(d, 'C', sizeof(d)); CP("   copy 80 into it at 50", tbx_tbuf_copy(&tb2, 0, &tb, 50, 80, 1), !count_bad(p0, 0, 50, 'A', &first) && !count_bad(p1, 0, 50, 'C', &first));
+    RF(); CP("   copy a huge length from 50", tbx_tbuf_copy(&tb, 50, &tb2, 0, (size_t)-5, 1), !seg_bad(d, sizeof(d), "50B"));
+
+    v[0].iov_len = 10; v[1].iov_len = 0; v[2].iov_base = p1; v[2].iov_len = 10;
+    tbx_tbuf_vec(&tb, 20, 3, v);
+    NX("20 at 0 of pieces of 10, 0 and 10", &tb, 0, 20, 20, p0);
+    RF(); CP("   copy them", tbx_tbuf_copy(&tb, 0, &tb2, 0, 20, 1), !seg_bad(d, sizeof(d), "10A10B"));
+
+    v[0].iov_len = 50;
+    tbx_tbuf_vec(&tb, 200, 1, v);
+    NX("20 at 50 of a piece of 50 in 200 bytes, past the piece", &tb, 50, 20, -1, NULL);
+    NX("   at 150", &tb, 150, 20, -1, NULL);
+    NX("   30 at 30 gets the 20 the piece has", &tb, 30, 30, 20, p0+30);
+    RF(); e = tbx_tbuf_memset(&tb, 50, 0, 20); check("   tbx_tbuf_memset() 20 at 50", (e == -1) && !count_bad(p0, 0, 50, 'A', &first), "returned %d", e);
+    RF(); e = tbx_tbuf_memset(&tb, 150, 0, 20); check("   tbx_tbuf_memset() 20 at 150", (e == -1) && !count_bad(p0, 0, 50, 'A', &first), "returned %d", e);
+    RF(); CP("   copy 60 from 20, which copies the 30 there", tbx_tbuf_copy(&tb, 20, &tb2, 0, 60, 1), !seg_bad(d, sizeof(d), "30A"));
+    RF(); memset(d, 'C', sizeof(d)); CP("   copy 20 into it at 150", tbx_tbuf_copy(&tb2, 0, &tb, 150, 20, 1), !count_bad(p0, 0, 50, 'A', &first));
+
+    v[1].iov_len = 50;
+    tbx_tbuf_vec(&tb, 70, 2, v);
+    NX("20 at 50 of 2 pieces of 50 in 70 bytes", &tb, 50, 20, 20, p1);
+    NX("   70 at 0", &tb, 0, 70, 50, p0);
+    RF(); tbx_tbuf_var_init(&tv);   //** Fill what it hands back like readv() does
+    for (pos=0, held=0, e=TBUFFER_OK; e == TBUFFER_OK; ) {
+        tv.nbytes = 1000; e = tbx_tbuf_next(&tb, pos, &tv);
+        for (i=0; (e == TBUFFER_OK) && (i<tv.n_iov); i++) { memset(tv.buffer[i].iov_base, 'w', tv.buffer[i].iov_len); held += tv.buffer[i].iov_len; }
+        if (e == TBUFFER_OK) pos += tv.nbytes;
+        if (held > 1000) break;
+    }
+    check("   fill all it hands back", (held == 70) && (pos == 70) && !count_bad(p0, 0, 50, 'w', &first) && !count_bad(p1, 0, 20, 'w', &first) && !count_bad(p1, 20, 50, 'B', &first), "filled %zu want 70", held);
+
+    v[2].iov_base = p1; v[2].iov_len = 50;   //** One tbv on 2 buffers.  The 2nd has fewer pieces than where the 1st left off
+    tbx_tbuf_vec(&tb, 150, 3, v); tbx_tbuf_var_init(&tv); tv.nbytes = 10; tbx_tbuf_next(&tb, 120, &tv);
+    tv.nbytes = 10; e = tbx_tbuf_next(&tb2, 150, &tv);
+    check("a tbv used on a buffer with fewer pieces", (e == TBUFFER_OK) && (tv.n_iov == 1) && (tv.buffer[0].iov_base == (void *)(d+150)) && (tv.nbytes == 10), "status=%d", e);
+
+    tbx_tbuf_fn(&tb, 100, src, tn_zero);
+    RF(); CP("copy from a next_block routine that hands back nothing", tbx_tbuf_copy(&tb, 0, &tb2, 0, 50, 1), !seg_bad(d, sizeof(d), ""));
+    tbx_tbuf_fn(&tb, 100, src, tn_none);
+    RF(); CP("   one that hands back no pieces", tbx_tbuf_copy(&tb, 0, &tb2, 0, 50, 1), !seg_bad(d, sizeof(d), ""));
+    tbx_tbuf_fn(&tb, 100, src, tn_short);
+    RF(); CP("   one whose piece holds less than it says", tbx_tbuf_copy(&tb, 0, &tb2, 0, 10, 1), !seg_bad(d, sizeof(d), "10S"));
+
+    tbx_tbuf_vec(&tb, 100, 0, NULL);
+    NX("no pieces", &tb, 0, 10, -1, NULL);
+
+    alarm(0);
+    free(p0); free(p1); free(v);
+    RESULT();
+    #undef RF
+    #undef NX
+    #undef CP
+}
+
 //** --- When a small file's data moves to the segment the new exnode's stored right away.  The size was stored with it, as
 //** 0, but the data attribute's left as it was until the close.  Which tier the file's in comes from the data attribute,
 //** so the size has to match it.  Until the close, or if it never happens, the file looked like the old data with a size
@@ -3566,6 +3664,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "pastseg")) past_seg();
     else if (!strcmp(mode, "iovbad")) iov_bad();
     else if (!strcmp(mode, "tbufset")) tbuf_set();
+    else if (!strcmp(mode, "tbufnext")) tbuf_next();
     else if (!strcmp(mode, "rexeof")) read_ex_eof();
     else if (!strcmp(mode, "appfail")) append_fail();
     else if (!strcmp(mode, "deleted")) fail_deleted();
