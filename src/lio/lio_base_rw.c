@@ -431,7 +431,10 @@ ex_off_t special_read(lio_rw_op_t *op)
     tbx_tbuf_var_init(&tbv);
 
     tbv.nbytes = op->iov[0].len;
-    tbx_tbuf_next(op->buffer, op->boff, &tbv);
+    if (tbx_tbuf_next(op->buffer, op->boff, &tbv) != TBUFFER_OK) {  //** The buffer has nothing there.  For 0 bytes that's fine
+        if (op->iov[0].len > 0) log_printf(0, "ERROR: the buffer has nothing at boff=" XOT " len=" XOT "\n", op->boff, op->iov[0].len);
+        return((op->iov[0].len > 0) ? -EINVAL : 0);
+    }
     if (tbv.n_iov > IOV_MAX) tbv.n_iov = IOV_MAX;  //** Make sure we don't have to many entries
     n = tbx_io_readv(op->fd->sfd, tbv.buffer, tbv.n_iov);
     if (n < 0) n = (errno > 0) ? -errno : -EIO;
@@ -608,7 +611,10 @@ ex_off_t special_write(lio_rw_op_t *op)
     tbx_tbuf_var_init(&tbv);
 
     tbv.nbytes = op->iov[0].len;
-    tbx_tbuf_next(op->buffer, op->boff, &tbv);
+    if (tbx_tbuf_next(op->buffer, op->boff, &tbv) != TBUFFER_OK) {  //** The buffer has nothing there.  For 0 bytes that's fine
+        if (op->iov[0].len > 0) log_printf(0, "ERROR: the buffer has nothing at boff=" XOT " len=" XOT "\n", op->boff, op->iov[0].len);
+        return((op->iov[0].len > 0) ? -EINVAL : 0);
+    }
     if (tbv.n_iov > IOV_MAX) tbv.n_iov = IOV_MAX;  //** Make sure we don't have to many entries
     n = tbx_io_writev(op->fd->sfd, tbv.buffer, tbv.n_iov);
     if (n < 0) n = (errno > 0) ? -errno : -EIO;

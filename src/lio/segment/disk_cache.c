@@ -189,7 +189,12 @@ gop_op_status_t segdc_rw_func(void *arg, int id)
         err = gop_success_status;
         while ((bleft > 0) && (err.op_status == OP_STATE_SUCCESS)) {
             tbv.nbytes = bleft;
-            tbx_tbuf_next(srw->buffer, boff, &tbv);
+            if (tbx_tbuf_next(srw->buffer, boff, &tbv) != TBUFFER_OK) {  //** The buffer has nothing there.  tbv still has the last pieces
+                log_printf(0, "ERROR: fname=%s the buffer has nothing at boff=" XOT " with " XOT " bytes left\n", s->fname, boff, bleft);
+                err = gop_failure_status;
+                err_cnt++;
+                break;
+            }
             blen = tbv.nbytes;
             if (srw->mode == 0) {
                 nbytes = tbx_io_readv(fileno(fd), tbv.buffer, tbv.n_iov);
