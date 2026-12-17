@@ -1164,7 +1164,7 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
     int i, j, k, n_stripes, start_stripe, end_stripe;
     ex_off_t lo, hi, nleft, pos, chunk_off, chunk_end, stripe_off, begin, end, nbytes;
     int err, dev, ss, stripe_shift;
-    ex_off_t offset[s->n_devices], len[s->n_devices], lun_offset[s->n_devices], chunk_begin[s->n_devices];
+    ex_off_t offset[s->n_devices], len[s->n_devices], lun_offset[s->n_devices], chunk_begin[s->n_devices], chunk_dev[s->n_devices];
     tbx_tbuf_var_t tbv;
 
     lo = start;
@@ -1213,6 +1213,7 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
                     offset[i] = b->block[i].cap_offset + ss * s->chunk_size + begin;  //** Offset is relative to the start of the block in the allocation
                     lun_offset[i] = b->seg_offset + chunk_off;
                     chunk_begin[i] = begin;  //** Where the device's range starts in that chunk
+                    chunk_dev[i] = dev;      //** and the chunk's place in its stripe
                 }
                 len[i] += nbytes;
 
@@ -1254,10 +1255,18 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
                 rw_buf[i].c_ex = k;
                 if (rw_buf[i].crwb.n_ex == 0) {
                     tbx_type_malloc(rw_buf[i].crwb.ex_iov, ex_tbx_iovec_t, k);
-                    if (s->crypt_enabled) { tbx_type_malloc(rw_buf[i].crwb.lun_offset, ex_off_t, k); tbx_type_malloc(rw_buf[i].crwb.chunk_off, ex_off_t, k); }
+                    if (s->crypt_enabled) {
+                        tbx_type_malloc(rw_buf[i].crwb.lun_offset, ex_off_t, k);
+                        tbx_type_malloc(rw_buf[i].crwb.chunk_off, ex_off_t, k);
+                        tbx_type_malloc(rw_buf[i].crwb.chunk_dev, ex_off_t, k);
+                    }
                 } else {
                     tbx_type_realloc(rw_buf[i].crwb.ex_iov, ex_tbx_iovec_t, k);
-                    if (s->crypt_enabled) { tbx_type_realloc(rw_buf[i].crwb.lun_offset, ex_off_t, k); tbx_type_realloc(rw_buf[i].crwb.chunk_off, ex_off_t, k); }
+                    if (s->crypt_enabled) {
+                        tbx_type_realloc(rw_buf[i].crwb.lun_offset, ex_off_t, k);
+                        tbx_type_realloc(rw_buf[i].crwb.chunk_off, ex_off_t, k);
+                        tbx_type_realloc(rw_buf[i].crwb.chunk_dev, ex_off_t, k);
+                    }
                 }
             }
             k = 0;  //** Flag used to see if we grew an existing op
@@ -1271,6 +1280,7 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
                 if (s->crypt_enabled) {
                     rw_buf[i].crwb.lun_offset[j] = lun_offset[i];
                     rw_buf[i].crwb.chunk_off[j] = chunk_begin[i];
+                    rw_buf[i].crwb.chunk_dev[j] = chunk_dev[i];
                 }
                 rw_buf[i].crwb.ex_iov[j].offset = offset[i];
                 rw_buf[i].crwb.ex_iov[j].len = len[i];
@@ -1649,6 +1659,8 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
                     tbx_type_malloc_clear(rwb_table[j+i].crwb.crypt_buffer, char, s->chunk_size);
                     tbx_tbuf_vec(&(rwb_table[j + i].crwb.tbuf_crypt), rwb_table[j + i].len, rwb_table[j+i].n_iov, rwb_table[j+i].iov);
                     rwb_table[j+i].crwb.info = &(s->cinfo);
+                    rwb_table[j+i].crwb.n_shift = s->n_shift;  //** The keystream follows the devices' rotation
+                    rwb_table[j+i].crwb.n_devices = s->n_devices;
                     tbx_tbuf_fn(&(rwb_table[j + i].buffer), rwb_table[j + i].len, &(rwb_table[j+i].crwb), ((rw_mode == 0) ? crypt_read_op_next_block : crypt_write_op_next_block));
                 }
 
@@ -1779,7 +1791,11 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
 
                     if (s->crypt_enabled) tbx_free(rwb_table[j+i].crwb.crypt_buffer);
                     tbx_free(rwb_table[j+i].crwb.ex_iov);
-                    if (s->crypt_enabled) { tbx_free(rwb_table[j+i].crwb.lun_offset); tbx_free(rwb_table[j+i].crwb.chunk_off); }
+                    if (s->crypt_enabled) {
+                        tbx_free(rwb_table[j+i].crwb.lun_offset);
+                        tbx_free(rwb_table[j+i].crwb.chunk_off);
+                        tbx_free(rwb_table[j+i].crwb.chunk_dev);
+                    }
                     log_printf(15, "end stage i=%d gid=%d gop_completed_successfully=%d nerr=%d\n", i, gop_id(rwb_table[j+i].gop), gop_completed_successfully(rwb_table[j+i].gop), nerr);
                 }
 
@@ -3079,7 +3095,7 @@ int seglun_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
     s->used_size = tbx_inip_get_integer(fd, seggrp, "used_size", 0);
     if (s->used_size > s->total_size) s->used_size = s->total_size;  //** Sanity check the size
     s->chunk_size = tbx_inip_get_integer(fd, seggrp, "chunk_size", 16*1024);
-    s->n_shift = tbx_inip_get_integer(fd, seggrp, "n_shift", 1);
+    s->n_shift = tbx_inip_get_integer(fd, seggrp, "n_shift", 0);
 
     //** Sanity check the geometry.  These are used as divisors/modulus and array sizes everywhere.
     if ((s->n_devices <= 0) || (s->chunk_size <= 0) || (s->max_block_size <= 0) || (s->n_shift < 0)) {
@@ -3276,7 +3292,7 @@ lio_segment_t *segment_lun_create(void *arg)
     s->max_row_size = s->max_block_size;
     s->n_devices = 1;
     s->stripe_size = s->n_devices * s->chunk_size;
-    s->n_shift = 1;
+    s->n_shift = 0;
     s->rsq = NULL;
     s->grow_time = 0;
     s->grow_count = 0;

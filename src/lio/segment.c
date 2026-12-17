@@ -826,7 +826,7 @@ typedef struct {
 
 static int crypt_spot(crypt_rw_t *rwb, ex_off_t pos, crypt_spot_t *sp)
 {
-    ex_off_t sum, q, d, k, rend, chunk_size = rwb->info->chunk_size;
+    ex_off_t sum, q, d, k, dev, rend, chunk_size = rwb->info->chunk_size;
     int i;
 
     q = pos - rwb->buf_off;
@@ -851,6 +851,10 @@ static int crypt_spot(crypt_rw_t *rwb, ex_off_t pos, crypt_spot_t *sp)
     k = d / chunk_size;
     sp->coff = d % chunk_size;
     sp->chunk_lun = rwb->lun_offset[i] + k*rwb->info->stripe_size;
+    if ((rwb->n_shift > 0) && (rwb->n_devices > 1)) {  //** The devices rotate so the chunk moves within its stripe
+        dev = (rwb->chunk_dev[i] + (k % rwb->n_devices) * (rwb->n_shift % rwb->n_devices)) % rwb->n_devices;
+        sp->chunk_lun += (dev - rwb->chunk_dev[i]) * chunk_size;
+    }
     sp->lo = pos - sp->coff + ((k == 0) ? rwb->chunk_off[i] : 0);  //** The 1st chunk starts where the range does
     sp->hi = pos - sp->coff + chunk_size;
     rend = rwb->buf_off + sum + rwb->ex_iov[i].len;

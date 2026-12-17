@@ -30,7 +30,9 @@ typedef struct {
 
 //** State for the crypt next_block routines.  The buffer they're handed holds the n_ex ranges in ex_iov one after the
 //** other, starting at buf_off.  Range i starts chunk_off[i] bytes into a chunk that starts at lun_offset[i] in the
-//** segment, and each chunk after that is stripe_size further on.  Where a chunk starts in the segment sets its keystream.
+//** segment.  Each chunk after that is in the next stripe, so it's stripe_size further on.  If n_shift > 0 the devices
+//** also rotate by n_shift places each stripe, as a LUN's do.  Then the 1st chunk is in place chunk_dev[i] of its stripe,
+//** and the next one is n_shift places on, mod n_devices.  Where a chunk starts in the segment sets its keystream.
 typedef struct {
     crypt_info_t *info;
     ex_tbx_iovec_t *ex_iov;
@@ -43,7 +45,10 @@ typedef struct {
     ex_off_t curr_slot;
     ex_off_t *lun_offset;
     ex_off_t *chunk_off;
+    ex_off_t *chunk_dev;     //** Only used if n_shift > 0
     ex_off_t buf_off;
+    int n_shift;
+    int n_devices;
 } crypt_rw_t;
 
 typedef struct {
