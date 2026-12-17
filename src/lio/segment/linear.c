@@ -462,6 +462,64 @@ gop_op_generic_t *seglin_truncate(lio_segment_t *seg, data_attr_t *da, ex_off_t 
 }
 
 //***********************************************************************
+// Encryption state for a linear read or write: one entry per block op, freed when the read or write is done
+//***********************************************************************
+
+typedef struct {
+    int n;
+    tbx_tbuf_t *tbuffer;
+    crypt_rw_t *crwb;
+    ex_tbx_iovec_t *ex_iov;
+    ex_off_t *lun_offset;
+    ex_off_t *chunk_off;
+    char *cbuffer;
+} seglin_crypt_ops_t;
+
+//***********************************************************************
+// _seglin_crypt_ops_new - Makes room for the encryption state of each op a read or write of the ranges makes, one for
+//     each block a range touches.  Call it with the segment locked so a grow can't add ops after they're counted.
+//***********************************************************************
+
+static void _seglin_crypt_ops_new(seglin_priv_t *s, int n_iov, ex_tbx_iovec_t *iov, seglin_crypt_ops_t *co)
+{
+    tbx_isl_iter_t it;
+    ex_off_t lo, hi;
+    int i;
+
+    memset(co, 0, sizeof(seglin_crypt_ops_t));
+    for (i=0; i<n_iov; i++) {
+        lo = iov[i].offset;
+        hi = lo + iov[i].len - 1;
+        it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)&lo, (tbx_sl_key_t *)&hi);
+        while (tbx_isl_next(&it) != NULL) co->n++;
+    }
+    if (co->n == 0) return;
+
+    tbx_type_malloc_clear(co->tbuffer, tbx_tbuf_t, co->n);
+    tbx_type_malloc_clear(co->crwb, crypt_rw_t, co->n);
+    tbx_type_malloc_clear(co->ex_iov, ex_tbx_iovec_t, co->n);
+    tbx_type_malloc_clear(co->lun_offset, ex_off_t, co->n);
+    tbx_type_malloc_clear(co->chunk_off, ex_off_t, co->n);
+    tbx_type_malloc(co->cbuffer, char, s->stripe_size*co->n);
+}
+
+//***********************************************************************
+// _seglin_crypt_ops_free - Frees what _seglin_crypt_ops_new() made
+//***********************************************************************
+
+static void _seglin_crypt_ops_free(seglin_crypt_ops_t *co)
+{
+    if (co->n == 0) return;
+    tbx_free(co->tbuffer);
+    tbx_free(co->crwb);
+    tbx_free(co->ex_iov);
+    tbx_free(co->lun_offset);
+    tbx_free(co->chunk_off);
+    tbx_free(co->cbuffer);
+    co->n = 0;
+}
+
+//***********************************************************************
 // seglin_read - Read from a linear segment
 //***********************************************************************
 
@@ -469,32 +527,29 @@ gop_op_status_t seglin_read_func(void *arg, int id)
 {
     seglin_rw_t *sr = (seglin_rw_t *)arg;
     seglin_priv_t *s = (seglin_priv_t *)sr->seg->priv;
-    int n_isl = tbx_isl_count(s->isl);
-    int n_max = sr->n_iov*n_isl;
-    tbx_tbuf_t tbuffer[n_max];
-    crypt_rw_t  crwb[n_max];
-    ex_tbx_iovec_t  ex_iov[n_max];
-    ex_off_t  lun_offset[n_max];
-    ex_off_t  chunk_off[n_max];
+    seglin_crypt_ops_t co;
+    tbx_tbuf_t *tbuffer;
+    crypt_rw_t *crwb;
+    ex_tbx_iovec_t *ex_iov;
+    ex_off_t *lun_offset, *chunk_off;
     gop_op_generic_t *gop;
     gop_opque_t *q;
     seglin_slot_t *b;
     tbx_isl_iter_t it;
-    ex_off_t lo, hi, start, end, blen, bpos, loff;
+    ex_off_t lo, hi, start, end, blen, bpos, loff, rpos;
     gop_op_status_t err;
     char *cbuffer;
-    int i, j;
-
-    cbuffer = NULL;
-    if (s->crypt_enabled) {
-        tbx_type_malloc(cbuffer, char, s->stripe_size*n_max);
-    }
+    int i, j, nops, nops_before;
 
     segment_lock(sr->seg);
 
-    gop = NULL;
-    q = NULL;
-    bpos = sr->boff;
+    memset(&co, 0, sizeof(co));
+    if (s->crypt_enabled) _seglin_crypt_ops_new(s, sr->n_iov, sr->iov, &co);
+    tbuffer = co.tbuffer; crwb = co.crwb; ex_iov = co.ex_iov; lun_offset = co.lun_offset; chunk_off = co.chunk_off; cbuffer = co.cbuffer;
+
+    q = gop_opque_new();  //** Every op goes in the queue.  A range can touch any number of blocks
+    nops = 0;
+    rpos = sr->boff;  //** Where the current range starts in the buffer
 
     j = 0;
     for (i=0; i<sr->n_iov; i++) {
@@ -502,6 +557,7 @@ gop_op_status_t seglin_read_func(void *arg, int id)
         hi = lo + sr->iov[i].len - 1;
         it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)&lo, (tbx_sl_key_t *)&hi);
         b = (seglin_slot_t *)tbx_isl_next(&it);
+        nops_before = nops;
 
         log_printf(15, "seglin_read_op: START sid=" XIDT " lo=" XOT " hi=" XOT " b=%p used_size=" XOT " total_size=" XOT "\n", segment_id(sr->seg), lo, hi, b, s->used_size, s->total_size);
 
@@ -511,6 +567,7 @@ gop_op_status_t seglin_read_func(void *arg, int id)
             blen = end - start + 1;
             loff = start + b->seg_offset;
             start = start + b->cap_offset;
+            bpos = rpos + loff - lo;  //** Where this block's piece of the range goes in the buffer
 
             log_printf(15, "seglin_read: sid=" XIDT " bid=" XIDT " soff=" XOT " bpos=" XOT " blen=" XOT "\n", segment_id(sr->seg),
                        data_block_id(b->data), start, bpos, blen);
@@ -538,25 +595,24 @@ gop_op_status_t seglin_read_func(void *arg, int id)
                 gop = ds_read(b->data->ds, sr->da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_READ), start, sr->buffer, bpos, blen, sr->timeout);
             }
 
-            bpos = bpos + blen;
+            gop_opque_add(q, gop);
+            nops++;
 
             b = (seglin_slot_t *)tbx_isl_next(&it);
-            if ((b != NULL) && (q== NULL)) q = gop_opque_new();
-            if (q != NULL) gop_opque_add(q, gop);
         }
 
-        if (gop == NULL) {
+        if (nops == nops_before) {  //** No block has this range
             log_printf(0, " seg=" XIDT " read beyond EOF  curr_used_size=" XOT " curr_total_size=" XOT " requested lo=" XOT " hi=" XOT "\n",
                        segment_id(sr->seg), s->used_size, s->total_size, lo, hi);
         }
+        rpos += sr->iov[i].len;  //** The next range follows all of this one, even any part past the last block
     }
     segment_unlock(sr->seg);
 
-    if (q == NULL) {
-        if (gop == NULL) {
-            log_printf(0, "ERROR Nothing to do so return an error\n");
-            gop = gop_dummy(gop_failure_status);
-        }
+    if (nops == 0) {
+        log_printf(0, "ERROR Nothing to do so return an error\n");
+        gop_opque_free(q, OP_DESTROY);
+        gop = gop_dummy(gop_failure_status);
     } else {
         gop = opque_get_gop(q);
     }
@@ -580,9 +636,7 @@ gop_op_status_t seglin_read_func(void *arg, int id)
         segment_unlock(sr->seg);
     }
 
-    if (s->crypt_enabled) {
-        tbx_free(cbuffer);
-    }
+    _seglin_crypt_ops_free(&co);
 
     gop_free(gop, OP_DESTROY);
 
@@ -628,31 +682,28 @@ gop_op_generic_t *seglin_read(lio_segment_t *seg, data_attr_t *da, lio_segment_r
 int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t *rw_hints, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, int timeout)
 {
     seglin_priv_t *s = (seglin_priv_t *)seg->priv;
-    int n_isl = tbx_isl_count(s->isl);
-    int n_max = n_iov*n_isl;
+    seglin_crypt_ops_t co;
     gop_op_generic_t *gop;
     gop_opque_t *q;
     seglin_slot_t *b;
-    tbx_tbuf_t tbuffer[n_max];
-    crypt_rw_t  crwb[n_max];
-    ex_tbx_iovec_t  ex_iov[n_max];
-    ex_off_t  lun_offset[n_max];
-    ex_off_t  chunk_off[n_max];
+    tbx_tbuf_t *tbuffer;
+    crypt_rw_t *crwb;
+    ex_tbx_iovec_t *ex_iov;
+    ex_off_t *lun_offset, *chunk_off;
     tbx_isl_iter_t it;
-    ex_off_t lo, hi, start, end, blen, bpos, loff;
+    ex_off_t lo, hi, start, end, blen, bpos, loff, rpos;
     char *cbuffer;
-    int i, j, err;
-
-    cbuffer = NULL;
-    if (s->crypt_enabled) {
-        tbx_type_malloc(cbuffer, char, s->stripe_size*n_max);
-    }
+    int i, j, err, nops;
 
     segment_lock(seg);
 
-    gop = NULL;
-    q = NULL;
-    bpos = boff;
+    memset(&co, 0, sizeof(co));
+    if (s->crypt_enabled) _seglin_crypt_ops_new(s, n_iov, iov, &co);
+    tbuffer = co.tbuffer; crwb = co.crwb; ex_iov = co.ex_iov; lun_offset = co.lun_offset; chunk_off = co.chunk_off; cbuffer = co.cbuffer;
+
+    q = gop_opque_new();  //** Every op goes in the queue.  A range can touch any number of blocks
+    nops = 0;
+    rpos = boff;  //** Where the current range starts in the buffer
 
     j = 0;
     for (i=0; i<n_iov; i++) {
@@ -669,6 +720,7 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
             blen = end - start + 1;
             loff = start + b->seg_offset;
             start = start + b->cap_offset;
+            bpos = rpos + loff - lo;  //** Where this block's piece of the range goes in the buffer
 
             log_printf(15, "seglin_write_op: sid=" XIDT " bid=" XIDT " soff=" XOT " bpos=" XOT " blen=" XOT " seg_off=" XOT " seg_len=" XOT " seg_end=" XOT "\n", segment_id(seg),
                        data_block_id(b->data), start, bpos, blen, b->seg_offset, b->len, b->seg_end);
@@ -696,28 +748,24 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
                 gop = ds_write(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_WRITE), start, buffer, bpos, blen, timeout);
             }
 
-            bpos = bpos + blen;
+            gop_opque_add(q, gop);
+            nops++;
 
             b = (seglin_slot_t *)tbx_isl_next(&it);
-            if ((b != NULL) && (q== NULL)) q = gop_opque_new();
-            if (q != NULL) gop_opque_add(q, gop);
         }
+        rpos += iov[i].len;  //** The next range follows all of this one, even any part past the last block
         log_printf(15, "seglin_write_op: END sid=" XIDT " i=%d\n", segment_id(seg), i);
 
     }
     segment_unlock(seg);
 
-    if (q == NULL) {
-        if (gop == NULL) {
-            log_printf(0, "ERROR Nothing to do\n");
-            err = OP_STATE_FAILURE;
-        } else {
-            err = gop_sync_exec(gop);
-        }
+    if (nops == 0) {
+        log_printf(0, "ERROR Nothing to do\n");
+        err = OP_STATE_FAILURE;
     } else {
         err = opque_waitall(q);
-        gop_opque_free(q, OP_DESTROY);
     }
+    gop_opque_free(q, OP_DESTROY);
 
     if (err != OP_STATE_SUCCESS) {
         segment_lock(seg);
@@ -725,16 +773,15 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
         segment_unlock(seg);
     }
 
-    if (s->crypt_enabled) {
-        tbx_free(cbuffer);
-    }
+    _seglin_crypt_ops_free(&co);
 
     return(err);
 }
 
 
 //***********************************************************************
-//  seglin_write_func - Expands and writes to the segment
+//  seglin_write_func - Expands and writes to the segment.  If the segment can't be grown to hold the
+//     whole write, nothing is written and it fails.  Only a write that works extends the used size.
 //***********************************************************************
 
 gop_op_status_t seglin_write_func(void *arg, int id)
@@ -760,10 +807,22 @@ gop_op_status_t seglin_write_func(void *arg, int id)
     if (maxpos >= s->total_size) { //** Need to grow it first
         segment_lock(sw->seg);
         new_size = maxpos + s->excess_block_size;
+        if (new_size <= maxpos) new_size = maxpos + 1;  //** Has to hold the last byte even with no excess
         if (s->total_size < new_size) {  //** Check again within the lock
             log_printf(15, " seg=" XIDT " GROWING  curr_used_size=" XOT " curr_total_size=" XOT " new_size=" XOT " requested maxpos=" XOT "\n",
                        segment_id(sw->seg), s->used_size, s->total_size, new_size, maxpos);
-            _sl_truncate(sw->seg, sw->da, new_size, sw->timeout);
+            status = _sl_truncate(sw->seg, sw->da, new_size, sw->timeout);
+            if (status.op_status != OP_STATE_SUCCESS) {
+                log_printf(0, "ERROR seg=" XIDT " grow failed. curr_total_size=" XOT " new_size=" XOT "\n", segment_id(sw->seg), s->total_size, new_size);
+            }
+        }
+
+        //** A grow can fail and still add the blocks, if only the write of each new block's last byte failed.  So go by
+        //** the size.  If the write still doesn't fit, nothing is written and the used size stays the same.
+        if (maxpos >= s->total_size) {
+            log_printf(0, "ERROR seg=" XIDT " the write doesn't fit so it fails. curr_total_size=" XOT " requested maxpos=" XOT "\n", segment_id(sw->seg), s->total_size, maxpos);
+            segment_unlock(sw->seg);
+            return(gop_failure_status);
         }
         segment_unlock(sw->seg);
     }
@@ -776,8 +835,9 @@ gop_op_status_t seglin_write_func(void *arg, int id)
     segment_lock(sw->seg);
     log_printf(15, "seglin_write_func: oldused=" XOT " maxpos=" XOT "\n", s->used_size, maxpos);
 
+    //** Only a write that worked extends the used size.  Otherwise the segment would look bigger than what was written
     maxpos++;
-    if (maxpos > s->used_size) s->used_size = maxpos;
+    if ((err == OP_STATE_SUCCESS) && (maxpos > s->used_size)) s->used_size = maxpos;
 
     if (err == OP_STATE_SUCCESS) {
         status = gop_success_status;
@@ -1711,6 +1771,7 @@ lio_segment_t *segment_linear_create(void *arg)
     s->max_block_size = 10*1024*1024;;
     s->excess_block_size = 1*1024*1024;
     s->n_rid_default = 1;
+    s->stripe_size = 1;  //** No encryption, so any size works.  The block and segment sizes are rounded to it
     s->rsq = NULL;
 
     generate_ex_id(&(seg->header.id));
