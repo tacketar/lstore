@@ -17,6 +17,7 @@
 #define _log_module_index 112
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -494,6 +495,9 @@ char *tbx_stk_unescape_strndup(char escape_char, char *data, int len)
 //***********************************************************************
 // split_token_into_number_and_scale - Splits the token into
 //    the number portion of the string and returns the scale factor.
+//    The scale is K, M, G, T, P or E, in either case, for powers of 1000,
+//    or with an i after it, like Ki, for powers of 1024.  A b is 1.  They go
+//    up to E since tbx_stk_pretty_print_int_with_scale() uses them all.
 //    NOTE:  The provided token is MODIFIED!
 //***********************************************************************
 
@@ -537,6 +541,16 @@ int64_t split_token_into_number_and_scale(char *token)
         base = base * base * base * base;
         token[len-1] = 0;
         break;
+    case 'P':
+    case 'p':
+        base = base * base * base * base * base;
+        token[len-1] = 0;
+        break;
+    case 'E':
+    case 'e':
+        base = base * base * base * base * base * base;  //** 1000^6 and 1024^6 still fit in an int64_t
+        token[len-1] = 0;
+        break;
     default :
         base = 1;
     }
@@ -547,25 +561,42 @@ int64_t split_token_into_number_and_scale(char *token)
 //***********************************************************************
 // string_get_integer - Parses the string and returns the integer.
 //      The string can include a scale unit
+//
+//      A value too big for an int64_t, either the number or once it's
+//      scaled, is an error.  Like strtoll() it returns INT64_MAX, or
+//      INT64_MIN if it's negative, and sets errno to ERANGE.  errno is left
+//      alone otherwise.  The error is logged and printed on stderr.  Before,
+//      a scaled value wrapped, so 10000P came back negative.  A string
+//      without a number is 0.  It used to be whatever was on the stack.
 //***********************************************************************
 
 int64_t tbx_stk_string_get_integer(char *value)
 {
     char string[100];
     int64_t scale, n;
+    int save_errno = errno;
 
     strncpy(string, value, sizeof(string)-1);
     string[sizeof(string)-1] = '\0';
     scale = split_token_into_number_and_scale(string);
-    sscanf(string, I64T, &n);
-    n = scale * n;
+    errno = 0;
+    n = strtoll(string, NULL, 10);
+    if ((errno != ERANGE) && (n <= INT64_MAX / scale) && (n >= INT64_MIN / scale)) {
+        errno = save_errno;
+        return(n * scale);
+    }
 
+    n = (n < 0) ? INT64_MIN : INT64_MAX;
+    log_printf(0, "ERROR: %s is too big for a 64-bit integer.  Using " I64T "\n", value, n);
+    fprintf(stderr, "ERROR: %s is too big for a 64-bit integer.  Using " I64T "\n", value, n);
+    errno = ERANGE;
     return(n);
 }
 
 //***********************************************************************
 // string_get_double - Parses the string and returns the double.
-//      The string can include a scale unit
+//      The string can include a scale unit.  A string without a number is 0.
+//      It used to be whatever was on the stack.
 //***********************************************************************
 
 double tbx_stk_string_get_double(char *value)
@@ -576,6 +607,7 @@ double tbx_stk_string_get_double(char *value)
     strncpy(string, value, sizeof(string)-1);
     string[sizeof(string)-1] = '\0';
     scale = split_token_into_number_and_scale(string);
+    n = 0;  //** sscanf() leaves it alone if there's no number
     sscanf(string, "%lf", &n);
     n = scale * n;
 
