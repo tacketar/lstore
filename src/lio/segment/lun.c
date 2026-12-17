@@ -1164,7 +1164,7 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
     int i, j, k, n_stripes, start_stripe, end_stripe;
     ex_off_t lo, hi, nleft, pos, chunk_off, chunk_end, stripe_off, begin, end, nbytes;
     int err, dev, ss, stripe_shift;
-    ex_off_t offset[s->n_devices], len[s->n_devices], lun_offset[s->n_devices];
+    ex_off_t offset[s->n_devices], len[s->n_devices], lun_offset[s->n_devices], chunk_begin[s->n_devices];
     tbx_tbuf_var_t tbv;
 
     lo = start;
@@ -1212,6 +1212,7 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
                 if (offset[i] == -1) { //** 1st time it's used so set the offset
                     offset[i] = b->block[i].cap_offset + ss * s->chunk_size + begin;  //** Offset is relative to the start of the block in the allocation
                     lun_offset[i] = b->seg_offset + chunk_off;
+                    chunk_begin[i] = begin;  //** Where the device's range starts in that chunk
                 }
                 len[i] += nbytes;
 
@@ -1253,10 +1254,10 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
                 rw_buf[i].c_ex = k;
                 if (rw_buf[i].crwb.n_ex == 0) {
                     tbx_type_malloc(rw_buf[i].crwb.ex_iov, ex_tbx_iovec_t, k);
-                    if (s->crypt_enabled) { tbx_type_malloc(rw_buf[i].crwb.lun_offset, ex_off_t, k); }
+                    if (s->crypt_enabled) { tbx_type_malloc(rw_buf[i].crwb.lun_offset, ex_off_t, k); tbx_type_malloc(rw_buf[i].crwb.chunk_off, ex_off_t, k); }
                 } else {
                     tbx_type_realloc(rw_buf[i].crwb.ex_iov, ex_tbx_iovec_t, k);
-                    if (s->crypt_enabled) { tbx_type_realloc(rw_buf[i].crwb.lun_offset, ex_off_t, k); }
+                    if (s->crypt_enabled) { tbx_type_realloc(rw_buf[i].crwb.lun_offset, ex_off_t, k); tbx_type_realloc(rw_buf[i].crwb.chunk_off, ex_off_t, k); }
                 }
             }
             k = 0;  //** Flag used to see if we grew an existing op
@@ -1267,7 +1268,10 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
                 }
             }
             if (k == 0) { //** new op
-                if (s->crypt_enabled) rw_buf[i].crwb.lun_offset[j] = lun_offset[i];
+                if (s->crypt_enabled) {
+                    rw_buf[i].crwb.lun_offset[j] = lun_offset[i];
+                    rw_buf[i].crwb.chunk_off[j] = chunk_begin[i];
+                }
                 rw_buf[i].crwb.ex_iov[j].offset = offset[i];
                 rw_buf[i].crwb.ex_iov[j].len = len[i];
                 rw_buf[i].crwb.n_ex++;
@@ -1775,7 +1779,7 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
 
                     if (s->crypt_enabled) tbx_free(rwb_table[j+i].crwb.crypt_buffer);
                     tbx_free(rwb_table[j+i].crwb.ex_iov);
-                    if (s->crypt_enabled) tbx_free(rwb_table[j+i].crwb.lun_offset);
+                    if (s->crypt_enabled) { tbx_free(rwb_table[j+i].crwb.lun_offset); tbx_free(rwb_table[j+i].crwb.chunk_off); }
                     log_printf(15, "end stage i=%d gid=%d gop_completed_successfully=%d nerr=%d\n", i, gop_id(rwb_table[j+i].gop), gop_completed_successfully(rwb_table[j+i].gop), nerr);
                 }
 

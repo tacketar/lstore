@@ -28,18 +28,22 @@ typedef struct {
     char *crypt_key;
 } crypt_info_t;
 
+//** State for the crypt next_block routines.  The buffer they're handed holds the n_ex ranges in ex_iov one after the
+//** other, starting at buf_off.  Range i starts chunk_off[i] bytes into a chunk that starts at lun_offset[i] in the
+//** segment, and each chunk after that is stripe_size further on.  Where a chunk starts in the segment sets its keystream.
 typedef struct {
     crypt_info_t *info;
     ex_tbx_iovec_t *ex_iov;
-    char *crypt_buffer;
-    tbx_tbuf_t tbuf_crypt;
+    char *crypt_buffer;      //** A chunk's worth of space for the piece of a chunk being worked on
+    tbx_tbuf_t tbuf_crypt;   //** The caller's buffer holding the plain text
     int n_ex;
-    int crypt_flush;
-    ex_off_t prev_bufoff;
-    ex_off_t prev_lunoff;
-    ex_off_t slot_total_pos;
+    int crypt_flush;         //** Set for the final call after a read, which finishes the last piece
+    ex_off_t prev_bufoff;    //** Where the piece in crypt_buffer starts in the buffer, or -1
+    ex_off_t slot_total_pos; //** Where range curr_slot starts, from buf_off
     ex_off_t curr_slot;
     ex_off_t *lun_offset;
+    ex_off_t *chunk_off;
+    ex_off_t buf_off;
 } crypt_rw_t;
 
 typedef struct {

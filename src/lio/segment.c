@@ -760,7 +760,7 @@ int crypt_loadkeys(crypt_info_t *cinfo, tbx_inip_file_t *fd, const char *grp, in
     cinfo->chunk_size = chunk_size;
     cinfo->stripe_size = stripe_size;
     cinfo->crypt_chunk_scale = cinfo->chunk_size / 64;
-    if (cinfo->stripe_size % 64) cinfo->crypt_chunk_scale++;
+    if (cinfo->chunk_size % 64) cinfo->crypt_chunk_scale++;
 
     cinfo->crypt_key = tbx_inip_get_string(fd, grp, "crypt_key", NULL);
     cinfo->crypt_nonce = tbx_inip_get_string(fd, grp, "crypt_nonce", NULL);
@@ -812,174 +812,164 @@ void crypt_regenkeys(crypt_info_t *cinfo)
 }
 
 //*******************************************************************************
-// crypt_read_op_next_block - Transfer buffer function to handle reading an
-//        encryption at rest data stream
+// crypt_spot - Finds where buffer position pos is for the crypt next_block routines.  See crypt_rw_t for the layout.
+//     It returns the buffer positions [lo, hi) that are in the same range and chunk as pos, where pos is in the chunk,
+//     and where the chunk starts in the segment.  It's -1 if pos isn't in a range.
+//*******************************************************************************
+
+typedef struct {
+    ex_off_t lo;         //** Buffer positions [lo, hi) are in the same range and chunk as pos
+    ex_off_t hi;
+    ex_off_t coff;       //** Where pos is in the chunk
+    ex_off_t chunk_lun;  //** Where the chunk starts in the segment
+} crypt_spot_t;
+
+static int crypt_spot(crypt_rw_t *rwb, ex_off_t pos, crypt_spot_t *sp)
+{
+    ex_off_t sum, q, d, k, rend, chunk_size = rwb->info->chunk_size;
+    int i;
+
+    q = pos - rwb->buf_off;
+    if (q < 0) return(-1);
+
+    //** Find the range.  The search starts at the one found last time unless that's past pos
+    sum = rwb->slot_total_pos;
+    if ((q < sum) || (rwb->curr_slot < 0) || (rwb->curr_slot >= rwb->n_ex)) {
+        sum = 0;
+        rwb->curr_slot = 0;
+    }
+    for (i=rwb->curr_slot; i<rwb->n_ex; i++) {
+        if (q < sum + rwb->ex_iov[i].len) break;
+        sum += rwb->ex_iov[i].len;
+    }
+    if (i >= rwb->n_ex) return(-1);
+    rwb->curr_slot = i;
+    rwb->slot_total_pos = sum;
+
+    //** Then the chunk in the range
+    d = rwb->chunk_off[i] + (q - sum);  //** From the start of the range's 1st chunk
+    k = d / chunk_size;
+    sp->coff = d % chunk_size;
+    sp->chunk_lun = rwb->lun_offset[i] + k*rwb->info->stripe_size;
+    sp->lo = pos - sp->coff + ((k == 0) ? rwb->chunk_off[i] : 0);  //** The 1st chunk starts where the range does
+    sp->hi = pos - sp->coff + chunk_size;
+    rend = rwb->buf_off + sum + rwb->ex_iov[i].len;
+    if (sp->hi > rend) sp->hi = rend;
+
+    return(0);
+}
+
+//*******************************************************************************
+// crypt_xor - Encrypts or decrypts bytes [lo, hi) of the chunk in crypt_buffer that starts at chunk_lun in the segment.
+//     The keystream is the chunk's, starting at the 64 byte block holding lo.  So it's the same as doing the whole chunk.
+//*******************************************************************************
+
+static void crypt_xor(crypt_rw_t *rwb, ex_off_t chunk_lun, ex_off_t lo, ex_off_t hi)
+{
+    crypt_info_t *ci = rwb->info;
+    ex_off_t b0 = (lo / 64) * 64;
+    uint64_t ic;
+
+    ic = chunk_lun / ci->chunk_size;
+    ic = ic * ci->crypt_chunk_scale + b0 / 64;
+    crypto_stream_xchacha20_xor_ic((unsigned char *)rwb->crypt_buffer + b0, (unsigned char *)rwb->crypt_buffer + b0, hi - b0, (unsigned char *)ci->crypt_nonce, ic, (unsigned char *)ci->crypt_key);
+}
+
+//*******************************************************************************
+// crypt_read_finish - Decrypts the piece of a chunk that was read into crypt_buffer and copies it to the caller's
+//     buffer.  A piece that's all 0's is taken to be a hole that was never written, so it's left as 0's.  A whole
+//     chunk of written data is never all 0's but a few bytes can be.  Then that part of crypt_buffer is cleared for
+//     the next piece.
+//*******************************************************************************
+
+static void crypt_read_finish(crypt_rw_t *rwb)
+{
+    crypt_spot_t sp;
+    tbx_tbuf_t tbc;
+    ex_off_t clo, chi, i;
+
+    if (rwb->prev_bufoff < 0) return;
+
+    if (crypt_spot(rwb, rwb->prev_bufoff, &sp) == 0) {
+        clo = sp.coff;  //** prev_bufoff is where the piece starts so it's sp.lo
+        chi = clo + sp.hi - sp.lo;
+        for (i=clo; i<chi; i++) {
+            if (rwb->crypt_buffer[i] != 0) break;
+        }
+        if (i < chi) crypt_xor(rwb, sp.chunk_lun, clo, chi);
+
+        tbx_tbuf_single(&tbc, rwb->info->chunk_size, rwb->crypt_buffer);
+        tbx_tbuf_copy(&tbc, clo, &(rwb->tbuf_crypt), sp.lo, sp.hi - sp.lo, 1);
+
+        i = (clo / 64) * 64;  //** crypt_xor() started at the block holding clo
+        memset(rwb->crypt_buffer + i, 0, chi - i);
+    }
+
+    rwb->prev_bufoff = -1;
+}
+
+//*******************************************************************************
+// crypt_read_op_next_block - Transfer buffer function to handle reading an encryption at rest data stream.  Each piece
+//     of a chunk, the part of a range in one chunk, is read into crypt_buffer at its place in the chunk.  When the
+//     next piece starts, or for the final call with crypt_flush set, it's decrypted and copied to the caller's buffer.
+//     A position that's not in a range is TBUFFER_OUTOFSPACE.
 //*******************************************************************************
 
 int crypt_read_op_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
 {
     crypt_rw_t  *rwb = (crypt_rw_t *)tb->arg;
-    tbx_tbuf_t tbc;
-    int i, slot;
-    size_t sum, ds;
-    uint64_t loff, mod, page_off, poff2, lun_offset;
+    crypt_spot_t sp;
 
-    //** See if we have a previous block to process
-    page_off = pos / rwb->info->chunk_size;
-    poff2 = page_off * rwb->info->stripe_size;
-    page_off *= rwb->info->chunk_size;
-    if (rwb->crypt_flush == 1) {
-        if (rwb->prev_bufoff < 0) return (TBUFFER_OK);
-    }
-    if (rwb->prev_bufoff < 0) {
-        lun_offset = rwb->lun_offset[0] + poff2;
-        sum = 0;
-        slot = 0;
-        goto next;
-    } else if ((rwb->prev_bufoff == (int64_t)page_off) && (rwb->crypt_flush == 0)) {
-        lun_offset = rwb->prev_lunoff;
-        sum = rwb->slot_total_pos;
-        slot = rwb->curr_slot;
-        goto next;
+    if (rwb->crypt_flush) {  //** The read's done so finish the last piece.  tbv isn't used
+        crypt_read_finish(rwb);
+        return(TBUFFER_OK);
     }
 
-    //** Need to figure out the crypt counter
-    //** Update our position in the total table;
-    sum = rwb->slot_total_pos;
-    if (pos < sum) {
-        sum = 0;
-        rwb->curr_slot = 0;
+    if (crypt_spot(rwb, pos, &sp) != 0) return(TBUFFER_OUTOFSPACE);
+    if (rwb->prev_bufoff != sp.lo) {  //** Starting a new piece
+        crypt_read_finish(rwb);
+        rwb->prev_bufoff = sp.lo;
     }
 
-    slot = rwb->curr_slot;
-    for (i=rwb->curr_slot; i<rwb->n_ex; i++) {
-        ds = sum + rwb->ex_iov[i].len;
-        if (ds > pos) {
-            slot = i;
-            break;
-        }
-        sum = ds;
-    }
-
-    lun_offset = rwb->lun_offset[slot] + poff2;
-
-    //** check if we have an empty block. If so just copy it over
-    for (i=0; i<rwb->info->chunk_size; i++) {
-        if (rwb->crypt_buffer[i] != 0) goto non_zero;
-    }
-    goto blanks;  //** If we made it here then we have all blanks
-
-non_zero:
-    //** and LUN offset
-    loff = rwb->prev_lunoff / rwb->info->chunk_size;
-    loff *= rwb->info->crypt_chunk_scale;
-
-    //** then decrypt it
-    crypto_stream_xchacha20_xor_ic((unsigned char *)rwb->crypt_buffer, (unsigned char *)rwb->crypt_buffer, rwb->info->chunk_size, (unsigned char *)rwb->info->crypt_nonce, loff, (unsigned char *)rwb->info->crypt_key);
-
-blanks:
-    //** And finally copy it back to the use buffer
-    tbx_tbuf_single(&tbc, rwb->info->chunk_size, rwb->crypt_buffer);
-    tbx_tbuf_copy(&tbc, 0, &(rwb->tbuf_crypt), rwb->prev_bufoff, rwb->info->chunk_size, 1);
-
-    if (rwb->crypt_flush) return(TBUFFER_OK);   //** Kick out since this is just the final call to flush the buffer
-
-    //** Reset the buffer
-    memset(rwb->crypt_buffer, 0, rwb->info->chunk_size);
-
-next:
-    //** Set things up for the next round
-    rwb->prev_bufoff = page_off;
-    rwb->prev_lunoff = lun_offset;
-
-    //** And configure the tbv for the next op
-    rwb->slot_total_pos = sum;
-    rwb->curr_slot = slot;
     tbv->n_iov = 1;
     tbv->buffer = &(tbv->priv.single);
-    mod = pos % rwb->info->chunk_size;
-    if (rwb->info->chunk_size > (int64_t)(mod + tbv->nbytes)) {
-        tbv->priv.single.iov_len = tbv->nbytes;
-        tbv->priv.single.iov_base = rwb->crypt_buffer + mod;
-        tbv->nbytes = tbv->priv.single.iov_len;
-    } else {
-        tbv->priv.single.iov_len = rwb->info->chunk_size - mod;
-        tbv->priv.single.iov_base = rwb->crypt_buffer + mod;
-        tbv->nbytes = tbv->priv.single.iov_len;
-    }
+    tbv->priv.single.iov_base = rwb->crypt_buffer + sp.coff;
+    tbv->priv.single.iov_len = sp.hi - pos;
+    if (tbv->priv.single.iov_len > tbv->nbytes) tbv->priv.single.iov_len = tbv->nbytes;
+    tbv->nbytes = tbv->priv.single.iov_len;
 
     return(TBUFFER_OK);
 }
 
 
 //*******************************************************************************
-// crypt_write_op_next_block - Transfer buffer function to handle writing an
-//         encryption at rest data stream
+// crypt_write_op_next_block - Transfer buffer function to handle writing an encryption at rest data stream.  When a
+//     new piece of a chunk starts, the part of a range in one chunk, it's copied from the caller's buffer into
+//     crypt_buffer at its place in the chunk and encrypted.  What's handed back comes from there.  A position that's
+//     not in a range is TBUFFER_OUTOFSPACE.
 //*******************************************************************************
 
 int crypt_write_op_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
 {
     crypt_rw_t  *rwb = (crypt_rw_t *)tb->arg;
+    crypt_spot_t sp;
     tbx_tbuf_t tbc;
-    int i, slot;
-    size_t sum, ds, nbytes;
-    uint64_t loff, mod, page_off, poff2, lun_offset;
+    ex_off_t clo;
 
-    page_off = pos / rwb->info->chunk_size;
-    poff2 = page_off * rwb->info->stripe_size;
-    page_off *= rwb->info->chunk_size;
-    mod = pos % rwb->info->chunk_size;
-    if (rwb->prev_bufoff == (int64_t)page_off) { //** Same page were already got encrypted so just return the partial buf
-        tbv->n_iov = 1;
-        nbytes = rwb->info->chunk_size - mod;
-        tbv->buffer = &(tbv->priv.single);
-        tbv->priv.single.iov_len = (nbytes > tbv->nbytes) ? tbv->nbytes : nbytes;  //** return just enough bytes to hit the buffer
-        tbv->priv.single.iov_base = rwb->crypt_buffer + mod;
-        tbv->nbytes = tbv->priv.single.iov_len;
-        return(TBUFFER_OK);
+    if (crypt_spot(rwb, pos, &sp) != 0) return(TBUFFER_OUTOFSPACE);
+    if (rwb->prev_bufoff != sp.lo) {  //** A new piece so encrypt it
+        clo = sp.coff - (pos - sp.lo);
+        tbx_tbuf_single(&tbc, rwb->info->chunk_size, rwb->crypt_buffer);
+        tbx_tbuf_copy(&(rwb->tbuf_crypt), sp.lo, &tbc, clo, sp.hi - sp.lo, 1);
+        crypt_xor(rwb, sp.chunk_lun, clo, clo + sp.hi - sp.lo);
+        rwb->prev_bufoff = sp.lo;
     }
 
-    //** Need to figure out the crypt counter
-    //** Update our position in the total table;
-    sum = tbv->priv.slot_total_pos;
-    if (pos < sum) {
-        sum = 0;
-        tbv->priv.curr_slot = 0;
-    }
-
-    slot = tbv->priv.curr_slot;
-    for (i=tbv->priv.curr_slot; i<rwb->n_ex; i++) {
-        ds = sum + rwb->ex_iov[i].len;
-        if (ds > pos) {
-            slot = i;
-            break;
-        }
-        sum = ds;
-    }
-
-    //** Found my slot
-    tbv->priv.slot_total_pos = sum;
-    tbv->priv.curr_slot = slot;
-
-    //** and LUN offset
-    lun_offset = rwb->lun_offset[slot] + poff2;
-    loff = lun_offset / rwb->info->chunk_size;
-    loff *= rwb->info->crypt_chunk_scale;
-
-    //** Copy it from the user buffer into the buffer used for IBP writes
-    tbx_tbuf_single(&tbc, rwb->info->chunk_size, rwb->crypt_buffer);
-    tbx_tbuf_copy(&(rwb->tbuf_crypt), page_off, &tbc, 0, rwb->info->chunk_size, 1);
-
-    //** then encrypt it
-    crypto_stream_xchacha20_xor_ic((unsigned char *)rwb->crypt_buffer, (unsigned char *)rwb->crypt_buffer, rwb->info->chunk_size, (unsigned char *)rwb->info->crypt_nonce, loff, (unsigned char *)rwb->info->crypt_key);
-
-    //** And configure the tbv for the next op
-    rwb->prev_bufoff = page_off;
     tbv->n_iov = 1;
-    nbytes = rwb->info->chunk_size - mod;
     tbv->buffer = &(tbv->priv.single);
-    tbv->priv.single.iov_len = (nbytes > tbv->nbytes) ? tbv->nbytes : nbytes;  //** return just enough bytes to hit the buffer
-    tbv->priv.single.iov_base = rwb->crypt_buffer + mod;
+    tbv->priv.single.iov_base = rwb->crypt_buffer + sp.coff;
+    tbv->priv.single.iov_len = sp.hi - pos;
+    if (tbv->priv.single.iov_len > tbv->nbytes) tbv->priv.single.iov_len = tbv->nbytes;
     tbv->nbytes = tbv->priv.single.iov_len;
 
     return(TBUFFER_OK);

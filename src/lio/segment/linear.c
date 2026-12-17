@@ -475,6 +475,7 @@ gop_op_status_t seglin_read_func(void *arg, int id)
     crypt_rw_t  crwb[n_max];
     ex_tbx_iovec_t  ex_iov[n_max];
     ex_off_t  lun_offset[n_max];
+    ex_off_t  chunk_off[n_max];
     gop_op_generic_t *gop;
     gop_opque_t *q;
     seglin_slot_t *b;
@@ -521,8 +522,11 @@ gop_op_status_t seglin_read_func(void *arg, int id)
                 crwb[j].prev_bufoff = -1;  //** Reset the state
                 crwb[j].n_ex = 1;
                 crwb[j].lun_offset = lun_offset + j;
+                crwb[j].chunk_off = chunk_off + j;
+                crwb[j].buf_off = bpos;  //** The op's range starts there in the buffer
                 crwb[j].crypt_flush = 0;
-                lun_offset[j] = loff;
+                lun_offset[j] = loff - (loff % s->cinfo.chunk_size);  //** Where the chunk holding the 1st byte starts
+                chunk_off[j] = loff % s->cinfo.chunk_size;
                 crwb[j].ex_iov = ex_iov + j;
                 ex_iov[j].offset = start; ex_iov[j].len = blen;
                 crwb[j].crypt_buffer = cbuffer + j*s->stripe_size;
@@ -633,6 +637,7 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
     crypt_rw_t  crwb[n_max];
     ex_tbx_iovec_t  ex_iov[n_max];
     ex_off_t  lun_offset[n_max];
+    ex_off_t  chunk_off[n_max];
     tbx_isl_iter_t it;
     ex_off_t lo, hi, start, end, blen, bpos, loff;
     char *cbuffer;
@@ -675,7 +680,10 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
                 crwb[j].prev_bufoff = -1;  //** Reset the state
                 crwb[j].n_ex = 1;
                 crwb[j].lun_offset = lun_offset + j;
-                lun_offset[j] = loff;
+                crwb[j].chunk_off = chunk_off + j;
+                crwb[j].buf_off = bpos;  //** The op's range starts there in the buffer
+                lun_offset[j] = loff - (loff % s->cinfo.chunk_size);  //** Where the chunk holding the 1st byte starts
+                chunk_off[j] = loff % s->cinfo.chunk_size;
                 crwb[j].ex_iov = ex_iov + j;
                 ex_iov[j].offset = start; ex_iov[j].len = blen;
                 crwb[j].crypt_buffer = cbuffer + j*s->stripe_size;
