@@ -41,6 +41,7 @@
 #include <tbx/transfer_buffer.h>
 #include <tbx/type_malloc.h>
 #include <errno.h>
+#include <limits.h>
 #include <unistd.h>
 
 #include "ex3.h"
@@ -128,6 +129,7 @@ gop_op_status_t segfile_rw_func(void *arg, int id)
                 err_cnt++;
                 break;
             }
+            if (tbv.n_iov > IOV_MAX) tbv.n_iov = IOV_MAX;  //** readv()/writev() take at most IOV_MAX pieces.  The loop goes on from where they stop
             blen = tbv.nbytes;
             if (srw->mode == 0) {
                 nbytes = tbx_io_readv(fileno(fd), tbv.buffer, tbv.n_iov);
