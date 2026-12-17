@@ -151,7 +151,11 @@ apr_size_t my_read(tbx_net_sock_t *sock, tbx_tbuf_t *buf, apr_size_t pos, apr_si
 
     do {
         tbv.nbytes = len;
-        tbx_tbuf_next(buf, pos, &tbv);
+        if (tbx_tbuf_next(buf, pos, &tbv) != TBUFFER_OK) {  //** The buffer has nothing there to read into
+            log_printf(0, "ERROR: s->fd=%d the buffer has nothing at pos=%zu len=%zu\n", sock->fd, (size_t)pos, (size_t)len);
+            *count = 0;
+            return(APR_EINVAL);
+        }
         if (tbv.n_iov > IOV_MAX) tbv.n_iov = IOV_MAX;  //** Make sure we don't have to many entries
         n = tbx_io_readv(sock->fd, tbv.buffer, tbv.n_iov);
         leni=tbv.buffer[0].iov_len;
@@ -192,7 +196,11 @@ apr_size_t my_write(tbx_net_sock_t *sock, tbx_tbuf_t *buf, apr_size_t bpos, apr_
 
     do {
         tbv.nbytes = len;
-        tbx_tbuf_next(buf, bpos, &tbv);
+        if (tbx_tbuf_next(buf, bpos, &tbv) != TBUFFER_OK) {  //** The buffer has nothing there to write
+            log_printf(0, "ERROR: s->fd=%d the buffer has nothing at bpos=%zu len=%zu\n", sock->fd, (size_t)bpos, (size_t)len);
+            *count = 0;
+            return(APR_EINVAL);
+        }
         if (tbv.n_iov > IOV_MAX) tbv.n_iov = IOV_MAX;  //** Make sure we don't have to many entries
         n = tbx_io_writev(sock->fd, tbv.buffer, tbv.n_iov);
         leni=tbv.buffer->iov_len;
@@ -234,6 +242,7 @@ long int sock_write(net_sock_t *nsock, tbx_tbuf_t *buf, size_t bpos, size_t len,
     if (sock->fd == -1) return(-1);
 
     err = my_write(sock, buf, bpos, len, &nbytes);
+    if (err == APR_EINVAL) return(-1);  //** The buffer can't supply it, or writev() said the pieces are bad.  Waiting won't help
     if (err != APR_SUCCESS) {
         ewait = sock_io_wait(sock, tm, SOCK_WAIT_WRITE);
         my_write(sock, buf, bpos, len, &nbytes);
@@ -257,6 +266,7 @@ long int sock_read(net_sock_t *nsock, tbx_tbuf_t *buf, size_t bpos, size_t len, 
     if (sock->fd == -1) return(-1);
 
     err = my_read(sock, buf, bpos, len, &nbytes);
+    if (err == APR_EINVAL) return(-1);  //** The buffer can't hold it, or readv() said the pieces are bad.  Waiting won't help
     if (err != APR_SUCCESS) {
         ewait = sock_io_wait(sock, tm, SOCK_WAIT_READ);
         my_read(sock, buf, bpos, len, &nbytes);
