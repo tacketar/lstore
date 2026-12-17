@@ -5,7 +5,7 @@ object service. There are C programs that use the LIO API, Python programs that 
 and scripts that set up, run and clean up after them. There are also two long regression runs and a short one.
 
 Unlike the unit tests in `test/`, almost all of these need a working LStore system: a LIO config, a server and two
-directories to work in. The exceptions are `osl` and `lkw` (through `osl.sh`), which run the server's object service
+directories to work in. The exceptions are `osl`, `lkw` and `osacl` (through `osl.sh`), which run the server's object service
 code inside the test process against a local directory.
 
 **The harness is NOT part of any package.** The CMake build doesn't build or install anything here, so none of it is
@@ -168,7 +168,7 @@ All three take sections as arguments (`./run_links.sh hl locks`) and run all of 
 | `wrapper` | `sdw.sh` in both areas, with an extra wrapper mount entry (`--fs <prefix>/<top>:/<top>`) |
 | `symdirs` | `hl_test`'s symlinked directory modes: plain, with the attribute cache, with lock mode 2 |
 | `hl` | 22 `hl_test` modes in both areas (`fifo` with FIFOs and sockets turned on), 11 with the attribute cache, 10 with lock mode 2 |
-| `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh`, `osrm.sh` |
+| `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh`, `osrm.sh`, `osl.sh osacl` |
 | `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level, `rmwrite` (a file removed by another process while it's being written) on both APIs, and on low-level in the encrypted area |
 | `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server, `oscopy.sh` in-process and in both areas |
 
@@ -351,6 +351,14 @@ removes are tried with `osl/pacl_rw.cfg`, where `/w` is writable and `/r` is rea
 removed has to be decided by where the link is, not by what it points to: a link in `/w` to a file in `/r` can be
 removed, and a link in `/r` to a file in `/w` can't. Neither remove may touch what the link points to. Renames out of
 `/r`, into it, and over a file in it have to fail with `EACCES` and leave both names as they were.
+
+**`osacl`** (`osl.sh osacl visible 0 1`) checks what an account can do, in-process, with an object it can only read
+(`/osacl_ro`) or only see the name of (`/osacl_none`). Each is its own path ACL prefix in `osl/pacl.cfg`, and the other
+account, `acl_reader`, is a copy of the test's creds with its ids changed. It mustn't be able to open either for
+writing or with a write lock, change their attributes, or set or clear their exec bits. Nor can it hardlink either to
+`/osacl_hl`, where it can write, and change the exnode through that name. It can read everything on `/osacl_ro`, but
+only the attributes other than the exnode and the data in the metadata on `/osacl_none`, by opening it or by listing
+it. It can set the exec bit on its own file and hardlink it.
 
 **`oscopy`** (`oscopy.sh local|normal|encrypted`) copies an attribute between two open files
 (`os_copy_multiple_attrs`) for every ordered pair of 10 files, a file and itself, and a file opened through a symlink.

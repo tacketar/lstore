@@ -2321,7 +2321,9 @@ static void fifo_espipe()
 //** several opens with one lio_fs.  It kept what everyone else could do after a denial, so a read after a denied write
 //** was EACCES.  And when that wasn't enough it allowed the open anyway if the path was the path ACL's own prefix, so
 //** the 2nd O_RDWR on PATH.acl/ro opened it.  PATH.acl/mixd has our uid read only and our gid read and write, so it
-//** was also wrong when what's kept was only what allowed the check before.
+//** was also wrong when what's kept was only what allowed the check before.  The cached answer's kept by uid, and it
+//** kept the gid of the 1st check.  So another of our processes with a different gid, like one run with sg, got that
+//** gid's answer.  PATH.acl/gidf can be written by a gid we're not in, and it's opened with each gid in both orders.
 #include <tbx/iniparse.h>
 static volatile int oa_stop; static lio_fs_t *oa_fs, *oa_fs0; static lio_os_authz_local_t *oa_ug; static char oa_race[1200];
 static void *oa_remaker(void *arg)  //** As the other uid, keeps removing PATH.acl/race and making it again with data in it
@@ -2356,7 +2358,7 @@ static void open_acl()
 {
     char d[1100], e[1100], p[1200], acl[4200], ini[4200], b[16]; FILE *fp; lio_fs_t *fs; lio_fd_t *f; pthread_t th;
     tbx_inip_hint_t *h; int i, err, uid = getuid(), viol, made, denied, spurious, other, last_other; apr_time_t end;
-    const char *dfiles[] = { "ro", "none", "race", "new", "bl", "blt", "blx", "bln", "ble", "bldt", "lro", "lnone", "ldir", "mixd/f" }, *efiles[] = { "f", "new", "bld", "blet" };
+    const char *dfiles[] = { "ro", "none", "race", "new", "bl", "blt", "blx", "bln", "ble", "bldt", "lro", "lnone", "ldir", "mixd/f", "gidf" }, *efiles[] = { "f", "new", "bld", "blet" };
 
     snprintf(d, sizeof(d), "%s.acl", t.path); snprintf(e, sizeof(e), "%s.aclr", t.path); snprintf(oa_race, sizeof(oa_race), "%s/race", d);
     snprintf(acl, sizeof(acl), "%s/openacl_%d.acl", ht_env("HT_WORK", "."), getpid()); snprintf(ini, sizeof(ini), "%s/openacl_%d.ini", ht_env("HT_WORK", "."), getpid());
@@ -2367,6 +2369,7 @@ static void open_acl()
     fprintf(fp, "[path_acl]\nprefix = %s/none\naccount = rt_openacl_nobody\nuid(r) = %d\n\n", d, uid+100000);
     fprintf(fp, "[path_acl]\nprefix = %s/race\naccount = rt_openacl_nobody\nuid(r) = %d\nuid(rw) = %d\n\n", d, uid, uid+200000);
     fprintf(fp, "[path_acl]\nprefix = %s/mixd\naccount = rt_openacl_nobody\nuid(r) = %d\ngid(rw) = %d\n\n", d, uid, (int)getgid());
+    fprintf(fp, "[path_acl]\nprefix = %s/gidf\naccount = rt_openacl_nobody\nuid(r) = %d\ngid(rw) = %d\n\n", d, uid, (int)getgid() + 300000);
     fprintf(fp, "[path_acl]\nprefix = %s\naccount = rt_openacl_nobody\nuid(r) = %d\n", e, uid);
     fclose(fp);
     fp = fopen(ini, "w"); fprintf(fp, "[rt_openacl_lfs]\nauthz = rt_openacl_az\n\n[rt_openacl_az]\ntype = path_acl\nfile = %s\ncheck_interval = 600\n", acl); fclose(fp);
@@ -2383,6 +2386,7 @@ static void open_acl()
     snprintf(p, sizeof(p), "%s/sub", e); lio_fs_mkdir(oa_fs0, NULL, p, 0700);
     snprintf(p, sizeof(p), "%s/mixd", d); lio_fs_mkdir(oa_fs0, NULL, p, 0700);
     snprintf(p, sizeof(p), "%s/mixd/f", d); oa_mkfile(p, "mix data");
+    snprintf(p, sizeof(p), "%s/gidf", d); oa_mkfile(p, "gid data");
 
     fs = oa_fs = lio_fs_create(t.lc->ifd, "rt_openacl_lfs", t.lc, getuid(), getgid());
 
@@ -2510,6 +2514,24 @@ static void open_acl()
       check("   O_RDWR on one our gid can write, after O_RDONLY that our uid allows, opens it", f != NULL, "opened=%d errno=%d", f ? 1 : 0, err);
       if (f) lio_fs_close(fs2, f);
       lio_fs_destroy(fs2);
+
+      //** Our uid with the gid that can write PATH.acl/gidf and with our own, which can't, 1st one then the other
+      { lio_os_authz_local_t *ug; int k, j, g, gw = (int)getgid() + 300000, got[2], errs[2];
+        snprintf(p, sizeof(p), "%s/gidf", d);
+        for (k=0; k<2; k++) {
+            fs2 = oa_new();
+            for (j=0; j<2; j++) {
+                g = ((j == 0) == (k == 0)) ? 1 : 0;   //** 1 is the gid that can write
+                ug = lio_fs_new_os_authz_local(fs2, uid, g ? gw : (int)getgid());
+                errno = 0; f = lio_fs_open(fs2, ug, p, LIO_RW_MODE); errs[g] = (f) ? 0 : errno; got[g] = (f) ? 1 : 0;
+                if (f) lio_fs_close(fs2, f);
+                lio_fs_hint_release(fs2, ug); lio_fs_destroy_os_authz_local(fs2, ug);
+            }
+            lio_fs_destroy(fs2);
+            check((k == 0) ? "   O_RDWR with the gid that can write opens it, then with ours it's EACCES" : "   O_RDWR with our gid is EACCES, then with the gid that can write it opens",
+                (got[1] == 1) && (got[0] == 0) && (errs[0] == EACCES), "gid that can write: opened=%d errno=%d  ours: opened=%d errno=%d", got[1], errs[1], got[0], errs[0]);
+        }
+      }
     }
 
     //** The race.  Opening it is EACCES when it's there, since it's read only, or makes a new empty one.  Opening theirs,

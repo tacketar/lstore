@@ -3,11 +3,12 @@
 #** this process.  No LStore server is needed.  Everything is remade each time and removed afterwards.
 #** usage: osl.sh osl MODE SECS THREADS [rename delay in us, -1 for no renames]
 #**        osl.sh lkw MODE SECS THREADS
+#**        osl.sh osacl visible 0 1          Path ACLs for an account that can only read or see an object (see README)
 #** AZ=pacl|fake picks the authorization (default pacl).  NAME=x lets several run at once.  LIB=name tests a saved liblio.
 #** LINES_MAX=n limits the WRONG lines shown.  The output is in $HT_WORK/osl/<name>.out
 . "$(dirname "$0")/env.sh"
 
-[ $# -ge 4 ] || { echo "usage: osl.sh osl|lkw MODE SECS THREADS [rename delay]"; exit 1; }
+[ $# -ge 4 ] || { echo "usage: osl.sh osl|lkw|osacl MODE SECS THREADS [rename delay]"; exit 1; }
 P=$(ht_prog "$1") || exit 1; shift
 N=${NAME:-osl}; W=$HT_WORK/osl; B=$W/base_$N; mkdir -p "$W"
 rm -rf "${B:?}"; mkdir -p "$B/file" "$B/hardlink"

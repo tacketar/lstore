@@ -7,7 +7,8 @@
 #**   symdirs   hl_test's symlinked directory modes, plain, with the attribute cache, and with lock mode 2
 #**   hl        every other hl_test mode in both areas (fifo with FIFOs and sockets turned on), then with the attribute
 #**             cache, then with lock mode 2
-#**   symlinks  sym_test share and fs in both areas, psym.sh, cpself.sh, osrm.sh
+#**   symlinks  sym_test share and fs in both areas, psym.sh, cpself.sh, osrm.sh, and osacl (osl.sh) for what an account
+#**             that can only read an object, or only see its name, can do with it under path ACLs
 #**   open      open files after they're renamed or removed (fdops on both APIs, fdrace on low-level), and files
 #**             removed while they're being written (rmwrite on both APIs, and low-level in the encrypted area)
 #**   locks     lock waits and timeouts against the server (lkwx), and copying attributes between open files (oscopy.sh)
@@ -58,6 +59,7 @@ symlinks() {
     echo "=== psym"; "$H/psym.sh" 2>&1 | cut -c1-160
     echo "=== cpself"; "$H/cpself.sh" 2>&1 | cut -c1-120
     echo "=== removing symlinks under path ACLs (in-process)"; "$H/osrm.sh"
+    echo "=== objects you can only read or see under path ACLs (in-process)"; "$H/osl.sh" osacl visible 0 1
 }
 open() {
     echo "=== open files after renames and removes"
