@@ -351,7 +351,9 @@ oops:
         return;
     }
 
-    //** See if we've already done the mapping
+    //** See if we've already done the mapping.  The GIDs are all the groups the user's in, so they're the same for any
+    //** caller with the UID.  n_gid=0 says to use the hint's GIDs whatever the caller's GID is
+    ug->n_gid = 0;
     if (osaz_ug_hint_get(fs->osaz, fs->lc->creds, ug) == 0) return;
 
     //** If we made it here then no hint exists so we have to make it

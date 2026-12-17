@@ -4056,7 +4056,8 @@ gop_op_status_t osfile_object_exec_modify_fn(void *arg, int id)
     int ftype, ilen;
     char istr[64];
 
-    if (osaz_object_access(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->src_path, rp, 1), OS_MODE_READ_IMMEDIATE) == 0)  return(gop_failure_status);
+    //** Setting or clearing the exec bit changes the object so it takes write access
+    if (osaz_object_access(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->src_path, rp, 1), OS_MODE_WRITE_IMMEDIATE) < 2)  return(gop_failure_status);
     snprintf(fname, OS_PATH_MAX, "%s%s", osf->file_path, op->src_path);
 
     lock = osf_retrieve_lock(op->os, rp, NULL);
@@ -5189,7 +5190,8 @@ gop_op_status_t osfile_hardlink_object_fn(void *arg, int id)
     char *sapath, *dapath, *link_path;
     int err, ftype, did_lock;
 
-    if ((osaz_object_access(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->src_path, rp_src, 1), OS_MODE_READ_IMMEDIATE) < 2) ||
+    //** The new name can be in a place where the caller can write so it takes write access to the source, like Linux's protected_hardlinks
+    if ((osaz_object_access(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->src_path, rp_src, 1), OS_MODE_WRITE_IMMEDIATE) < 2) ||
             (osaz_object_create(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->dest_path, rp_dest, 0)) == 0)) return(gop_failure_status);
 
     //** Verify the source exists
@@ -7119,7 +7121,7 @@ gop_op_status_t osfile_open_object_fn(void *arg, int id)
     osfile_open_op_t *op = (osfile_open_op_t *)arg;
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)op->os->priv;
     osfile_fd_t *fd;
-    int ftype, err;
+    int ftype, err, can_access;
     char fname[OS_PATH_MAX];
     char rpath[OS_PATH_MAX];
     char *rp;
@@ -7143,7 +7145,10 @@ gop_op_status_t osfile_open_object_fn(void *arg, int id)
         op->path = NULL;  //** Make sure it's not accidentally freed twice
         return(status);
     }
-    if (osaz_object_access(osf->osaz, op->creds, op->ug, rp, op->mode) == 0)  {
+    //** 1 means we can only see the name.  That's enough to open it for reading, like for a listing, but the attributes
+    //** are each checked when they're read.  Writing it, or locking it for writing, takes full access
+    can_access = osaz_object_access(osf->osaz, op->creds, op->ug, rp, op->mode);
+    if ((can_access == 0) || ((can_access < 2) && (op->mode & (OS_MODE_WRITE_IMMEDIATE|OS_MODE_WRITE_BLOCKING))))  {
         _op_set_status(status, OP_STATE_FAILURE, EACCES);
         tbx_free(op->path);
         op->path = NULL;  //** Make sure it's not accidentally freed twice

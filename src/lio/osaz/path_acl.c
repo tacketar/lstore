@@ -503,23 +503,28 @@ void osaz_pacl_ns_acl_add(lio_os_authz_t *osa, int n_start, int *n_array, char *
 
 int osaz_pacl_attr_access(lio_os_authz_t *osa, lio_creds_t *c, lio_os_authz_local_t *ug, const char *path, const char *key, int mode, osaz_attr_filter_t *filter)
 {
-    int acl, status, ok, pacl_mode;
+    int acl, ok, pacl_mode;
 
     pacl_mode = os2pacl_mode(mode);
 
     *filter = NULL;
+    acl = 0;
     ok = osaz_pacl_can_access(osa, c, ug, path, mode, &acl);
     log_printf(20, "path=%s key=%s can_access=%d mode=%d READ=%d acl=%d pacl_mode=%d\n", path, key, ok, mode, OS_MODE_READ_IMMEDIATE, acl, pacl_mode);
-    status = (ok > 0) ? 2 : 0;
 
-    if (ok) {
-        if ((acl & PACL_MODE_WRITE) > 0) return(status);  //** HAve write access so nothing special
+    if (ok == 2) {
+        if ((acl & PACL_MODE_WRITE) > 0) return(2);  //** HAve write access so nothing special
 
         //** If we made it here then the user only has read access so we may need to protect the exnode
         if (strcmp(key, "system.exnode") == 0) *filter = osaz_pacl_exnode_ro_filter;
+        return(2);
+    } else if (ok == 1) {  //** We can only see the name, like in a listing.  So nothing can be changed and the data's off limits
+        if (pacl_mode & PACL_MODE_WRITE) return(0);
+        if ((strcmp(key, "system.exnode") == 0) || (strcmp(key, "system.exnode.data") == 0)) return(0);
+        return(2);
     }
 
-    return(status);
+    return(0);
 }
 
 //***********************************************************************

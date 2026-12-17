@@ -333,6 +333,24 @@ void pacl_ug_hint_set(path_acl_context_t *pa, lio_os_authz_local_t *ug)
 }
 
 //**************************************************************************
+//  _pacl_hint_gids_differ - Returns 1 if the hint was made for other GIDs than the caller has.  Hints are kept by UID
+//    but the checks use the hint's GIDs, so a process with another GID, like one run with sg or a setgid program,
+//    can't use one made for the UID's other processes.  A caller with n_gid=0 uses the hint's GIDs.  That's for when
+//    they're the same for any caller with the UID, like all the groups the user's in.
+//**************************************************************************
+
+static int _pacl_hint_gids_differ(pa_hint_t *hint, lio_os_authz_local_t *ug)
+{
+    int n;
+
+    if (ug->n_gid <= 0) return(0);
+
+    n = (ug->n_gid >= PA_MAX_ACCOUNT) ? PA_MAX_ACCOUNT : ug->n_gid;  //** pacl_ug_hint_set() caps it the same way
+    if (n != hint->n_gid) return(1);
+    return((memcmp(hint->gid, ug->gid, sizeof(gid_t)*n) == 0) ? 0 : 1);
+}
+
+//**************************************************************************
 //  pacl_ug_hint_get - Gets a hints structure and stores it in ther ug
 //    If no hint avail then 1 is returned otherwize 0 is returned on success
 //  NOTE: Should be protected by a lock
@@ -351,7 +369,9 @@ int pacl_ug_hint_get(path_acl_context_t *pa, lio_os_authz_local_t *ug)
     hint = (ug->uid != _pa_guid_unused) ? apr_hash_get(pa->hints_hash, &(ug->uid), sizeof(gid_t)) : NULL;
     if (hint) {
         dt = apr_time_now() - hint->ts;
-        if (dt < pa->dt_hint_cache) {
+        if (_pacl_hint_gids_differ(hint, ug)) {  //** It's for other GIDs so it can't be used.  pacl_ug_hint_set() replaces it
+            log_printf(10, "HINT GIDS DIFFER uid=%d\n", ug->uid);
+        } else if (dt < pa->dt_hint_cache) {
             ug->hint_counter = hint->ts;
             ug->hint = hint;
             hint->inuse++;
