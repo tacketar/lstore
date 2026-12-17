@@ -164,6 +164,7 @@ typedef struct {
     tbx_tbuf_t buffer;
     int c_ex;
     int retries;
+    int buf_err;     //** The caller's buffer couldn't supply all of the device's ranges, so its op fails
 } lun_rw_row_t;
 
 //** This is for the global LUN stats tracking retries
@@ -1224,6 +1225,11 @@ void lun_row_decompose(lio_segment_t *seg, lun_rw_row_t *rw_buf, seglun_row_t *b
                 err = TBUFFER_OK;
                 while ((nleft > 0) && (err == TBUFFER_OK)) {
                     err = tbx_tbuf_next(buffer, pos, &tbv);
+                    if (err != TBUFFER_OK) {  //** The buffer ran out.  tbv still has the last pieces, so they aren't used
+                        log_printf(0, "ERROR: sid=" XIDT " the buffer has nothing at pos=" XOT " for device %d with " XOT " bytes left\n", segment_id(seg), pos, i, nleft);
+                        rwb->buf_err = 1;
+                        break;
+                    }
                     k = rwb->n_iov + tbv.n_iov;
                     if (k >= rwb->c_iov) {
                         rwb->c_iov = 2*k;
@@ -1650,6 +1656,10 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
                     }
                 }
 
+                //** If the caller's buffer couldn't supply the device's ranges it fails like a blacklisted device does:
+                //** no I/O and no retry, since a retry would use the same short list of pieces
+                if (rwb_table[j+i].buf_err) bl_rid = 1;
+
                 //** Form the tbuf which is different based on if encryption is used
                 if (s->crypt_enabled == 0) {
                     tbx_tbuf_vec(&(rwb_table[j + i].buffer), rwb_table[j + i].len, rwb_table[j+i].n_iov, rwb_table[j+i].iov);
@@ -1782,7 +1792,9 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
                     if (!gop_completed_successfully(rwb_table[j+i].gop)) {  //** Error
                         nerr++;  //** Increment the error count
                         if (rw_mode == 0) {
-                            tbx_tbuf_memset(&(rwb_table[j+i].buffer), 0, 0, rwb_table[j+i].len); //** Blank the data on READs
+                            //** Blank the data on READs.  With encryption the op's buffer is the crypt one, which hands
+                            //** out crypt_buffer, so the caller's pieces for the device are blanked through tbuf_crypt.
+                            tbx_tbuf_memset(((s->crypt_enabled) ? &(rwb_table[j+i].crwb.tbuf_crypt) : &(rwb_table[j+i].buffer)), 0, 0, rwb_table[j+i].len);
                             rwb_table[j+i].block->read_err_count++;
                         } else {
                             rwb_table[j+i].block->write_err_count++;
@@ -2760,6 +2772,7 @@ gop_op_generic_t *seglun_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_
     if (sd->crypt_enabled) {
         sd->cinfo.chunk_size = ss->cinfo.chunk_size;
         sd->cinfo.stripe_size = ss->cinfo.stripe_size;
+        sd->cinfo.crypt_chunk_scale = ss->cinfo.crypt_chunk_scale;  //** Where each chunk's keystream starts
         if (mode != CLONE_STRUCTURE) {
             //** NOTE: If use_existing=1 the clone_func truncates the dest which regenerates the keys
             //**       so they get copied again there.
