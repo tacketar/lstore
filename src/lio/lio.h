@@ -121,6 +121,9 @@ typedef struct {
     int n_iov;
     int skip_in_flight_update;
     int append;                //** Put it at the end of the file.  The offset isn't known until it's actually written
+    int at_pos;                //** It's at the file position, like read() and write().  The rest, like pread() and lio_read_ex(), leave it alone
+    ex_off_t pos_start;        //** The range at_pos took when the op was made.  The position was moved to pos_end then
+    ex_off_t pos_end;          //**   and a failure moves it back.  An append moves it when it's written instead
     ex_tbx_iovec_t *iov;
     tbx_tbuf_t *buffer;
     lio_segment_rw_hints_t *rw_hints;

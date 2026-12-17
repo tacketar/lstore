@@ -2369,6 +2369,7 @@ gop_op_generic_t *lio_read_ex_gop_wq(lio_rw_op_t *op)
 // _lio_rw_too_big - A read or write does at most LIO_RW_MAX bytes since the count goes back in an int.  lio_read() and the
 //    others that take a size do that much and return the short count, like Linux.  The *_ex calls take a list of ranges
 //    and some callers only check the status, so if they ask for more they fail with EINVAL instead of doing part of it.
+//    A negative length fails with EINVAL too.
 //*************************************************************************
 
 static gop_op_generic_t *_lio_rw_too_big(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov)
@@ -2379,6 +2380,11 @@ static gop_op_generic_t *_lio_rw_too_big(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t
 
     total = 0;
     for (i=0; i<n_iov; i++) {
+        if (iov[i].len < 0) {
+            log_printf(1, "ERROR: Negative length in a read or write! fname=%s i=%d len=" XOT "\n", fd->path, i, iov[i].len);
+            _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+            return(gop_dummy(status));
+        }
         total += iov[i].len;
         if (total > LIO_RW_MAX) {
             log_printf(1, "ERROR: More than " XOT " bytes in one read or write! fname=%s\n", (ex_off_t)LIO_RW_MAX, fd->path);
@@ -2399,6 +2405,75 @@ static gop_op_generic_t *_lio_write_nothing(lio_fd_t *fd, ex_off_t size)
 {
     if ((size != 0) || ((fd->mode & LIO_WRITE_MODE) == 0)) return(NULL);
     return(gop_dummy(gop_success_status));
+}
+
+//*************************************************************************
+// _lio_bad_size - A negative size is the caller's mistake, like a size_t count past SSIZE_MAX, so it fails with EINVAL.
+//    Otherwise a read would return 0, which looks like the EOF, and a write would get a negative length.
+//*************************************************************************
+
+static gop_op_generic_t *_lio_bad_size(lio_fd_t *fd, ex_off_t size)
+{
+    gop_op_status_t status;
+
+    if (size >= 0) return(NULL);
+    log_printf(1, "ERROR: Negative size for a read or write! fname=%s size=" XOT "\n", fd->path, size);
+    _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+    return(gop_dummy(status));
+}
+
+//*************************************************************************
+// _lio_pos_claim - A read or write at the file position, like read() and write(), takes its range when it's made and
+//    moves the position past it.  So threads sharing a handle each get their own range, one after the other, like Linux
+//    does for a shared descriptor, instead of all using the same offset.  A read is clipped to the data, which ends at
+//    eof.  A write uses -1 for eof.  It returns the offset, and the size if it was clipped.  If the op fails,
+//    lio_base_rw.c moves the position back as long as nothing has moved it since.  The caller records the range in the
+//    op with _lio_pos_record().
+//*************************************************************************
+
+static ex_off_t _lio_pos_claim(lio_fd_t *fd, ex_off_t *size, ex_off_t eof)
+{
+    ex_off_t off;
+
+    segment_lock(fd->fh->seg);
+    off = fd->curr_offset;
+    if ((eof >= 0) && (*size > eof - off)) *size = eof - off;
+    if (*size < 0) *size = 0;
+    fd->curr_offset = off + *size;
+    segment_unlock(fd->fh->seg);
+
+    return(off);
+}
+
+//*************************************************************************
+
+static void _lio_pos_record(lio_rw_op_t *op, ex_off_t off, ex_off_t size)
+{
+    op->at_pos = 1;
+    op->pos_start = off;
+    op->pos_end = off + size;
+}
+
+//*************************************************************************
+// _lio_write_pos - Returns a write's offset.  One at the file position takes its range now, unless it's an append,
+//    which gets its offset when it's written and moves the position then.  A FIFO or socket has no position.
+//    Explicit offsets, like pwrite(), leave the position alone.  op->fd and op->append have to be set.
+//*************************************************************************
+
+static ex_off_t _lio_write_pos(lio_rw_op_t *op, ex_off_t size, off_t off)
+{
+    lio_fd_t *fd = op->fd;
+
+    if (off >= 0) return(off);
+    if (fd->fh->is_special) return(0);
+    if (op->append) {  //** The end of the file replaces it when it's written
+        op->at_pos = 1;
+        return(0);
+    }
+
+    off = _lio_pos_claim(fd, &size, -1);
+    _lio_pos_record(op, off, size);
+    return(off);
 }
 
 //*************************************************************************
@@ -2441,18 +2516,27 @@ gop_op_generic_t *lio_readv_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_of
     lio_rw_op_t *op;
     tbx_iovec_t *my_iov;
     ex_off_t offset, n;
-    int i;
+    int i, at_pos;
+    gop_op_generic_t *gop;
+
+    if ((gop = _lio_bad_size(fd, size)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
 
-    //** Tweak the size based on how much data there is.
-    offset = (off < 0) ? fd->curr_offset : off;
-    if (fd->fh->is_special == 0) {
+    //** Tweak the size based on how much data there is.  One at the file position takes its range now
+    if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
+    at_pos = 0;
+    if (fd->fh->is_special) {
+        offset = (off < 0) ? 0 : off;  //** A FIFO or socket has no position
+    } else if (off < 0) {
+        offset = _lio_pos_claim(fd, &size, lio_size(fd));
+        at_pos = 1;
+    } else {
+        offset = off;
         n = lio_size(fd) - offset;
         if (size > n) size = n;
     }
-    if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
-    if (size <= 0) return(gop_dummy(gop_success_status));  //** Nothing to read
+    if (size <= 0) return(gop_dummy(gop_success_status));  //** Nothing to read so the position didn't move
 
     //** The iovec has to match the size so make our own copy.  It's tacked on to the end of the op so it's freed along with it
     tbx_malloc(op, sizeof(lio_rw_op_t) + n_iov*sizeof(tbx_iovec_t));
@@ -2471,6 +2555,7 @@ gop_op_generic_t *lio_readv_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_of
     op->buffer = &(op->buffer_dummy);
     op->boff = 0;
     op->rw_hints = rw_hints;
+    if (at_pos) _lio_pos_record(op, offset, size);
 
     tbx_tbuf_vec(&(op->buffer_dummy), size, i, my_iov);
     ex_iovec_single(op->iov, offset, size);
@@ -2497,8 +2582,9 @@ int lio_readv(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_off_t size, ex_off_t
 
 int _lio_read_gop(lio_rw_op_t *op, lio_fd_t *fd, char *buf, ex_off_t size, off_t user_off, lio_segment_rw_hints_t *rw_hints)
 {
-    ex_off_t ssize, pend, rsize, rend, dr, off, readahead;
+    ex_off_t ssize, pend, rsize, rend, dr, off, readahead, n;
 
+    if (size < 0) return(-EINVAL);  //** A size_t count past SSIZE_MAX.  Otherwise it would return 0, which looks like the EOF
     if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
 
     //** If using WQ routines then disable readahead
@@ -2509,23 +2595,23 @@ int _lio_read_gop(lio_rw_op_t *op, lio_fd_t *fd, char *buf, ex_off_t size, off_t
         off = 0;
         rsize = size;
         goto finished;  //** No fancy buffering for FIFO or SOCKET objects
-    } else {
-        off = (user_off < 0) ? fd->curr_offset : user_off;
     }
 
-    //** Do the read op
+    //** Tweak the size based on how much data there is.  One at the file position takes its range now
     ssize = lio_size(fd);
-    pend = off + size;
-    log_printf(10, "ssize=" XOT " off=" XOT " len=" XOT " pend=" XOT " my_readahead=" XOT " readahead=" XOT " trigger=" XOT "\n", ssize, off, size, pend, readahead, fd->fh->lc->readahead, fd->fh->lc->readahead_trigger);
-    if (pend > ssize) {
-        if (off > ssize) {
-            // offset is past the end of the segment
-            return(1);
-        } else {
-            size = ssize - off;  //** Tweak the size based on how much data there is
-        }
+    if (user_off < 0) {
+        n = size;
+        off = _lio_pos_claim(fd, &n, ssize);
+        _lio_pos_record(op, off, n);
+    } else {
+        off = user_off;
+        n = ssize - off;
+        if (n > size) n = size;
     }
-    if (size <= 0) {
+    pend = off + size;  //** The readahead goes by what was asked for
+    log_printf(10, "ssize=" XOT " off=" XOT " len=" XOT " pend=" XOT " my_readahead=" XOT " readahead=" XOT " trigger=" XOT "\n", ssize, off, size, pend, readahead, fd->fh->lc->readahead, fd->fh->lc->readahead_trigger);
+    size = n;
+    if (size <= 0) {  //** At or past the end so the position didn't move
         return(1);
     }
 
@@ -2682,6 +2768,7 @@ gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_o
     int i;
     gop_op_generic_t *gop;
 
+    if ((gop = _lio_bad_size(fd, size)) != NULL) return(gop);
     if ((gop = _lio_write_nothing(fd, size)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
@@ -2707,8 +2794,8 @@ gop_op_generic_t *lio_writev_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_o
     op->rw_hints = rw_hints;
 
     tbx_tbuf_vec(&(op->buffer_dummy), size, i, my_iov);
-    offset = (off < 0) ? fd->curr_offset : off;
     op->append = ((fd->mode & LIO_APPEND_MODE) && (fd->fh->is_special == 0)) ? 1 : 0;
+    offset = _lio_write_pos(op, size, off);
     ex_iovec_single(op->iov, offset, size);
     return(fd->write_gop(op));
 }
@@ -2731,6 +2818,7 @@ gop_op_generic_t *lio_write_gop(lio_fd_t *fd, char *buf, ex_off_t size, off_t of
     ex_off_t offset;
     gop_op_generic_t *gop;
 
+    if ((gop = _lio_bad_size(fd, size)) != NULL) return(gop);
     if ((gop = _lio_write_nothing(fd, size)) != NULL) return(gop);
 
     lio_wait_for_tier_change(fd->fh);
@@ -2746,8 +2834,8 @@ gop_op_generic_t *lio_write_gop(lio_fd_t *fd, char *buf, ex_off_t size, off_t of
 
     if (size > LIO_RW_MAX) size = LIO_RW_MAX;  //** Like Linux it does this much and returns the short count
     tbx_tbuf_single(op->buffer, size, buf);
-    offset = (off < 0) ? fd->curr_offset : off;
     op->append = ((fd->mode & LIO_APPEND_MODE) && (fd->fh->is_special == 0)) ? 1 : 0;
+    offset = _lio_write_pos(op, size, off);
     ex_iovec_single(op->iov, offset, size);
     return(fd->write_gop(op));
 }

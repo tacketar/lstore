@@ -56,6 +56,19 @@ int lio_tier_check_and_handle(lio_rw_op_t *op, int rw_mode, int *in_flight);
 void _lio_resize_end(lio_file_handle_t *fh);
 void _lio_dec_in_flight_and_unlock(lio_fd_t *fd, int in_flight);
 
+//*************************************************************************
+// _lio_pos_giveback - A read or write at the file position took its range and moved the position past it when it was
+//    made.  If it fails the position goes back, like a failed read() or write(), as long as nothing has moved it since.
+//    An append moves the position once it's written so it has nothing to give back.
+//    NOTE: Assumes the segment lock is held
+//*************************************************************************
+
+static void _lio_pos_giveback(lio_rw_op_t *op)
+{
+    if ((op->at_pos == 0) || (op->append)) return;
+    if (op->fd->curr_offset == op->pos_end) op->fd->curr_offset = op->pos_start;
+}
+
 //==========================================================================
 //  These are the Asynchronous I/O routines
 //==========================================================================
@@ -481,18 +494,13 @@ gop_op_status_t lio_read_ex_fn_aio(void *arg, int id)
         goto error;
     }
 
-    //** Update the file position to the last read and the stats
-    t1 = iov[op->n_iov-1].offset + iov[op->n_iov-1].len;
+    //** Update the stats.  A read at the file position already moved it when it was made
     t2 = tbx_tbuf_size(buffer);
     ret_size = size;
-    if ((op->n_iov == 1) && (t2 < iov[0].len)) {
-        t1 = iov[0].offset + t2;  //** This is if we are doing a readahead
-        ret_size = t2;
-    }
+    if ((op->n_iov == 1) && (t2 < iov[0].len)) ret_size = t2;  //** This is if we are doing a readahead
 done:
     apr_thread_mutex_lock(fd->fh->lock);
     segment_lock(fd->fh->seg);
-    if (fd->fh->is_special == 0) fd->curr_offset = t1;  //** A FIFO or socket has no position.  Same as a write
     fd->tally_ops[0]++;
     fd->tally_bytes[0] += size;
     _lio_dec_in_flight_and_unlock(fd, in_flight);
@@ -503,6 +511,7 @@ done:
 error:  //** Only make it here on an error
     apr_thread_mutex_lock(fd->fh->lock);
     segment_lock(fd->fh->seg);
+    _lio_pos_giveback(op);
     fd->tally_error_ops[0]++;
     fd->tally_error_bytes[0] += size;
     _lio_dec_in_flight_and_unlock(fd, in_flight);
@@ -556,7 +565,13 @@ gop_op_status_t lio_write_ex_fn_aio(void *arg, int id)
 
     in_flight = 0;
 
-    if ((fd->mode & LIO_WRITE_MODE) == 0) { _op_set_status(status, OP_STATE_FAILURE, -EBADF); return(status); }  //** Not open for writing, like write()
+    if ((fd->mode & LIO_WRITE_MODE) == 0) {  //** Not open for writing, like write()
+        segment_lock(fd->fh->seg);
+        _lio_pos_giveback(op);
+        segment_unlock(fd->fh->seg);
+        _op_set_status(status, OP_STATE_FAILURE, -EBADF);
+        return(status);
+    }
     if (op->n_iov <=0) return(gop_success_status);
 
     t1 = iov[0].len;
@@ -654,15 +669,16 @@ done:
         segment_lock(fd->fh->seg);
         fd->tally_error_ops[1]++;
         fd->tally_error_bytes[1] += size;
+        _lio_pos_giveback(op);
         if (op->append) _lio_resize_end(fd->fh);
         _lio_dec_in_flight_and_unlock(fd, in_flight);
         return(status);
     }
 
-    //** Update the file position to the last write
+    //** An append at the file position moves it past what was written.  The others already moved it when they were made
     apr_thread_mutex_lock(fd->fh->lock);
     segment_lock(fd->fh->seg);
-    if (fd->fh->is_special == 0) fd->curr_offset = iov[op->n_iov-1].offset+iov[op->n_iov-1].len;
+    if ((op->append) && (op->at_pos)) fd->curr_offset = iov[0].offset + iov[0].len;
     fd->tally_ops[1]++;
     fd->tally_bytes[1] += size;
     if (op->append) _lio_resize_end(fd->fh);
@@ -1109,14 +1125,14 @@ void wq_execute_tasks(wq_context_t *ctx)
             t = tasks[i];
             if (status.op_status == OP_STATE_SUCCESS) {
                 status.error_code = t->rw->iov->len;  //** Store the bytes read corresponding to the task.
-                segment_lock(t->rw->fd->fh->seg);
-                t->rw->fd->curr_offset = t->rw->iov->offset + t->rw->iov->len;
+                segment_lock(t->rw->fd->fh->seg);  //** A task at the file position moved it when it was made
                 t->rw->fd->tally_ops[rw]++;
                 t->rw->fd->tally_bytes[rw] += t->rw->iov->len;
                 segment_unlock(t->rw->fd->fh->seg);
             } else {
                 if (status.error_code >= 0) status.error_code = -EIO;  //** A 0 would look like an EOF
                 segment_lock(t->rw->fd->fh->seg);
+                _lio_pos_giveback(t->rw);
                 t->rw->fd->tally_error_ops[rw]++;
                 t->rw->fd->tally_error_bytes[rw] += t->rw->iov->len;
                 segment_unlock(t->rw->fd->fh->seg);
