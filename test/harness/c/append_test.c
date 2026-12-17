@@ -185,13 +185,14 @@ static lio_fs_t *fs = NULL;
 static long rv(lio_fd_t *fd, struct iovec *v, int n, ex_off_t size, ex_off_t off, int via) { return(via ? lio_fs_readv(fs, fd, v, n, off) : lio_readv(fd, v, n, size, off, NULL)); }
 static void readv_one(lio_fd_t *fd, char *want, ex_off_t fsize, ex_off_t off, int *lens, int nv, int via, const char *what)
 {
-    struct iovec v[8], vs[8]; ex_off_t size = 0, pos, x, j; long got; int i, bad = 0, over = 0; char *b[8];
+    struct iovec v[8], vs[8]; ex_off_t size = 0, pos, x, j, before; long got; int i, bad = 0, over = 0; char *b[8];
     for (i=0; i<nv; i++) { size += lens[i]; b[i] = malloc(lens[i]+16); memset(b[i], 'Z', lens[i]+16); v[i].iov_base = b[i]; v[i].iov_len = lens[i]; } memcpy(vs, v, sizeof(v));
     x = fsize - off; if (x < 0) x = 0; if (x > size) x = size;
+    before = fd->curr_offset;
     got = rv(fd, v, nv, size, off, via);
     for (i=0, pos=0; i<nv; i++) for (j=0; j<lens[i]+16; j++) { if ((j < lens[i]) && (pos < x)) { if (b[i][j] != want[off+pos]) bad++; pos++; } else if (b[i][j] != 'Z') over++; }
     check((got == x) && !bad && !over, "%s%s: size=" XOT " off=" XOT " len=" XOT ": returned %ld, should be " XOT ", wrong bytes=%d, bytes changed past the end=%d", via ? "lio_fs_readv " : "lio_readv ", what, fsize, off, size, got, x, bad, over);
-    check((x == 0) || (fd->curr_offset == off+x), "%s: position is " XOT " and should be " XOT, what, fd->curr_offset, off+x);
+    check(fd->curr_offset == before, "%s: reading at an offset moved the position from " XOT " to " XOT ", like preadv() it shouldn't", what, before, fd->curr_offset);
     check(memcmp(v, vs, nv*sizeof(struct iovec)) == 0, "%s: changed the caller's iovec", what);
     for (i=0; i<nv; i++) free(b[i]);
 }
@@ -228,7 +229,8 @@ static void writevs()
     for (b=0; b<2; b++) for (w=0; w<2; w++) for (via=0; via<2; via++) {
         use_wq = 0; fill(bases[b]); memset(x, 'x', sizeof(x)); v[0].iov_base = x; v[0].iov_len = 100; v[1].iov_base = x+100; v[1].iov_len = 500;
         use_wq = w; fd = fopen_lio("a"); n = via ? lio_fs_writev(fs, fd, v, 2, -1) : lio_writev(fd, v, 2, 600, -1, NULL); n2 = via ? lio_fs_writev(fs, fd, v, 2, 0) : lio_writev(fd, v, 2, 600, 0, NULL);
-        check(fd->curr_offset == bases[b]+1200, "position after the appends is " XOT, fd->curr_offset); fclose_lio(fd); use_wq = 0;
+        //** Like Linux, both append but only the one without an offset moves the position, to the end of what it wrote
+        check(fd->curr_offset == bases[b]+600, "position after the appends is " XOT " and should be " XOT, fd->curr_offset, bases[b]+600); fclose_lio(fd); use_wq = 0;
         fd = fopen_lio("r"); sz = lio_size(fd); got = malloc(sz); lio_read(fd, got, sz, 0, NULL); fclose_lio(fd);
         for (i=0, bad=0; i<sz; i++) if (got[i] != ((i < bases[b]) ? 'A' : 'x')) bad++;
         check((n == 600) && (n2 == 600) && (sz == bases[b]+1200) && !bad, "%s to a " XOT " byte file opened for append (%s): returned %ld and %ld, size is " XOT " should be " XOT ", wrong bytes=" XOT "%s", via ? "lio_fs_writev" : "lio_writev", bases[b], w ? "WQ" : "aio", n, n2, sz, bases[b]+1200, bad, (got[0] == 'x') ? " (START OF THE FILE OVERWRITTEN)" : "");

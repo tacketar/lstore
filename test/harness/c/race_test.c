@@ -2796,6 +2796,87 @@ static void acl_bad()
     RESULT();
 }
 
+//** --- The file position, like Linux.  lio_read() and lio_write() with an offset, and lio_read_ex() and lio_write_ex(),
+//** leave it alone, like pread() and pwrite().  Without an offset they use it and move it, and threads sharing a handle
+//** each get their own range, so all the writes land and no read gets what another did.  Each record says which thread
+//** wrote it and its number.  A write to a handle that can't write leaves the position alone.  A negative size or
+//** length is EINVAL.  With and without the work queue, on a file in the metadata and one in the segment.
+#define FP_T 4
+#define FP_N 500
+#define FP_LEN 64
+static lio_fd_t *fp_fd;
+static int fp_bad[FP_T], fp_seen[FP_T][FP_N];
+static int fp_count(const char *r) { long t, i; if ((sscanf(r, "%ld %ld", &t, &i) != 2) || (t < 0) || (t >= FP_T) || (i < 0) || (i >= FP_N)) return(0); __atomic_add_fetch(&fp_seen[t][i], 1, __ATOMIC_RELAXED); return(1); }
+static void *fp_writer(void *a) { long t = (long)a, i; char r[FP_LEN]; for (i=0; i<FP_N; i++) { memset(r, 'a'+t, FP_LEN); snprintf(r, 16, "%ld %04ld", t, i); r[strlen(r)] = 'a'+t; if (lio_write(fp_fd, r, FP_LEN, -1, NULL) != FP_LEN) fp_bad[t]++; } return(NULL); }
+static void *fp_reader(void *a) { long t = (long)a; int k; char r[FP_LEN]; while ((k = lio_read(fp_fd, r, FP_LEN, -1, NULL)) > 0) if ((k != FP_LEN) || !fp_count(r)) fp_bad[t]++; if (k < 0) fp_bad[t]++; return(NULL); }
+static long fp_wrong() { long t, i, w = 0; for (t=0; t<FP_T; t++) for (i=0; i<FP_N; i++) if (fp_seen[t][i] != 1) w++; return(w); }
+static void fd_pos()
+{
+    ex_off_t sizes[] = { 5000, 3*MI }, sz, p, e, total = FP_T*FP_N*FP_LEN; int i, w, n, k, nbad; long wrong; lio_fd_t *fd; char b[256], *all;
+    ex_tbx_iovec_t ex[2]; tbx_tbuf_t tb; tbx_iovec_t v[2]; pthread_t th[FP_T];
+    #define AT(what, call, want_n, want_p) do { n = (call); p = lio_tell(fd); check(what, (n == (want_n)) && (p == (want_p)), "returned %d, position " XOT ", want %d and " XOT, n, p, (int)(want_n), (ex_off_t)(want_p)); } while (0)
+
+    for (i=0; i<2; i++) for (w=0; w<2; w++) {
+        sz = sizes[i]; printf("  %" PRId64 " byte file, %s\n", sz, w ? "work queue" : "no work queue");
+        memset(b, 'B', sizeof(b)); v[0].iov_base = b; v[0].iov_len = 40; v[1].iov_base = b+40; v[1].iov_len = 60;
+        fill('A', sz); fd = fopen_lio("r+"); if (w) lio_wq_enable(fd, 64); lio_seek(fd, 10, SEEK_SET);
+        AT("   lio_write() at an offset leaves the position alone", lio_write(fd, b, 3, sz+100, NULL), 3, 10);
+        AT("   lio_read() at an offset", lio_read(fd, b, 5, 2, NULL), 5, 10);
+        AT("   lio_writev() at an offset", lio_writev(fd, v, 2, 100, 20, NULL), 100, 10);
+        AT("   lio_readv() at an offset", lio_readv(fd, v, 2, 100, 30, NULL), 100, 10);
+        ex_iovec_single(&ex[0], 40, 50); ex_iovec_single(&ex[1], 200, 50); tbx_tbuf_single(&tb, 100, b);
+        AT("   lio_write_ex() with 2 ranges", lio_write_ex(fd, 2, ex, &tb, 0, NULL), 100, 10);
+        AT("   lio_read_ex() with 2 ranges", lio_read_ex(fd, 2, ex, &tb, 0, NULL), 100, 10);
+        ex_iovec_single(&ex[0], 300, 64); tbx_tbuf_single(&tb, 64, b);
+        AT("   lio_write_ex() with 1 range, which the work queue takes", lio_write_ex(fd, 1, ex, &tb, 0, NULL), 64, 10);
+        AT("   lio_read_ex() with 1 range", lio_read_ex(fd, 1, ex, &tb, 0, NULL), 64, 10);
+        AT("   lio_read() at the position uses it and moves it", lio_read(fd, b, 5, -1, NULL), 5, 15);
+        AT("   lio_write() at the position", lio_write(fd, b, 5, -1, NULL), 5, 20);
+        AT("   lio_readv() at the position", lio_readv(fd, v, 2, 100, -1, NULL), 100, 120);
+        AT("   lio_writev() at the position", lio_writev(fd, v, 2, 100, -1, NULL), 100, 220);
+        AT("   lio_read() of -5 bytes is EINVAL", lio_read(fd, b, -5, -1, NULL), -EINVAL, 220);
+        AT("   lio_write() of -5 bytes", lio_write(fd, b, -5, -1, NULL), -EINVAL, 220);
+        AT("   lio_readv() of -5 bytes", lio_readv(fd, v, 2, -5, -1, NULL), -EINVAL, 220);
+        AT("   lio_writev() of -5 bytes", lio_writev(fd, v, 2, -5, -1, NULL), -EINVAL, 220);
+        ex_iovec_single(&ex[0], 0, 50); ex_iovec_single(&ex[1], 100, -10); tbx_tbuf_single(&tb, 100, b);
+        AT("   lio_read_ex() with a length of -10", lio_read_ex(fd, 2, ex, &tb, 0, NULL), -EINVAL, 220);
+        AT("   lio_write_ex() with a length of -10", lio_write_ex(fd, 2, ex, &tb, 0, NULL), -EINVAL, 220);
+        e = lio_size(fd); lio_seek(fd, e, SEEK_SET);
+        AT("   lio_read() at the end returns 0", lio_read(fd, b, 5, -1, NULL), 0, e);
+        lio_seek(fd, e+50, SEEK_SET);
+        AT("   lio_read() past the end", lio_read(fd, b, 5, -1, NULL), 0, e+50);
+        CLOSE_OK("   close", fd);
+
+        fill('A', sz); fd = fopen_lio("r"); if (w) lio_wq_enable(fd, 64); lio_seek(fd, 10, SEEK_SET);
+        AT("   lio_write() to a read only handle fails and leaves it alone", lio_write(fd, b, 5, -1, NULL), -EBADF, 10);
+        AT("   lio_writev()", lio_writev(fd, v, 2, 100, -1, NULL), -EBADF, 10);
+        CLOSE_OK("   close", fd);
+        fd = fopen_lio("r"); check_bytes("   the data", fd, 0, sz, 'A'); fclose_lio(fd);
+
+        fill('A', sz); memset(fp_bad, 0, sizeof(fp_bad)); memset(fp_seen, 0, sizeof(fp_seen));
+        fp_fd = fopen_lio("r+"); if (w) lio_wq_enable(fp_fd, 64); lio_seek(fp_fd, sz, SEEK_SET);
+        for (k=0; k<FP_T; k++) pthread_create(&th[k], NULL, fp_writer, (void *)(long)k);
+        for (k=0; k<FP_T; k++) pthread_join(th[k], NULL);
+        p = lio_tell(fp_fd); CLOSE_OK("   close", fp_fd);
+        for (k=0, nbad=0; k<FP_T; k++) nbad += fp_bad[k];
+        check("   4 threads writing through one handle", (nbad == 0) && (p == sz+total), "failed writes=%d position=" XOT " want " XOT, nbad, p, sz+total);
+        all = malloc(total); fd = fopen_lio("r"); n = lio_read(fd, all, total, sz, NULL); e = lio_size(fd); fclose_lio(fd);
+        for (k=0, wrong=0; k+FP_LEN<=n; k+=FP_LEN) if (!fp_count(all+k)) wrong++;
+        free(all);
+        check("      every record there once", (n == total) && (e == sz+total) && (wrong == 0) && (fp_wrong() == 0), "read=%d size=" XOT " pieces that aren't records=%ld records not there once=%ld", n, e, wrong, fp_wrong());
+
+        memset(fp_bad, 0, sizeof(fp_bad)); memset(fp_seen, 0, sizeof(fp_seen));
+        fp_fd = fopen_lio("r"); if (w) lio_wq_enable(fp_fd, 64); lio_seek(fp_fd, sz, SEEK_SET);
+        for (k=0; k<FP_T; k++) pthread_create(&th[k], NULL, fp_reader, (void *)(long)k);
+        for (k=0; k<FP_T; k++) pthread_join(th[k], NULL);
+        p = lio_tell(fp_fd); CLOSE_OK("   close", fp_fd);
+        for (k=0, nbad=0; k<FP_T; k++) nbad += fp_bad[k];
+        check("   4 threads reading through one handle", (nbad == 0) && (p == sz+total) && (fp_wrong() == 0), "bad reads=%d position=" XOT " want " XOT " records read more than once or not at all=%ld", nbad, p, sz+total, fp_wrong());
+    }
+    rm_file();
+    RESULT();
+}
+
 static void fail_test() { fail_stream(); fail_meta(); fail_tier(); printf("RESULT: %s (%d wrong)\n", nfail ? "FAIL" : "PASS", nfail); }
 
 int main(int argc, char **argv)
@@ -2864,6 +2945,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "brokenlink")) broken_link();
     else if (!strcmp(mode, "dupseg")) dup_seg();
     else if (!strcmp(mode, "aclbad")) acl_bad();
+    else if (!strcmp(mode, "fdpos")) fd_pos();
     else printf("bad mode\n");
     lio_path_release(&t);
     lio_shutdown();

@@ -1,8 +1,13 @@
-//** Plain POSIX checks for O_TRUNC on an open file, O_APPEND via fcntl, failed writes, lseek from the end, and edge cases
-//** (negative sizes and offsets, 0 byte writes, opening without O_CREAT, O_RDONLY|O_CREAT|O_EXCL).  Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper
+//** Plain POSIX checks for O_TRUNC on an open file, O_APPEND via fcntl, failed writes, lseek from the end, edge cases
+//** (negative sizes and offsets, 0 byte writes, opening without O_CREAT, O_RDONLY|O_CREAT|O_EXCL), and the file position
+//** (pread() and pwrite() leave it alone, threads sharing a descriptor, counts too big for a ssize_t).
+//** Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper.   usage: posix_test FILE trunc|append|readonly|seekend|edges|position
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,6 +124,82 @@ static void edges()
     check_file("   after them", 'A', 5000);
 }
 
+//** The file position, like Linux.  pread(), pwrite() and the vector calls with an offset leave it alone, even on an
+//** O_APPEND descriptor where pwrite() still appends.  A write that fails leaves it alone, as do counts too big for a
+//** ssize_t, which fail like they do on Linux: EFAULT for read(), pread() and an iovec total, EINVAL for one iov_len.
+//** Threads sharing a descriptor each get their own range, so all of their writes land and no read gets the same data
+//** as another.  Each record says which thread wrote it and its number, so each one has to be there exactly once.
+#define PT_N 1000
+#define PT_LEN 100
+static int pt_fd;
+static long pt_seen[2][PT_N], pt_bad[2];
+static void pt_record(char *r, long t, long i) { memset(r, 'a'+t, PT_LEN); snprintf(r, 16, "%ld %04ld", t, i); r[strlen(r)] = 'a'+t; r[PT_LEN-1] = '\n'; }
+//** Counts a record in pt_seen[the thread that wrote it][its number].  Returns 0 if it isn't one
+static int pt_count(const char *r) { long t, i; if ((r[PT_LEN-1] != '\n') || (sscanf(r, "%ld %ld", &t, &i) != 2) || (t < 0) || (t > 1) || (i < 0) || (i >= PT_N)) return(0); pt_seen[t][i]++; return(1); }
+static void *pt_writer(void *a) { long t = (long)a, i; char r[PT_LEN]; for (i=0; i<PT_N; i++) { pt_record(r, t, i); if (write(pt_fd, r, PT_LEN) != PT_LEN) pt_bad[t]++; } return(NULL); }
+static void *pt_reader(void *a) { long t = (long)a, k; char r[PT_LEN]; while ((k = read(pt_fd, r, PT_LEN)) > 0) if ((k != PT_LEN) || !pt_count(r)) pt_bad[t]++; if (k < 0) pt_bad[t]++; return(NULL); }
+static void position(long sz)
+{
+    char b[100], c[16], *all; int fd; long p, r, t, i, wrong, total = 2*PT_N*PT_LEN; pthread_t th[2];
+    struct iovec v[2] = { { b, 40 }, { b+40, 60 } }, vbig[2];
+    volatile size_t big = SIZE_MAX, too_big = (size_t)SSIZE_MAX + 1;  //** volatile so the compiler doesn't see the buffer's too small
+
+    memset(b, 'B', sizeof(b)); printf(" %ld byte file\n", sz);
+    #define POS(what, call, want_r, want_p) do { r = (call); p = lseek(fd, 0, SEEK_CUR); check(what, (r == (want_r)) && (p == (want_p)), (r == (want_r)) ? p : -1000-r, want_p); } while (0)
+    fill(sz); fd = open(f, O_RDWR); lseek(fd, 10, SEEK_SET);
+    POS("   pwrite() leaves the position alone", pwrite(fd, b, 3, sz+100), 3, 10);
+    POS("   pread()", pread(fd, c, 5, 2), 5, 10);
+    POS("   pwritev()", pwritev(fd, v, 2, 20), 100, 10);
+    POS("   preadv()", preadv(fd, v, 2, 30), 100, 10);
+    POS("   pwritev2() at an offset", pwritev2(fd, v, 2, 40, 0), 100, 10);
+    POS("   preadv2() at an offset", preadv2(fd, v, 2, 50, 0), 100, 10);
+    POS("   preadv2() at -1 uses the position and moves it", preadv2(fd, v, 2, -1, 0), 100, 110);
+    POS("   read() moves it", read(fd, c, 5), 5, 115);
+    POS("   write() moves it", write(fd, b, 5), 5, 120);
+    close(fd);
+
+    memset(b, 'B', sizeof(b)); fill(sz); fd = open(f, O_WRONLY|O_APPEND);  //** The reads above changed b
+    POS("   write() on O_APPEND moves it to the end", write(fd, b, 100), 100, sz+100);
+    POS("   pwrite() on O_APPEND appends but leaves it alone", pwrite(fd, b, 100, 0), 100, sz+100);
+    close(fd); p = contents('A', &r); check("      size", p == sz+200, p, sz+200); check("      bytes that aren't 'A'", r == 200, r, 200);
+
+    fill(sz); fd = open(f, O_RDONLY); lseek(fd, 10, SEEK_SET);
+    POS("   a write() that fails leaves it alone", write(fd, b, 10), -1, 10);
+    ERRNO("   read() of SIZE_MAX bytes is EFAULT", read(fd, b, big), EFAULT);
+    ERRNO("   pread() of SSIZE_MAX+1 bytes is EFAULT", pread(fd, b, too_big, 0), EFAULT);
+    vbig[0].iov_base = b; vbig[0].iov_len = too_big;
+    ERRNO("   readv() with an iov_len of SSIZE_MAX+1 is EINVAL", readv(fd, vbig, 1), EINVAL);
+    vbig[0].iov_len = SSIZE_MAX; vbig[1].iov_base = b; vbig[1].iov_len = 10;
+    ERRNO("   readv() of SSIZE_MAX and 10 bytes is EFAULT", readv(fd, vbig, 2), EFAULT);
+    p = lseek(fd, 0, SEEK_CUR); check("      and they leave the position alone", p == 10, p, 10);
+    close(fd); check_file("   contents", 'A', sz);
+
+    fill(sz); memset(pt_seen, 0, sizeof(pt_seen)); memset(pt_bad, 0, sizeof(pt_bad));
+    pt_fd = open(f, O_RDWR); lseek(pt_fd, sz, SEEK_SET);
+    for (t=0; t<2; t++) pthread_create(&th[t], NULL, pt_writer, (void *)t);
+    for (t=0; t<2; t++) pthread_join(th[t], NULL);
+    p = lseek(pt_fd, 0, SEEK_CUR); close(pt_fd);
+    check("   2 threads writing through one descriptor: failed writes", pt_bad[0] + pt_bad[1] == 0, pt_bad[0] + pt_bad[1], 0);
+    check("      position", p == sz+total, p, sz+total);
+    all = malloc(total); fd = open(f, O_RDONLY); r = 0; while ((r < total) && ((p = pread(fd, all+r, total-r, sz+r)) > 0)) r += p;
+    for (i=0, wrong=0; i+PT_LEN<=r; i+=PT_LEN) if (!pt_count(all+i)) wrong++;
+    p = fsize(fd); close(fd); free(all);
+    check("      size", p == sz+total, p, sz+total);
+    check("      pieces that aren't a record", wrong == 0, wrong, 0);
+    for (t=0, wrong=0; t<2; t++) for (i=0; i<PT_N; i++) if (pt_seen[t][i] != 1) wrong++;
+    check("      records that aren't there exactly once", wrong == 0, wrong, 0);
+
+    memset(pt_seen, 0, sizeof(pt_seen)); memset(pt_bad, 0, sizeof(pt_bad));
+    pt_fd = open(f, O_RDONLY); lseek(pt_fd, sz, SEEK_SET);
+    for (t=0; t<2; t++) pthread_create(&th[t], NULL, pt_reader, (void *)t);
+    for (t=0; t<2; t++) pthread_join(th[t], NULL);
+    p = lseek(pt_fd, 0, SEEK_CUR); close(pt_fd);
+    check("   2 threads reading through one descriptor: bad reads", pt_bad[0] + pt_bad[1] == 0, pt_bad[0] + pt_bad[1], 0);
+    check("      position", p == sz+total, p, sz+total);
+    for (t=0, wrong=0; t<2; t++) for (i=0; i<PT_N; i++) if (pt_seen[t][i] != 1) wrong++;
+    check("      records read more than once or not at all", wrong == 0, wrong, 0);
+}
+
 int main(int argc, char **argv)
 {
     char b[100] = { 0 }; int fd; long r; struct iovec v[2] = { { b, 50 }, { b+50, 50 } };
@@ -127,6 +208,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[2], "append")) { append_fcntl(5000); append_fcntl(3000000); }
     if (!strcmp(argv[2], "seekend")) { seek_end(5000); seek_end(3000000); }
     if (!strcmp(argv[2], "edges")) edges();
+    if (!strcmp(argv[2], "position")) { position(5000); position(3000000); }
     if (!strcmp(argv[2], "readonly")) {
         fill(5000); fd = open(f, O_RDONLY);
         #define ERR(what, call) errno = 0; r = (call); check(what " to a read only file fails", (r == -1) && (errno != 0), r, -1);

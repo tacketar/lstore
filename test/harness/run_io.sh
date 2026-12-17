@@ -7,7 +7,8 @@
 #**             the stream buffer on and off, flushes, the write queue with read only handles, after the handle that
 #**             started it closes, with I/O from the middle of longer buffers and how many files it works on at once
 #**             (wq_n), copies of small files racing tier changes, segment copies with nothing to copy, seeking from the
-#**             end, SEEK_CUR from many threads and the position after a truncate, file copies whose source can't be
+#**             end, SEEK_CUR from many threads and the position after a truncate, the position with reads and writes
+#**             at an offset and threads sharing a handle, negative sizes, file copies whose source can't be
 #**             opened, local copies that fail, copies without a buffer, the exec bits a copy to a local file gets,
 #**             files made with the exec flag, segment tool changes, truncates that can't empty the segment, the size and
 #**             data attrs while a small file's data moves to the segment, negative truncates, 0 byte writes, opening a
@@ -22,7 +23,8 @@
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
 #**   open      open_test: opening with truncate while it's open or not, failed I/O; cpself.sh in both areas; tools.sh
 #**             (the LIO tools with no paths or bad input)
-#**   wrapper   posix_test, wrap_test and wfifo_test through the LD_PRELOAD wrapper, wfifo_test also with the work queue
+#**   wrapper   posix_test, wrap_test and wfifo_test through the LD_PRELOAD wrapper, posix_test position and wfifo_test
+#**             also with the work queue
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
 #**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas
@@ -76,6 +78,7 @@ race() {
     echo "=== segment copies with nothing to copy"; r $F copyempty; r $E copyempty
     echo "=== seeking from the end"; r $F seekend; r $E seekend; r $ON $F seekend
     echo "=== SEEK_CUR from many threads, the position after a truncate"; r $F seekcur; r $E seekcur; r $ON $F seekcur
+    echo "=== the position with reads and writes at an offset, threads sharing a handle, negative sizes"; r $F fdpos; r $E fdpos; r $ON $F fdpos
     echo "=== file copies whose source can't be opened, local copies that fail"; r $F cpsrc; r $E cpsrc; r $F l2lerr
     echo "=== copies without a buffer, the exec bits a copy to a local file gets, files made with the exec flag"
     r $F cpleak; r $E cpleak; r $F cpexec; r $E cpexec; r $F mkexec; r $E mkexec
@@ -119,9 +122,13 @@ open() {
 }
 wrapper() {
     echo "=== wrapper"
-    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges; do
+    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges position; do
         WRAP_HINT="$x" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|'; echo
     done; done; done
+    #** The work queue takes threads sharing a descriptor through another path
+    for d in normal encrypted; do
+        echo "position with the work queue, $d: $(WRAP_HINT="--ini-hint-add lfs/n_merge=128" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" position 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|')"
+    done
     for z in 5000 3000000; do "$H/wrap.sh" "$HT_BIN/wrap_test" "$HT_WRAP_PREFIX$HT_NORMAL/wrap_test_$HT_TAG.dat" $z 2>&1 | tail -1; done
     #** Again with the work queue on, which doesn't queue a FIFO's I/O
     for x in "" "--ini-hint-add lfs/n_merge=128"; do
@@ -135,7 +142,7 @@ fuse() {
     echo "=== FUSE"
     for api in low high; do
         "$H/fuse.sh" start $api io > /dev/null || { echo "$api: mount failed"; continue; }
-        for m in trunc append readonly seekend edges; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
+        for m in trunc append readonly seekend edges position; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
         rm -f "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat"; "$H/fuse.sh" stop io | grep -v unmounted
     done
 }
