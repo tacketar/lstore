@@ -100,7 +100,11 @@ void tbx_tbuf_destroy(tbx_tbuf_t *tb)
 }
 
 //*************************************************************
-//  tbuf_next_block - Default routine for buffer transfers R/W data
+//  tbuf_next_block - Default routine for buffer transfers R/W data.  It hands back at most what was asked for and
+//     never past the buffer's size, so the pieces it returns hold exactly tbv->nbytes.  Callers like the socket and
+//     file segment code give all of the pieces to readv()/writev().  Past the size it's TBUFFER_OUTOFSPACE, and past
+//     the pieces too, if they hold less than the size.  The pieces can hold more, or less, than the size since
+//     tbx_tbuf_vec() is given both.
 //*************************************************************
 
 int tb_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
@@ -108,97 +112,55 @@ int tb_next_block(tbx_tbuf_t *tb, size_t pos, tbx_tbuf_var_t *tbv)
     tbx_tbuf_info_t   *ti = &(tb->buf);
     tbx_iovec_t    *v = ti->iov;
     int i, slot;
-    size_t sum, ds, len, endpos, eoff;
-//int n1, n2;
-//int dn;
+    size_t sum, ds, len, want, eoff;
 
     if (pos >= ti->total_bytes) {
         log_printf(15, "ERROR pos=%zu >= ti->total_bytes=%zu\n", pos, ti->total_bytes);
         return(TBUFFER_OUTOFSPACE);
     }
-    endpos = pos + tbv->nbytes - 1;
+    want = ti->total_bytes - pos;  //** What's left of the buffer.  It's not added to pos, so a huge length can't wrap
+    if (tbv->nbytes < want) want = tbv->nbytes;
 
-    //** Update our position in the total table;
+    //** Find the piece holding pos.  The search starts at the one found last time unless that's past pos, or the
+    //** tbv was used on another buffer with fewer pieces.
     sum = tbv->priv.slot_total_pos;
-    if (pos < sum) {
+    if ((pos < sum) || (tbv->priv.curr_slot < 0) || (tbv->priv.curr_slot >= ti->n)) {
         sum = 0;
         tbv->priv.curr_slot = 0;
     }
-//log_printf(15, "tb_next_block: start slot=%d total_slots=%d iov[0]=%p\n", tbv->priv.curr_slot, ti->n, v);
-//tbx_log_flush();
-
-//dn = v[0].iov_len;
-//log_printf(15, "tb_next_block: v[0].len=%d\n", dn); tbx_log_flush();
-
-    slot = tbv->priv.curr_slot;
     for (i=tbv->priv.curr_slot; i<ti->n; i++) {
-//dn = v[i].iov_len;
-//log_printf(15, "tb_next_block: i=%d len=%d\n", i, dn); tbx_log_flush();
         ds = sum + v[i].iov_len;
-        if (ds > pos) {
-            slot = i;
-            break;
-        }
+        if (ds > pos) break;
         sum = ds;
     }
-
-//log_printf(0, "tb_next_block: final slot=%d total_slots=%d\n", slot, ti->n);
+    if (i >= ti->n) {  //** The pieces ran out before the size did.  Or there aren't any
+        log_printf(15, "ERROR pos=%zu is past the pieces, which hold %zu of total_bytes=%zu\n", pos, sum, ti->total_bytes);
+        return(TBUFFER_OUTOFSPACE);
+    }
 
     //** Found my slot.  The offset into it isn't an int since an element can be 2G or more
+    slot = i;
     tbv->priv.slot_total_pos = sum;
     tbv->priv.curr_slot = slot;
     eoff = pos - sum;
 
-    if (eoff == 0) { //** Starting on a slot boundary so can return the remaining iovec list based on nbytes
-        ds = pos + tbv->nbytes;
-
-//n1=ds; n2=ti->total_bytes;
-//log_printf(0, "tb_next_block: on boundary  ds=%d total=%d\n", n1, n2);
-        if (ds >= ti->total_bytes) {  //** Want the rest of the buffer
-            tbv->buffer = &(v[slot]);
-            tbv->n_iov = ti->n - tbv->priv.curr_slot;
-            if (tbv->nbytes > ti->total_bytes) {
-                tbv->nbytes = (ti->total_bytes > sum) ? ti->total_bytes - sum : 0;
-            }
-        } else {  //** Only want a fraction of the buffer
-            len = 0;
-            for (i=tbv->priv.curr_slot; i<ti->n; i++) {
-                ds = sum + v[i].iov_len;
-                if (ds > endpos) {
-                    slot = i;
-                    break;
-                }
-                sum = ds;
-                len = len + v[i].iov_len;
-            }
-//log_printf(0, "tb_next_block: fraction curr_slot=%d slot=%d total_slots=%d\n", tbv->priv.curr_slot, slot, ti->n);
-
-            if (slot == tbv->priv.curr_slot) {  //** Want a subset of the current element
-                tbv->n_iov = 1;
-                tbv->priv.single = v[tbv->priv.curr_slot];
-                tbv->buffer = &(tbv->priv.single);
-                tbv->priv.single.iov_len = tbv->nbytes;
-            } else {         //** Multiple elements wanted so drop the parital element
-                tbv->n_iov = slot - tbv->priv.curr_slot;
-                tbv->buffer = &(v[tbv->priv.curr_slot]);
-                tbv->nbytes = len;
-            }
-        }
-    } else {  //** Position is mid element so can only return the parital element
-        tbv->n_iov = 1;
-        if (v[tbv->priv.curr_slot].iov_base != NULL) {
-            tbv->priv.single.iov_base = v[tbv->priv.curr_slot].iov_base + eoff;
-        } else {
-            tbv->priv.single.iov_base = NULL;
-        }
-        tbv->priv.single.iov_len = v[tbv->priv.curr_slot].iov_len - eoff;
-        if (tbv->priv.single.iov_len > tbv->nbytes) tbv->priv.single.iov_len = tbv->nbytes;
+    if ((eoff > 0) || (v[slot].iov_len >= want)) {  //** Mid piece, or the piece holds all that's wanted, so it's part of the piece
+        tbv->priv.single.iov_base = (v[slot].iov_base != NULL) ? (char *)v[slot].iov_base + eoff : NULL;
+        len = v[slot].iov_len - eoff;
+        tbv->priv.single.iov_len = (len > want) ? want : len;
         tbv->buffer = &(tbv->priv.single);
+        tbv->n_iov = 1;
         tbv->nbytes = tbv->priv.single.iov_len;
-//n1 = v[tbv->priv.curr_slot].iov_len;
-//n2 = tbv->priv.single.iov_len;
-//log_printf(0, "tb_next_block: mid-element curr_slot=%d i=%d max_len=%d return_len=%d\n", tbv->priv.curr_slot, i, n1, n2);
+        return(TBUFFER_OK);
     }
+
+    //** Starts at a piece and wants more than it holds.  Hand back the whole pieces that fit.  If the next one doesn't,
+    //** the caller comes back for it.  It's compared with what's still wanted so the sum can't wrap.
+    len = 0;
+    for (i=slot; (i<ti->n) && (v[i].iov_len <= want - len); i++) len += v[i].iov_len;
+    tbv->buffer = &(v[slot]);
+    tbv->n_iov = i - slot;   //** At least 1 since the 1st piece is smaller than what's wanted
+    tbv->nbytes = len;
 
     return(TBUFFER_OK);
 }
@@ -264,13 +226,16 @@ size_t tbx_tbuf_size(tbx_tbuf_t *tb)
 //     If the source destination is short and blank_missing = 1 then the corresponding
 //     destination blocks are 0'ed.  Otherwise they are left untouched.
 //     Returns how many bytes were skipped since the source or destination had no memory for them,
-//     capped at INT_MAX.
+//     capped at INT_MAX.  It stops where either buffer runs out.
+//
+//     It also stops if a next_block routine hands back nothing, or pieces that hold nothing.  Otherwise it would ask
+//     for the same place forever.  And it doesn't step past the pieces it got, even if they hold less than it was told.
 //***************************************************************************
 
 int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d, size_t nbytes, int blank_missing)
 {
     int si, di, err;
-    size_t n, nleft, spos, dpos, len, sp_ele, dp_ele, slen_ele, dlen_ele, nskipped;   //** Byte counts aren't ints.  A copy can be 2G or more
+    size_t n, nleft, nstart, spos, dpos, len, sp_ele, dp_ele, slen_ele, dlen_ele, nskipped;   //** Byte counts aren't ints.  A copy can be 2G or more
     tbx_tbuf_var_t stv;
     tbx_tbuf_var_t dtv;
 
@@ -290,6 +255,9 @@ int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d
             err = tbx_tbuf_next(tb_d, dpos, &dtv);
             if (err == TBUFFER_OK) {
                 n = (stv.nbytes > dtv.nbytes) ? dtv.nbytes : stv.nbytes;
+                if (n > nleft) n = nleft;  //** A next_block routine can hand back more than was asked for
+                if ((n == 0) || (stv.n_iov <= 0) || (dtv.n_iov <= 0)) break;  //** Nothing to copy.  See above
+                nstart = nleft;
                 si = di = 0;
                 sp_ele = dp_ele = 0;
                 slen_ele = stv.buffer[si].iov_len;
@@ -314,21 +282,22 @@ int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d
                     if (n>0) {
                         dlen_ele -= len;
                         dp_ele += len;
-                        if (dlen_ele <= 0) {
-                            di++;
+                        if (dlen_ele == 0) {
+                            if (++di >= dtv.n_iov) break;  //** Its pieces held less than it said.  Ask again from here
                             dlen_ele = dtv.buffer[di].iov_len;
                             dp_ele = 0;
                         }
 
                         slen_ele -= len;
                         sp_ele += len;
-                        if (slen_ele <= 0) {
-                            si++;
+                        if (slen_ele == 0) {
+                            if (++si >= stv.n_iov) break;  //** Same for the source
                             slen_ele = stv.buffer[si].iov_len;
                             sp_ele = 0;
                         }
                     }
                 }
+                if (nleft == nstart) break;  //** Nothing was copied, like when all the pieces hold nothing.  See above
             }
         }
     }
@@ -605,7 +574,8 @@ int tbuffer_copy_test_iovec(int n1_iovec, int n2_iovec, int n_random, char *buff
         return(1);
     }
 
-    //** Now do the random offset/len tests
+    //** Now do the random offset/len tests.  Each copies len bytes from off1 to off2, so what's at off2 has to match the
+    //** source at off1 and nothing else can change.  It copied the whole buffer from 0 to 0 every time.
     for (i=0; i<n_random; i++) {
         off1 = tbx_random_get_int64(0, bufsize);
         off2 = tbx_random_get_int64(0, bufsize);
@@ -613,10 +583,13 @@ int tbuffer_copy_test_iovec(int n1_iovec, int n2_iovec, int n_random, char *buff
         len = tbx_random_get_int64(0, len);
         memset(output, '-', bufsize);
         output[bufsize] = 0;
-        tbx_tbuf_copy(&tbuf1, 0, &tbuf2, 0, bufsize, 1);
-        err = tbx_tbuf_test_read(&tbuf2, buffer, bufsize, off2, len);
+        tbx_tbuf_copy(&tbuf1, off1, &tbuf2, off2, len, 1);
+        err = (memcmp(&(output[off2]), &(buffer[off1]), len) != 0) ? 1 : 0;
+        for (maxlen=0; (err == 0) && (maxlen<bufsize); maxlen++) {   //** Everything else is untouched
+            if (((maxlen < off2) || (maxlen >= off2+len)) && (output[maxlen] != '-')) err = 1;
+        }
         if (err != 0) {
-            log_printf(0, "tbuffer_next_test_iovec: Error with random read: n_iovec1=%d n_iovec2=%d off=%d len=%d\n", n1_iovec, n2_iovec, off2, len);
+            log_printf(0, "tbuffer_copy_test_iovec: Error with random copy: n_iovec1=%d n_iovec2=%d off1=%d off2=%d len=%d\n", n1_iovec, n2_iovec, off1, off2, len);
             return(2);
         }
     }
