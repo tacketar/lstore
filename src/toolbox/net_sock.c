@@ -49,6 +49,7 @@
 
 //#define SOCK_DEFAULT_TIMEOUT 1000*1000
 #define SOCK_DEFAULT_TIMEOUT (100*1000)
+#define SOCK_ACCEPT_READ_TIMEOUT 1000   //** 1ms.  See sock_accept()
 #define SOCK_WAIT_READ  POLLIN
 #define SOCK_WAIT_WRITE POLLOUT
 
@@ -388,11 +389,13 @@ net_sock_t *sock_accept(net_sock_t *nsock)
         tbx_free(sock);
         sock = NULL;
         log_printf(0, "ERROR with apr_socket_accept err=%d\n", errno);
-    } else {
-        //** Set the with a minimal timeout of 10ms
-        tbx_ns_timeout_set(&tm, 0, SOCK_DEFAULT_TIMEOUT);
-        sock_timeout_set(sock, tm);
+        return(NULL);
     }
+
+    //** The accepted socket blocks.  A read with nothing there waits this long in readv(), before and after
+    //** sock_io_wait() does the real waiting, so it's kept short.  Writes have no timeout and wait until sent.
+    tbx_ns_timeout_set(&tm, 0, SOCK_ACCEPT_READ_TIMEOUT);
+    sock_timeout_set(sock, tm);
 
     return(sock);
 }

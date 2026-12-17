@@ -72,6 +72,10 @@ typedef struct {
     unsigned char enc_packet_write_cipher[N_ENCRYPT_PACKET_SIZE];
     unsigned char enc_packet_read_buf[N_ENCRYPT_PACKET_SIZE];
     unsigned char enc_packet_read_cipher[N_ENCRYPT_PACKET_SIZE];
+    int rpos;     //** How much of the packet being read has come in, its size included.  It's in enc_packet_read_cipher
+    int wlen;     //** The size of the packet in enc_packet_write_cipher still being sent, or 0 if there isn't one
+    int wpos;     //** How much of it has gone
+    int wdata;    //** And how much data it holds
 } tbx_ns_encrypt_t;
 
 struct tbx_ns_t {

@@ -476,18 +476,37 @@ void ns_clone(tbx_ns_t *dest_ns, tbx_ns_t *src_ns)
 }
 
 //*********************************************************************
-// _ns_encrypt_client - Performs the handshake for doing encryption
+// _ns_hs_write/_ns_hs_read - Send or read one of the encryption handshake's messages whole.  They're small but can
+//     still go or come in pieces, so each call keeps at it for up to 5s.  Returns NS_OK, or an error if the
+//     connection fails or the time runs out first.
+//*********************************************************************
+
+static int _ns_hs_write(tbx_ns_t *ns, void *buf, int n)
+{
+    tbx_tbuf_t tb;
+
+    tbx_tbuf_single(&tb, n, (char *)buf);
+    return(_write_netstream_block(ns, apr_time_now() + apr_time_make(5, 0), &tb, 0, n, 0));
+}
+
+static int _ns_hs_read(tbx_ns_t *ns, void *buf, int n)
+{
+    tbx_tbuf_t tb;
+
+    tbx_tbuf_single(&tb, n, (char *)buf);
+    return(_read_netstream_block(ns, apr_time_now() + apr_time_make(5, 0), &tb, 0, n, 0));
+}
+
+//*********************************************************************
+// _ns_encrypt_client - Performs the handshake for doing encryption.  Each message is sent or read whole.
 //*********************************************************************
 
 int _ns_encrypt_client(tbx_ns_t *ns)
 {
-    tbx_tbuf_t ns_tb;
-    tbx_ns_timeout_t to;
-    int nbytes = 0;
-
     ns->encrypted = 0;  //** We disable if for the handshake
 
     //** Make the encryption object
+    if (ns->enc) tbx_free(ns->enc);  //** A stream connected again without a close still has the last one
     tbx_type_malloc_clear(ns->enc, tbx_ns_encrypt_t, 1);
 
     //** Make my keys and send my public key to the server
@@ -495,21 +514,15 @@ int _ns_encrypt_client(tbx_ns_t *ns)
     crypto_kx_keypair(ns->enc->my_key_pk, ns->enc->my_key_sk);
 
     //** Send them my public key
-    tbx_ns_timeout_set(&to, 5, 0);
-    tbx_tbuf_single(&ns_tb, N_BUFSIZE, ns->buffer);
     memcpy(ns->buffer, ENCRYPT_STRING, ENCRYPT_STRING_SIZE);
     memcpy(ns->buffer + ENCRYPT_STRING_SIZE, ns->enc->my_key_pk, crypto_kx_PUBLICKEYBYTES);
-    nbytes = _tbx_ns_write(ns, &ns_tb, 0, ENCRYPT_PACKET_SIZE, to, 0);
-    if (nbytes != ENCRYPT_PACKET_SIZE) {
+    if (_ns_hs_write(ns, ns->buffer, ENCRYPT_PACKET_SIZE) != NS_OK) {
         log_printf(0, "ERROR: Failed sending encrypt initial packet! ns=%d\n", ns->id);
         return(1);
     }
 
     //** Attempt to Read the server's public key
-    tbx_ns_timeout_set(&to, 5, 0);
-    tbx_tbuf_single(&ns_tb, crypto_kx_PUBLICKEYBYTES, (char *)ns->enc->remote_key_pk);
-    nbytes = _tbx_ns_read(ns, &ns_tb, 0, crypto_kx_PUBLICKEYBYTES, to, 0);  //**there should be 0 bytes in buffer now since this si the 1st read
-    if (nbytes != crypto_kx_PUBLICKEYBYTES) {
+    if (_ns_hs_read(ns, ns->enc->remote_key_pk, crypto_kx_PUBLICKEYBYTES) != NS_OK) {
         log_printf(0, "ERROR: Failed getting server public key! ns=%d\n", ns->id);
         return(1);
     }
@@ -522,18 +535,12 @@ int _ns_encrypt_client(tbx_ns_t *ns)
 
     //** Initialize the 2 separate encryption streams. We have to exchange the TX header/nonces
     crypto_secretstream_xchacha20poly1305_init_push(&(ns->enc->state_write), ns->enc->header_write, ns->enc->my_key_tx);
-    tbx_ns_timeout_set(&to, 5, 0);
-    tbx_tbuf_single(&ns_tb, N_ENCRYPT_PACKET_HEADER_SIZE , (char *)ns->enc->header_write);
-    nbytes = _tbx_ns_write(ns, &ns_tb, 0, N_ENCRYPT_PACKET_HEADER_SIZE , to, 0);
-    if (nbytes != N_ENCRYPT_PACKET_HEADER_SIZE ) {
+    if (_ns_hs_write(ns, ns->enc->header_write, N_ENCRYPT_PACKET_HEADER_SIZE) != NS_OK) {
         log_printf(0, "ERROR: Failed sending header nonce packet! ns=%d\n", ns->id);
         return(1);
     }
 
-    tbx_ns_timeout_set(&to, 5, 0);
-    tbx_tbuf_single(&ns_tb, N_ENCRYPT_PACKET_HEADER_SIZE , (char *)ns->enc->header_read);
-    nbytes = _tbx_ns_read(ns, &ns_tb, 0, N_ENCRYPT_PACKET_HEADER_SIZE , to, 0);
-    if (nbytes != N_ENCRYPT_PACKET_HEADER_SIZE) {
+    if (_ns_hs_read(ns, ns->enc->header_read, N_ENCRYPT_PACKET_HEADER_SIZE) != NS_OK) {
         log_printf(0, "ERROR: Failed getting reading header nonce packet! ns=%d\n", ns->id);
         return(1);
     }
@@ -548,20 +555,33 @@ int _ns_encrypt_client(tbx_ns_t *ns)
 //*********************************************************************
 // tbx_ns_encrypt_server_handshake - Performs the handshake for doing encryption on the server
 //    if the client requests it.  This is accomplished by checking for the handshake
-//    encrypt command in the first few seconds of the connections
+//    encrypt command at the start of the connection.  Whatever else the client sent first is left in the stream
+//    buffer.  Each of the handshake's messages is sent or read whole.
 //*********************************************************************
 
 int tbx_ns_encrypt_server_handshake(tbx_ns_t *ns)
 {
     tbx_tbuf_t ns_tb;
     tbx_ns_timeout_t to;
+    apr_time_t end_time;
     int nbytes = 0;
-    int err = 0;
+    int n, err = 0;
 
     //** Attempt to Read the first packet and dump it into the stream buffer
     tbx_ns_timeout_set(&to, 0, 100*1000);  //** We just linger for 100ms.  This way a connection that is just reading doesn't backlog
     tbx_tbuf_single(&ns_tb, N_BUFSIZE, ns->buffer);
     nbytes = _tbx_ns_read(ns, &ns_tb, 0, ENCRYPT_PACKET_SIZE, to, 0);  //**there should be 0 bytes in buffer now since this si the 1st read
+
+    //** The packet can come in pieces.  Once what came starts like the encrypt command the rest gets up to 5s.
+    //** Anything else is a client that isn't asking for encryption, and it isn't held up.
+    end_time = apr_time_now() + apr_time_make(5, 0);
+    tbx_ns_timeout_set(&to, 1, 0);
+    while ((nbytes > 0) && (nbytes < ENCRYPT_PACKET_SIZE) && (apr_time_now() < end_time) &&
+           (memcmp(ns->buffer, ENCRYPT_STRING, ((nbytes < ENCRYPT_STRING_SIZE) ? nbytes : ENCRYPT_STRING_SIZE)) == 0)) {
+        n = _tbx_ns_read(ns, &ns_tb, nbytes, ENCRYPT_PACKET_SIZE - nbytes, to, 0);
+        if (n < 0) break;
+        nbytes += n;
+    }
     if (nbytes != ENCRYPT_PACKET_SIZE) goto done; //** Not enough characters to enable encryption
 
     //** check if they are requesting encryption
@@ -569,6 +589,7 @@ int tbx_ns_encrypt_server_handshake(tbx_ns_t *ns)
 
     //** If we made it here then we're going to try and use encyption
     nbytes = 0;  //** We've consumed the initial packet
+    if (ns->enc) tbx_free(ns->enc);  //** Same as the client
     tbx_type_malloc_clear(ns->enc, tbx_ns_encrypt_t, 1);
 
     //** Store the public key of the client
@@ -578,11 +599,11 @@ int tbx_ns_encrypt_server_handshake(tbx_ns_t *ns)
     crypto_kx_keypair(ns->enc->my_key_pk, ns->enc->my_key_sk);
 
     //** Send them my public key
-    tbx_ns_timeout_set(&to, 5, 0);
-    tbx_tbuf_single(&ns_tb, N_BUFSIZE, (char *)ns->enc->my_key_pk);
-    nbytes = _tbx_ns_write(ns, &ns_tb, 0, crypto_kx_PUBLICKEYBYTES, to, 0);
-    err = (nbytes == crypto_kx_PUBLICKEYBYTES) ? 0 : 1;
-    nbytes = 0;
+    if (_ns_hs_write(ns, ns->enc->my_key_pk, crypto_kx_PUBLICKEYBYTES) != NS_OK) {
+        log_printf(0, "ERROR: Failed sending public key! ns=%d\n", ns->id);
+        err = 1;
+        goto done;
+    }
 
     //** Make the session keys
     memcpy(ns->enc->remote_key_pk, ns->buffer + ENCRYPT_STRING_SIZE, crypto_kx_PUBLICKEYBYTES);
@@ -594,20 +615,14 @@ int tbx_ns_encrypt_server_handshake(tbx_ns_t *ns)
     }
 
     //** Initialize the 2 separate encryption streams. We have to exchange the TX header/nonces
-    tbx_ns_timeout_set(&to, 5, 0);
-    tbx_tbuf_single(&ns_tb, N_ENCRYPT_PACKET_HEADER_SIZE , (char *)ns->enc->header_read);
-    nbytes = _tbx_ns_read(ns, &ns_tb, 0, N_ENCRYPT_PACKET_HEADER_SIZE , to, 0);
-    if (nbytes != N_ENCRYPT_PACKET_HEADER_SIZE) {
+    if (_ns_hs_read(ns, ns->enc->header_read, N_ENCRYPT_PACKET_HEADER_SIZE) != NS_OK) {
         log_printf(0, "ERROR: Failed getting reading header nonce packet! ns=%d\n", ns->id);
         return(1);
     }
     crypto_secretstream_xchacha20poly1305_init_pull(&(ns->enc->state_read), ns->enc->header_read, ns->enc->my_key_rx);
 
     crypto_secretstream_xchacha20poly1305_init_push(&(ns->enc->state_write), ns->enc->header_write, ns->enc->my_key_tx);
-    tbx_ns_timeout_set(&to, 5, 0);
-    tbx_tbuf_single(&ns_tb, N_ENCRYPT_PACKET_HEADER_SIZE , (char *)ns->enc->header_write);
-    nbytes = _tbx_ns_write(ns, &ns_tb, 0, N_ENCRYPT_PACKET_HEADER_SIZE , to, 0);
-    if (nbytes != N_ENCRYPT_PACKET_HEADER_SIZE ) {
+    if (_ns_hs_write(ns, ns->enc->header_write, N_ENCRYPT_PACKET_HEADER_SIZE) != NS_OK) {
         log_printf(0, "ERROR: Failed sending header nonce packet! ns=%d\n", ns->id);
         return(1);
     }
@@ -906,7 +921,8 @@ tbx_network_t *tbx_network_new()
 }
 
 //*********************************************************************
-// _close_ns - Close a network connection
+// _close_ns - Close a network connection.  The encryption state goes with it.  A reconnect makes a new one.
+//     tbx_ns_close() holds both locks, so no read or write is using it, and any after see the closed socket first.
 //*********************************************************************
 
 void _close_ns(tbx_ns_t *ns)
@@ -914,6 +930,11 @@ void _close_ns(tbx_ns_t *ns)
 
     log_printf(10, "tbx_ns_close:  Closing stream ns=%d type=%d\n", ns->id, ns->sock_type);
     tbx_log_flush();
+
+    if (ns->enc) {
+        tbx_free(ns->enc);
+        ns->enc = NULL;
+    }
 
     ns->cuid = -1;
     if (ns->sock == NULL) return;
@@ -1024,14 +1045,42 @@ void tbx_network_destroy(tbx_network_t *net)
 }
 
 //*********************************************************************
-// _ns_encrypt_packet_write - Writes an encrypted packet
+// _ns_encrypt_packet_send - Sends what's left of the packet in enc_packet_write_cipher.  Each write waits at most
+//     the timeout, the same as ns->write().  Returns the packet's data size once it's all sent, 0 if some is still
+//     left after the timeout, or -1 on an error.
+//*********************************************************************
+
+static int _ns_encrypt_packet_send(tbx_ns_t *ns, tbx_ns_timeout_t timeout)
+{
+    long int n;
+    tbx_tbuf_t tb;
+
+    if (ns->sock_status(ns->sock) != 1) {
+        log_printf(15, "write_netstream: connection closed!  ns=%d\n", ns->id);
+        return(-1);
+    }
+
+    tbx_tbuf_single(&tb, ns->enc->wlen, (char *)ns->enc->enc_packet_write_cipher);
+    while (ns->enc->wpos < ns->enc->wlen) {
+        n = ns->write(ns->sock, &tb, ns->enc->wpos, ns->enc->wlen - ns->enc->wpos, timeout);
+        if (n < 0) return(-1);
+        if (n == 0) return(0);  //** Nothing more went within the timeout.  The rest goes first next time
+        ns->enc->wpos += n;
+    }
+    ns->enc->wlen = 0;  //** All sent
+
+    return(ns->enc->wdata);
+}
+
+//*********************************************************************
+// _ns_encrypt_packet_write - Encrypts the bsize bytes in enc_packet_write_buf into a packet, the data's size and
+//     then the ciphertext, and sends it.  Returns the same as _ns_encrypt_packet_send().
 //*********************************************************************
 
 int _ns_encrypt_packet_write(tbx_ns_t *ns, int bsize, tbx_ns_timeout_t timeout)
 {
-    int nbytes, n, nleft, err;
+    int n;
     unsigned char *c = ns->enc->enc_packet_write_cipher;
-    tbx_tbuf_t tb;
 
     if (bsize == 0) return(0);
 
@@ -1050,24 +1099,19 @@ int _ns_encrypt_packet_write(tbx_ns_t *ns, int bsize, tbx_ns_timeout_t timeout)
     crypto_secretstream_xchacha20poly1305_push(&(ns->enc->state_write), c + N_ENCRYPT_INT_SIZE, NULL, ns->enc->enc_packet_write_buf, bsize, NULL, 0, 0);
 
     //** Send it
-    nleft = N_ENCRYPT_INT_SIZE + N_ENCRYPT_PACKET_ENV_SIZE + bsize;
-    n = 0;
-    tbx_tbuf_single(&tb, nleft, (char *)c);
-    do {
-        nbytes = ns->write(ns->sock, &tb, n, nleft, timeout);
-        if (nbytes > 0) {
-            nleft -= nbytes;
-            n += nbytes;
-        }
-    } while ((nleft > 0) && (nbytes >= 0));
-
-    err = (nbytes >= 0) ? bsize : nbytes;
-
-    return(err);
+    ns->enc->wlen = N_ENCRYPT_INT_SIZE + N_ENCRYPT_PACKET_ENV_SIZE + bsize;
+    ns->enc->wpos = 0;
+    ns->enc->wdata = bsize;
+    return(_ns_encrypt_packet_send(ns, timeout));
 }
 
 //*********************************************************************
-// _ns_encrypt_write - Writes data to an encrypted stream
+// _ns_encrypt_write - Writes data to an encrypted stream a packet at a time.  Returns how many bytes went, counting
+//     only packets that were sent whole, or -1 on an error.  Each write waits at most the timeout, the same as
+//     ns->write().  A packet that isn't all sent by then is finished by the next call before anything else, and its
+//     data is counted then.  So the next call has to start with the same data, which it does when the caller writes
+//     again what wasn't counted.  A failed op closes the connection, so another op's data never comes next.  It's
+//     -1 if the buffer can't supply all of it, or has a piece with no memory, the same as ns->write().
 //*********************************************************************
 
 int _ns_encrypt_write(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bsize, tbx_ns_timeout_t timeout)
@@ -1075,14 +1119,28 @@ int _ns_encrypt_write(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int b
     int i, n, dn, nbytes, err;
     tbx_tbuf_t ns_tb;
 
-    tbx_tbuf_single(&ns_tb, N_ENCRYPT_PACKET_DATA_SIZE, (char *)ns->enc->enc_packet_write_buf);
     nbytes = 0;
-    for (i=0; i<bsize; i = i + N_ENCRYPT_PACKET_DATA_SIZE) {
+    if (ns->enc->wlen > 0) {  //** Finish the packet the last call started.  It holds the data this call starts with
+        if (ns->enc->wdata > bsize) {
+            log_printf(0, "ERROR: ns=%d a packet with %d bytes is still being sent but only %d were passed\n", ns->id, ns->enc->wdata, bsize);
+            return(-1);
+        }
+        n = _ns_encrypt_packet_send(ns, timeout);
+        if (n <= 0) return(n);
+        nbytes = n;
+    }
+
+    tbx_tbuf_single(&ns_tb, N_ENCRYPT_PACKET_DATA_SIZE, (char *)ns->enc->enc_packet_write_buf);
+    for (i=nbytes; i<bsize; i = i + dn) {
         dn = ((i+N_ENCRYPT_PACKET_DATA_SIZE) < bsize) ? N_ENCRYPT_PACKET_DATA_SIZE : bsize - i;
-        err = tbx_tbuf_copy(buffer, boff + i, &ns_tb, 0, dn, 0);
-        if (err) return(-1);
+        err = tbx_tbuf_copy_all(buffer, boff + i, &ns_tb, 0, dn, 0);  //** Otherwise the packet would have whatever the last one left
+        if (err) {
+            log_printf(0, "ERROR: ns=%d the buffer can't supply boff=%u len=%d err=%d\n", ns->id, boff + i, dn, err);
+            return(-1);
+        }
         n = _ns_encrypt_packet_write(ns, dn, timeout);
         if (n < 0) return(n);  //** Kick out on error
+        if (n == 0) break;     //** It didn't all go within the timeout.  The next call finishes it
         nbytes += n;
     }
 
@@ -1297,31 +1355,17 @@ int scan_and_copy_stream(char *inbuf, int insize, char *outbuf, int outsize, int
 }
 
 //*********************************************************************
-
-int _ns_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bsize, tbx_ns_timeout_t timeout)
-{
-    int nbytes, nleft, n;
-
-    nleft = bsize;
-    n = 0;
-    do {
-        nbytes = ns->read(ns->sock, buffer, boff+n, nleft, timeout);
-        if (nbytes > 0) {
-            nleft -= nbytes;
-            n += nbytes;
-        }
-    } while ((nleft > 0) && (nbytes >= 0));
-
-    return(((n==nbytes) ? n : nbytes));
-}
-
-//*********************************************************************
-// _ns_encrypt_packet_read - Reads an encrypted packet
+// _ns_encrypt_packet_read - Reads the next encrypted packet and decrypts it into enc_packet_read_buf.  It's laid out
+//     the same as _ns_encrypt_packet_write() sends it: the data's size, then the ciphertext.  Returns the data's size,
+//     0 if the whole packet didn't come within the timeout, or -1 on an error.  Each read waits at most the timeout,
+//     the same as ns->read().  What came is kept in enc_packet_read_cipher and the next call picks up from there.  So
+//     a peer that's slow or stops sending can't hold the caller past its own timeout.
 //*********************************************************************
 
 int _ns_encrypt_packet_read(tbx_ns_t *ns, tbx_ns_timeout_t timeout)
 {
-    int nbytes, n;
+    int nbytes, want;
+    long int n;
     unsigned char tag;
     unsigned char *c = ns->enc->enc_packet_read_cipher;
     tbx_tbuf_t tb;
@@ -1332,22 +1376,27 @@ int _ns_encrypt_packet_read(tbx_ns_t *ns, tbx_ns_timeout_t timeout)
         return(-1);
     }
 
-    //** Get a fresh packet
-    //** Read the size
-    tbx_tbuf_single(&tb, N_ENCRYPT_PACKET_ENV_SIZE + N_ENCRYPT_PACKET_DATA_SIZE, (char *)c);
-    n = _ns_read(ns, &tb, 0, N_ENCRYPT_INT_SIZE, timeout);
-    if (n <= 0) return(n);  //** Kick out early if nothing is available or an error
+    //** Get the size and then the rest of the packet
+    tbx_tbuf_single(&tb, N_ENCRYPT_PACKET_SIZE, (char *)c);
+    nbytes = 0;
+    while (1) {
+        want = N_ENCRYPT_INT_SIZE;
+        if (ns->enc->rpos >= N_ENCRYPT_INT_SIZE) {  //** Got the size so we know how big the packet is
+            nbytes = c[0] + 256*c[1] + 256*256*c[2];
+            if (nbytes > N_ENCRYPT_PACKET_DATA_SIZE) return(-1);
+            want += N_ENCRYPT_PACKET_ENV_SIZE + nbytes;
+            if (ns->enc->rpos >= want) break;  //** Got it all
+        }
 
-    //** If we made it here we're commited to reading a full packet
-    nbytes = c[0] + 256*c[1] + 256*256*c[2];
-    if (nbytes > N_ENCRYPT_PACKET_DATA_SIZE) return(-1);
-
-    //** And the packet
-    n = _ns_read(ns, &tb, 0, nbytes + N_ENCRYPT_PACKET_ENV_SIZE, timeout);
-    if (n <= 0) return(-1);
+        n = ns->read(ns->sock, &tb, ns->enc->rpos, want - ns->enc->rpos, timeout);
+        if (n < 0) return(-1);
+        if (n == 0) return(0);   //** Nothing more came within the timeout.  What did is kept for the next call
+        ns->enc->rpos += n;
+    }
+    ns->enc->rpos = 0;  //** The next call starts a new packet
 
     //** Decrypt it
-    if (crypto_secretstream_xchacha20poly1305_pull(&(ns->enc->state_read), ns->enc->enc_packet_read_buf, NULL, &tag, c, nbytes+N_ENCRYPT_PACKET_ENV_SIZE, NULL, 0) != 0) {
+    if (crypto_secretstream_xchacha20poly1305_pull(&(ns->enc->state_read), ns->enc->enc_packet_read_buf, NULL, &tag, c + N_ENCRYPT_INT_SIZE, nbytes+N_ENCRYPT_PACKET_ENV_SIZE, NULL, 0) != 0) {
         log_printf(0, "ERROR: Bad encrypted packet! ns=%d\n", ns->id);
         return(-1);
     }
@@ -1356,7 +1405,8 @@ int _ns_encrypt_packet_read(tbx_ns_t *ns, tbx_ns_timeout_t timeout)
 }
 
 //*********************************************************************
-// _ns_encrypt_read - Reads data from an ecrypted stream
+// _ns_encrypt_read - Reads data from an ecrypted stream.  Returns -1 if the buffer can't hold what was read, or has
+//     a piece with no memory, the same as ns->read() does.
 //*********************************************************************
 
 int _ns_encrypt_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bsize, tbx_ns_timeout_t timeout)
@@ -1368,12 +1418,15 @@ int _ns_encrypt_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bs
     if (ns->enc->end > 0) {
         n = ns->enc->end - ns->enc->start + 1;
         tbx_tbuf_single(&ns_tb, n, (char *)&(ns->enc->enc_packet_read_buf[ns->enc->start]));
-        if (n > bsize) {  //** Got plenty in the buffer
-            tbx_tbuf_copy(&ns_tb, 0, buffer, boff, bsize, 1);
-            ns->enc->start += bsize;
-            n = bsize;
-        } else {   //** Copy what we have and return
-            tbx_tbuf_copy(&ns_tb, 0, buffer, boff, n, 1);
+        if (n > bsize) n = bsize;  //** Got plenty in the buffer
+        err = tbx_tbuf_copy_all(&ns_tb, 0, buffer, boff, n, 1);
+        if (err) {
+            log_printf(0, "ERROR: ns=%d the buffer can't hold boff=%u len=%d err=%d\n", ns->id, boff, n, err);
+            return(-1);
+        }
+        if (n < (ns->enc->end - ns->enc->start + 1)) {
+            ns->enc->start += n;
+        } else {   //** Used it all up
             ns->enc->start = 0;
             ns->enc->end = -1;
         }
@@ -1387,8 +1440,11 @@ int _ns_encrypt_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bs
     //** Copy over some data
     tbx_tbuf_single(&ns_tb, N_ENCRYPT_PACKET_DATA_SIZE, (char *)ns->enc->enc_packet_read_buf);
     if (n > bsize) {
-        err = tbx_tbuf_copy(&ns_tb, 0, buffer, boff, bsize, 0);
-        if (err) return(-1);
+        err = tbx_tbuf_copy_all(&ns_tb, 0, buffer, boff, bsize, 0);
+        if (err) {
+            log_printf(0, "ERROR: ns=%d the buffer can't hold boff=%u len=%d err=%d\n", ns->id, boff, bsize, err);
+            return(-1);
+        }
 
         if (n > bsize) {   //** Anything else stays in the buffer for next time
             ns->enc->start = bsize;
@@ -1396,8 +1452,11 @@ int _ns_encrypt_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bs
             n = bsize;
         }
     } else {
-        err = tbx_tbuf_copy(&ns_tb, 0, buffer, boff, n, 0);
-        if (err) return(-1);
+        err = tbx_tbuf_copy_all(&ns_tb, 0, buffer, boff, n, 0);
+        if (err) {
+            log_printf(0, "ERROR: ns=%d the buffer can't hold boff=%u len=%d err=%d\n", ns->id, boff, n, err);
+            return(-1);
+        }
     }
 
     return(n);
@@ -1409,7 +1468,7 @@ int _ns_encrypt_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bs
 
 int _tbx_ns_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int size, tbx_ns_timeout_t timeout, int dolock)
 {
-    int total_bytes, i;
+    int total_bytes, i, err;
     tbx_tbuf_t ns_tb;
 
     if (size == 0) return(0);
@@ -1431,15 +1490,15 @@ int _tbx_ns_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int size, 
     //*** 1st grab anything currently in the network buffer ***
     if (ns->end >= ns->start) {
         i = ns->end - ns->start + 1;
-        if (i>size) {
-            total_bytes = size;
-            tbx_tbuf_single(&ns_tb, size, &(ns->buffer[ns->start]));
-            tbx_tbuf_copy(&ns_tb, 0, buffer, boff, size, 1);
+        total_bytes = (i>size) ? size : i;
+        tbx_tbuf_single(&ns_tb, total_bytes, &(ns->buffer[ns->start]));
+        err = tbx_tbuf_copy_all(&ns_tb, 0, buffer, boff, total_bytes, 1);
+        if (err) {  //** The buffer can't hold it, or has a piece with no memory.  The same as ns->read() then
+            log_printf(0, "ERROR: ns=%d the buffer can't hold boff=%u len=%d err=%d\n", ns->id, boff, total_bytes, err);
+            total_bytes = -1;
+        } else if (i>size) {
             ns->start = ns->start + total_bytes;
         } else {
-            total_bytes = i;
-            tbx_tbuf_single(&ns_tb, i, &(ns->buffer[ns->start]));
-            tbx_tbuf_copy(&ns_tb, 0, buffer, boff, i, 1);
             ns->start = 0;
             ns->end = -1;
         }
