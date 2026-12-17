@@ -2139,7 +2139,8 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
 }
 
 //***********************************************************************
-// segjerase_write - Performs a segment write operation
+// segjerase_write - Performs a segment write operation.  The ranges have to be whole stripes, or it returns NULL.
+//     The buffer has to hold all of them past boff, or it returns a failed op and writes nothing.
 //***********************************************************************
 
 gop_op_generic_t *segjerase_write(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t *rw_hints, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, int timeout)
@@ -2147,7 +2148,7 @@ gop_op_generic_t *segjerase_write(lio_segment_t *seg, data_attr_t *da, lio_segme
     segjerase_priv_t *s = (segjerase_priv_t *)seg->priv;
     segjerase_rw_t *sw;
     gop_op_generic_t *gop;
-    ex_off_t rem_pos, rem_len, nbytes;
+    ex_off_t rem_pos, rem_len, nbytes, bsize;
     int i, nstripes;
 
     //** 1st verify the ops occur on whole rows
@@ -2163,6 +2164,13 @@ gop_op_generic_t *segjerase_write(lio_segment_t *seg, data_attr_t *da, lio_segme
                        segment_id(seg), s->data_size, i, iov[i].offset, i, iov[i].len);
             return(NULL);
         }
+    }
+
+    //** A stripe the buffer only has part of would be stored with whatever was in the scratch space for the rest
+    bsize = tbx_tbuf_size(buffer);
+    if ((boff < 0) || (boff > bsize) || (nbytes > (bsize - boff))) {
+        log_printf(1, "seg=" XIDT " ERROR the buffer is shorter than the ranges!  nbytes=" XOT " boff=" XOT " buffer=" XOT "\n", segment_id(seg), nbytes, boff, bsize);
+        return(gop_dummy(gop_failure_status));
     }
 
     //** I/O is on stripe boundaries so proceed
