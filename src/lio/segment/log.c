@@ -1427,12 +1427,12 @@ lio_segment_t *slog_make(lio_service_manager_t *sm, lio_segment_t *table, lio_se
 {
     lio_segment_t *seg;
     lio_seglog_priv_t *s;
-    lio_segment_create_fn_t *screate;
+    lio_segment_create_fn_t screate;  //** Already a function pointer
 
     screate = lio_lookup_service(sm, SEG_SM_CREATE, SEGMENT_TYPE_LOG);
     if (screate == NULL) return(NULL);
 
-    seg = (*screate)(sm);
+    seg = screate(sm);
     s = (lio_seglog_priv_t *)seg->priv;
     s->table_seg = table;
     s->data_seg = data;

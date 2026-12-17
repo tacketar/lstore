@@ -39,7 +39,7 @@ int main(int argc, char **argv)
     rs_query_t *rq;
     ex_off_t block_size, total_size;
     lio_exnode_t *ex;
-    lio_segment_create_fn_t *screate;
+    lio_segment_create_fn_t screate;  //** Already a function pointer
     char *fname_out = NULL;
     lio_exnode_exchange_t *exp;
     lio_segment_t *seg = NULL;
@@ -95,7 +95,7 @@ int main(int argc, char **argv)
     }
     //** Create an empty linear segment
     screate = lio_lookup_service(lio_gc->ess, SEG_SM_CREATE, SEGMENT_TYPE_LINEAR);
-    seg = (*screate)(lio_gc->ess);
+    seg = screate(lio_gc->ess);
 
     //** Parse the query
     rq = rs_query_parse(lio_gc->rs, query_text);
@@ -109,8 +109,8 @@ int main(int argc, char **argv)
     //** Make the actual segment
     gop = lio_segment_linear_make_gop(seg, NULL, rq, n_rid, block_size, total_size, lio_gc->timeout);
     i = gop_waitall(gop);
-    if (i != 0) {
-        printf("ERROR making segment! nerr=%d\n", i);
+    if (i != OP_STATE_SUCCESS) {
+        printf("ERROR making segment! status=%d\n", i);
         gop_free(gop, OP_DESTROY);
         rs_query_destroy(lio_gc->rs, rq);
         lio_shutdown();
