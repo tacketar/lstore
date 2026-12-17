@@ -296,6 +296,7 @@ struct lio_config_t {
     int update_parent;
     int tracks_inodes;  // ** Set to 1 if the LSErver tracks inodes.  Checks if "os.inode" returns a value
     int ref_cnt;
+    ex_off_t max_file_size;     // ** The biggest a file can be.  Writes, truncates and copies past it are EFBIG.  See lio_config.c
 };
 
 struct lio_path_tuple_t {
