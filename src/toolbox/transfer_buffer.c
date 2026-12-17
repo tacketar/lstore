@@ -228,9 +228,11 @@ size_t tbx_tbuf_size(tbx_tbuf_t *tb)
 //
 //     It also stops if a next_block routine hands back nothing, or pieces that hold nothing.  Otherwise it would ask
 //     for the same place forever.  And it doesn't step past the pieces it got, even if they hold less than it was told.
+//
+//     *nleft_out gets how many of the nbytes it didn't get to, which is 0 unless it stopped early.
 //***************************************************************************
 
-int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d, size_t nbytes, int blank_missing)
+static int _tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d, size_t nbytes, int blank_missing, size_t *nleft_out)
 {
     int si, di, err;
     size_t n, nleft, nstart, spos, dpos, len, sp_ele, dp_ele, slen_ele, dlen_ele, nskipped;   //** Byte counts aren't ints.  A copy can be 2G or more
@@ -300,7 +302,30 @@ int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d
         }
     }
 
+    *nleft_out = nleft;
     return((nskipped > INT_MAX) ? INT_MAX : nskipped);  //** It's an int.  More than that can't wrap and look like nothing was skipped
+}
+
+int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d, size_t nbytes, int blank_missing)
+{
+    size_t nleft;
+
+    return(_tbuf_copy(tb_s, off_s, tb_d, off_d, nbytes, blank_missing, &nleft));
+}
+
+//***************************************************************************
+//  tbx_tbuf_copy_all - The same as tbx_tbuf_copy() but for a caller that needs all nbytes.  Returns -1 if it stopped
+//     before copying them all, like when either buffer runs out, after copying what came before.  Otherwise it
+//     returns how many bytes were skipped for having no memory, like tbx_tbuf_copy().
+//***************************************************************************
+
+int tbx_tbuf_copy_all(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d, size_t nbytes, int blank_missing)
+{
+    size_t nleft;
+    int nskipped;
+
+    nskipped = _tbuf_copy(tb_s, off_s, tb_d, off_d, nbytes, blank_missing, &nleft);
+    return((nleft > 0) ? -1 : nskipped);
 }
 
 //***************************************************************************

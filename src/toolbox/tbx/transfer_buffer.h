@@ -45,6 +45,8 @@ typedef enum tbx_tbuf_ret_t tbx_tbuf_ret_t;
 TBX_API tbx_iovec_t * tbx_tbuf_var_buffer_get(tbx_tbuf_var_t *tbv);
 TBX_API int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d,
                             size_t off_d, size_t nbytes, int blank_missing);
+TBX_API int tbx_tbuf_copy_all(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d,
+                            size_t off_d, size_t nbytes, int blank_missing);
 TBX_API void tbx_tbuf_fn(tbx_tbuf_t *tb, size_t total_bytes, void *arg,
                             int (*next_block)(tbx_tbuf_t *tb,
                                                 size_t pos,
