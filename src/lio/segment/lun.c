@@ -1358,10 +1358,11 @@ int seglun_compare_buffers_print(char *b1, char *b2, int len)
 }
 
 //***********************************************************************
-//  seglun_row_decompose_test - Tests the lun_row_decopose routine
+//  seglun_row_decompose_test - Tests the lun_row_decopose routine.  ess is the exnode service set
+//     the test segment is made with, like segment_lun_create() takes, e.g. lio_gc->ess after lio_init().
 //***********************************************************************
 
-int seglun_row_decompose_test()
+int seglun_row_decompose_test(void *ess)
 {
     int max_dev = 100;  //** Can test with up to 100 devices
     int bufsize = 1024*1024;
@@ -1391,7 +1392,7 @@ int seglun_row_decompose_test()
 
     //** Make an empty segment for testing.
     //** The only variables used by lun_row_decompose are s->{n_devices,stripe_size,chunk_size}.
-    seg = segment_lun_create((void *)lio_exnode_service_set);
+    seg = segment_lun_create(ess);
     s = (lio_seglun_priv_t *)seg->priv;
 
     //** Make the fake row
@@ -1466,14 +1467,18 @@ int seglun_row_decompose_test()
                 log_printf(0, "ndev=%d  niov=%d j=%d  len=%d off=%d k=%d\n", ndev, niov, j, len, offset, k);
                 tbx_log_flush();
 
-                //** Do the test
+                //** Do the test.  The rows start empty like seglun_rw_op's do.
                 memset(buf, 0, bufsize);
+                memset(rw_buf, 0, sizeof(lun_rw_row_t)*s->n_devices);
                 lun_row_decompose(seg, rw_buf, b, offset, &tbuf, 0, len);
 
                 for (i=0; i < s->n_devices; i++) {
-                    if (rw_buf[i].crwb.n_ex > 0) {
+                    if (rw_buf[i].crwb.n_ex > 0) {  //** Each device's pieces of buf, formed like seglun_rw_op does
+                        tbx_tbuf_vec(&(rw_buf[i].buffer), rw_buf[i].len, rw_buf[i].n_iov, rw_buf[i].iov);
                         tbx_tbuf_copy(&(tbuf_ref[i]), rw_buf[i].crwb.ex_iov[0].offset, &(rw_buf[i].buffer), 0, rw_buf[i].crwb.ex_iov[0].len, 1);
                     }
+                    if (rw_buf[i].iov) tbx_free(rw_buf[i].iov);
+                    if (rw_buf[i].crwb.ex_iov) tbx_free(rw_buf[i].crwb.ex_iov);
                 }
 
                 //** and check the result

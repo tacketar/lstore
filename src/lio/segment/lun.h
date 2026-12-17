@@ -38,7 +38,7 @@ extern "C" {
 
 lio_segment_t *segment_lun_load(void *arg, ex_id_t id, lio_exnode_exchange_t *ex);
 lio_segment_t *segment_lun_create(void *arg);
-int seglun_row_decompose_test();
+int seglun_row_decompose_test(void *ess);
 
 void lun_global_state_create(int n_max_retry);
 void lun_global_state_destroy();
