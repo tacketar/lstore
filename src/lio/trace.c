@@ -168,10 +168,10 @@ lio_trace_t *trace_load(lio_service_manager_t *exs, lio_exnode_t *tex, data_attr
         sscanf(tbx_stk_string_token(NULL, " ,", &bstate, &fin), XOT, &(op->len));
         str = tbx_stk_string_token(NULL, " ,", &bstate, &fin);
         if ((str[0] == 'R') || (str[0] == 'r')) {
-            op->cmd = CMD_WRITE;
+            op->cmd = CMD_READ;
         }
         if ((str[0] == 'W') || (str[0] == 'w')) {
-            op->cmd = CMD_READ;
+            op->cmd = CMD_WRITE;
         }
 
         //** Update the RW distribution table

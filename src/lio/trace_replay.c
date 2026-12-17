@@ -45,7 +45,7 @@ int main(int argc, char **argv)
     int bufsize = 1024*1024;
     char buffer[bufsize+1];
     tbx_tbuf_t tbuf;
-    int i, start_option, np, update_interval;
+    int i, np, update_interval;
     char *trace_header = NULL;
     char *template_name = NULL;
     lio_exnode_t *tex;
@@ -74,36 +74,36 @@ int main(int argc, char **argv)
     np = 1;
     update_interval = 1000;
 
-    //*** Parse the args
-    i=1;
-    do {
-        start_option = i;
+    //*** Parse the args.  Each option takes a value.  Parsing stops at the end or the 1st arg that isn't an option.
+    for (i=1; i<argc; i+=2) {
+        if ((strcmp(argv[i], "-template") != 0) && (strcmp(argv[i], "-t") != 0) &&
+            (strcmp(argv[i], "-np") != 0) && (strcmp(argv[i], "-i") != 0)) break;
+        if (i+1 >= argc) {
+            fprintf(stderr, "%s needs a value!\n", argv[i]);
+            return 1;
+        }
 
         if (strcmp(argv[i], "-template") == 0) { //** The template exnode
-            i++;
-            template_name = argv[i];
-            i++;
-        } else if (strcmp(argv[i], "-t") == 0) { //** TRace config file
-            i++;
-            trace_header = argv[i];
-            i++;
-        } else if (strcmp(argv[i], "-np") == 0) { //** TRace config file
-            i++;
-            np = atoi(argv[i]);
-            i++;
-        } else if (strcmp(argv[i], "-i") == 0) { //** TRace config file
-            i++;
-            update_interval = atoi(argv[i]);
-            i++;
+            template_name = argv[i+1];
+        } else if (strcmp(argv[i], "-t") == 0) { //** Trace header file
+            trace_header = argv[i+1];
+        } else if (strcmp(argv[i], "-np") == 0) { //** How many commands run at once
+            np = atoi(argv[i+1]);
+        } else {                                  //** -i: How often progress is logged
+            update_interval = atoi(argv[i+1]);
         }
-    } while (start_option - i < 0);
+    }
 
-    // Not sure why there was an assert here... If someone didn't want to set
-    // a template, they could've just removed the option. - AMM
     if (template_name == NULL) {
-        fprintf(stderr, "Template_name wasn't null!\n");
+        fprintf(stderr, "No template exnode!  Use -template template.ex3\n");
         return 1;
     }
+    if (trace_header == NULL) {
+        fprintf(stderr, "No trace header!  Use -t header.trh\n");
+        return 1;
+    }
+    if (np < 1) np = 1;
+    if (update_interval < 1) update_interval = 1000;
 
     //** Load the template
     template_exchange = lio_exnode_exchange_load_file(template_name);
@@ -115,8 +115,8 @@ int main(int argc, char **argv)
     lio_exnode_deserialize(tex, template_exchange, lio_gc->ess);
 
     //** Load the trace
-    trace = trace_load(lio_exnode_service_set, tex, lio_gc->da, lio_gc->timeout, trace_header);
-    tbx_type_malloc_clear(iov, ex_tbx_iovec_t, trace->n_files);
+    trace = trace_load(lio_gc->ess, tex, lio_gc->da, lio_gc->timeout, trace_header);
+    tbx_type_malloc_clear(iov, ex_tbx_iovec_t, trace->n_ops);  //** One for each command since several can be queued on a file
 
     q = gop_opque_new();
     tbx_tbuf_single(&tbuf, bufsize, buffer);
@@ -127,11 +127,11 @@ int main(int argc, char **argv)
         }
 
         top = &(trace->ops[i]);
-        ex_iovec_single(&(iov[top->fd]), top->offset, top->len);
+        ex_iovec_single(&(iov[i]), top->offset, top->len);
         if (top->cmd == CMD_READ) {
-            gop = segment_write(trace->files[top->fd].seg, lio_gc->da, NULL, 1, &(iov[top->fd]), &tbuf, 0, lio_gc->timeout);
+            gop = segment_read(trace->files[top->fd].seg, lio_gc->da, NULL, 1, &(iov[i]), &tbuf, 0, lio_gc->timeout);
         } else {
-            gop = segment_write(trace->files[top->fd].seg, lio_gc->da, NULL, 1, &(iov[top->fd]), &tbuf, 0, lio_gc->timeout);
+            gop = segment_write(trace->files[top->fd].seg, lio_gc->da, NULL, 1, &(iov[i]), &tbuf, 0, lio_gc->timeout);
         }
 
         gop_set_id(gop, i);
@@ -147,6 +147,7 @@ int main(int argc, char **argv)
 
     log_printf(0, "trace_replay:: Completed task submission (n_ops=%d).  Waiting for taks to complete\n", trace->n_ops);
     opque_waitall(q);
+    tbx_free(iov);  //** Every command is done with its range now
 
     end_time = apr_time_now();
 
