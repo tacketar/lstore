@@ -1435,9 +1435,23 @@ int lfs_open(const char *fname, struct fuse_file_info *fi)
     if (mpath != fname) tbx_free(mpath);
     if (!fd) return(-errno);  //On error lio_fs_open sets the error code in errno
 
+    lfs_open_cache_reads(lfs, fd, fi->flags);
     if (fi->flags & O_TRUNC) lfs_hl_changed(lfs, fd->fh->ino, fname, 1);  //** Other names of a hard linked file
 
     return(0);
+}
+
+//*****************************************************************
+// lfs_open_cache_reads - With the writeback cache the kernel fills its pages by reading through whatever handle it
+//    has, including one opened O_WRONLY.  So a write only handle has to be able to read.  The user still can't, since
+//    the kernel fails a read() on an O_WRONLY descriptor before it gets here.  It's what libfuse's passthrough does too.
+//*****************************************************************
+
+void lfs_open_cache_reads(lio_fuse_t *lfs, lio_fd_t *fd, int flags)
+{
+#ifdef FUSE_CAP_WRITEBACK_CACHE
+    if (((flags & O_ACCMODE) == O_WRONLY) && (lfs->conn) && (CAP_GET_WANT(lfs->conn, FUSE_CAP_WRITEBACK_CACHE))) fd->mode |= LIO_READ_MODE;
+#endif
 }
 
 //*****************************************************************

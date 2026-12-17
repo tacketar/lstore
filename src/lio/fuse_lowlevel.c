@@ -1501,6 +1501,7 @@ retry:
         return;
     }
 
+    lfs_open_cache_reads(lfs, fd, fi->flags);
     fuse_reply_open(req, fi);
 }
 

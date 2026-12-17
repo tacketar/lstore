@@ -102,6 +102,7 @@ void lfs_symlink_size_update(lio_fuse_t *lfs, struct stat *sbuf, char *flink);
 int lfs_rename_flags_check(lio_fuse_t *lfs, const char *newname, unsigned int flags);
 void lfs_ll_print_fuse_info(void *arg, FILE *fd);
 void *lfs_init_real(struct fuse_config *fuse_cfg, struct fuse_conn_info *conn, lio_fuse_init_args_t *lfs_init_args);
+void lfs_open_cache_reads(lio_fuse_t *lfs, lio_fd_t *fd, int flags);
 
 #ifdef HAS_FUSE3
     void *lfs_init(struct fuse_conn_info *conn, struct fuse_config *cfg);
