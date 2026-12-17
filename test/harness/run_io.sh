@@ -36,6 +36,8 @@
 #**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas
 #**   crypt     crypt_unit (the encryption at rest code on its own, with known answers), crypt_test.sh (lio_inspect's
 #**             check modes on files in both areas and on encrypted files with n_shift=1 and with no n_shift)
+#**   linear    linear_test.sh (the linear segment on the depots: plain, encrypted, from segment_linear_create(), and one
+#**             mk_linear makes)
 #**   counters  hit_test, ppage_test, user_test
 #**   rw        lio_rw_test with the write queue and with aio, if $HT_RW_PARAMS exists (default $HT_BUILD/rw_params.cfg)
 . "$(dirname "$0")/env.sh"
@@ -191,6 +193,9 @@ crypt() {
     fi
     "$H/crypt_test.sh"
 }
+linear() {
+    echo "=== the linear segment"; "$H/linear_test.sh"
+}
 counters() {
     echo "=== cache counters"
     echo "hit_test: $(timeout 300 "$HT_BIN/hit_test" -c "$HT_CFG" @:$HT_NORMAL/hit_test_$HT_TAG.tmp 2>&1 | grep RESULT)"
@@ -210,7 +215,7 @@ rw() {
 }
 
 for p in race_test append_test open_test posix_test wrap_test wfifo_test hit_test ppage_test user_test sym_test psym_test; do ht_prog $p > /dev/null || exit 1; done
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt counters rw)
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear counters rw)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }
