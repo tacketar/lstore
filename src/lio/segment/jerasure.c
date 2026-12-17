@@ -185,6 +185,25 @@ int sj_nonzero(char *buffer, int size)
 
 
 //***********************************************************************
+// je_stripe_buffer - Gets the caller's buffer for a stripe's data at boff.  If the buffer has nothing there, it's
+//     handed back as one piece of the stripe's size with no memory.  Then the stripe is handled like one with an error
+//     page: a read fails, and a write stores the stripe blank and fails.
+//***********************************************************************
+
+static void je_stripe_buffer(tbx_tbuf_t *buffer, ex_off_t boff, ex_off_t size, tbx_tbuf_var_t *tbv)
+{
+    tbv->nbytes = size;
+    if (tbx_tbuf_next(buffer, boff, tbv) == TBUFFER_OK) return;
+
+    log_printf(0, "ERROR: the buffer has nothing at boff=" XOT " size=" XOT "\n", boff, size);
+    tbv->priv.single.iov_base = NULL;
+    tbv->priv.single.iov_len = size;
+    tbv->buffer = &(tbv->priv.single);
+    tbv->n_iov = 1;
+    tbv->nbytes = size;
+}
+
+//***********************************************************************
 // je_cksum_calc - Calculates a magic checksum
 //***********************************************************************
 
@@ -1668,8 +1687,7 @@ tryagain:  //** We first try allowing blacklisting to proceed as normal and then
             boff = sw->boff + curr_bytes;
             magic_off = curr_stripe*magic_stripe;
             for (j=0; j<nstripes; j++) {
-                tbv.nbytes = s->data_size;
-                tbx_tbuf_next(sw->buffer, boff, &tbv);
+                je_stripe_buffer(sw->buffer, boff, s->data_size, &tbv);
 
                 //** Check for error pages (NULL iov_base).  We can't read into them so the stripe is read into a scratch
                 //** buffer via the straddle path below.  The copy back skips NULL pages.  The caller still needs to know.
@@ -1963,8 +1981,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
             //** Cycle through the stripes for encoding
             boff = sw->boff + curr_bytes;
             for (j=0; j<nstripes; j++) {
-                tbv.nbytes = s->data_size;
-                tbx_tbuf_next(sw->buffer, boff, &tbv);
+                je_stripe_buffer(sw->buffer, boff, s->data_size, &tbv);
 
                 //** Check every page in the stripe for an error page (NULL iov_base). Not just the 1st since
                 //** the straddle copy below silently zero fills NULL source pages which would then get a valid
