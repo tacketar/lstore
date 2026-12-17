@@ -33,7 +33,8 @@
 #**             also with the work queue
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
-#**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas
+#**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas, dio_test (reads with ranges
+#**             past the buffer's end) in both areas with the config as it is, min_direct and cache-direct
 #**   crypt     crypt_unit (the encryption at rest code on its own, with known answers), crypt_test.sh (lio_inspect's
 #**             check modes on files in both areas and on encrypted files with n_shift=1 and with no n_shift)
 #**   linear    linear_test.sh (the linear segment on the depots: plain, encrypted, from segment_linear_create(), and one
@@ -182,6 +183,15 @@ cache() {
     ht_lio lio_rm $n/range_test_$t.src $n/range_test_$t.dst > /dev/null 2>&1
     echo "=== copy cases"; "$H/copy_test.sh" normal
     echo "=== puts of local data"; "$H/put_test.sh" normal | grep -vw ok; "$H/put_test.sh" encrypted | grep -vw ok
+    echo "=== reads with ranges past the buffer's end, through the cache pages and direct"
+    local a m o f
+    for a in normal encrypted; do for m in default min_direct cache-direct; do
+        case $m in default) o="";; min_direct) o="--ini-hint-replace cache-amp-cluster/min_direct=512ki";; cache-direct) o=$DIRECT;; esac
+        f=@:$(ht_area $a)/dio_test_$t.dat
+        echo "dio_test $a $m: $(timeout 300 "$HT_BIN/dio_test" -c "$HT_CFG" -log "$HT_OUT/dio_test.log" $o "$f" > "$HT_OUT/dio_test.out" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$HT_OUT/dio_test.out" | head -2 | tr '\n' ' ')")"
+        grep -a ' WRONG: ' "$HT_OUT/dio_test.out" | head -${LINES_MAX:-3} | cut -c1-160
+        ht_lio lio_rm "$f" > /dev/null 2>&1
+    done; done
 }
 
 crypt() {

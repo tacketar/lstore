@@ -16,6 +16,9 @@
 //** checked against each chunk's keystream and reads have to give back the data.  Some chunks were never written and
 //** have to read back as 0's.  A piece of a chunk whose ciphertext is all 0's is taken to be such a hole, so the data
 //** is made with no 0 bytes of ciphertext.
+//**
+//** A buffer shorter than the ranges.  A write has to fail at the piece that doesn't fit instead of handing back what
+//** was in crypt_buffer, and a read has to fail once it can't copy a piece, after copying what fits.
 
 #define _log_module_index 160
 
@@ -278,7 +281,7 @@ static void known_answers()
         nchecks++;
         if (transport(&tb, 0, kat[k].n, a, len, 0, total, ct, 7000, 0, kat[k].name) == 0) {
             rw.crypt_flush = 1;
-            crypt_read_op_next_block(&tb, 0, NULL);
+            if (crypt_read_op_next_block(&tb, 0, NULL) != TBUFFER_OK) wrong("%s: the read's final call failed", kat[k].name);
             if (memcmp(back, pt, total) != 0) wrong("%s: it didn't read back", kat[k].name);
         }
 next:
@@ -382,7 +385,7 @@ static void random_op(int it, int is_write)
         tbx_tbuf_fn(&tb, total, &rw, crypt_read_op_next_block);
         if (transport(&tb, 0, n, a, len, boff, total, dev, 0, rnd(0, 3) == 0, what) != 0) goto done;
         rw.crypt_flush = 1;
-        crypt_read_op_next_block(&tb, 0, NULL);
+        if (crypt_read_op_next_block(&tb, 0, NULL) != TBUFFER_OK) { wrong("%s: the final call failed", what); goto done; }
         for (q=0; q<total; q++) {
             d = op2dev(n, a, len, q);
             want = ((d/C) % 5 == 3) ? 0 : P[d];
@@ -418,6 +421,112 @@ static void random_ops(int iters)
     }
 }
 
+//*************************************************************************************************
+// A buffer shorter than the ranges
+//*************************************************************************************************
+
+//** Drives the op like transport() but stops at the 1st error.  It's the op position it failed at, or total if it didn't
+static int64_t run_until_error(tbx_tbuf_t *tb, int is_write, int n, int64_t *a, int64_t *len, int64_t boff, int64_t total, unsigned char *dev)
+{
+    tbx_tbuf_var_t tbv;
+    int64_t pos, want, i;
+
+    tbx_tbuf_var_init(&tbv);
+    for (pos = boff; pos < boff + total; pos += tbv.nbytes) {
+        want = 7;
+        if (pos + want > boff + total) want = boff + total - pos;
+        tbv.nbytes = want;
+        if (tbx_tbuf_next(tb, pos, &tbv) != TBUFFER_OK) return(pos - boff);
+        for (i=0; i<(int64_t)tbv.nbytes; i++) {
+            if (is_write) {
+                dev[op2dev(n, a, len, pos - boff + i)] = ((unsigned char *)tbv.buffer[0].iov_base)[i];
+            } else {
+                ((unsigned char *)tbv.buffer[0].iov_base)[i] = dev[op2dev(n, a, len, pos - boff + i)];
+            }
+        }
+    }
+    return(total);
+}
+
+//** Ranges of 250 and 120 bytes on a device with 100 byte chunks, so the op's pieces start at 0, 90, 190, 250 and 350.
+//** The buffer ends in the piece at 90, or in the last one.  A write has to fail at the start of the piece that doesn't
+//** fit, and what it handed back before that has to be the ciphertext.  A read has to fail when that piece is finished:
+//** at the start of the next one, or the final call for the last.  What fits has to be the data, and the bytes before
+//** the op's place in the buffer are left alone.
+static void short_buffer()
+{
+    int64_t a[2] = { 10, 400 }, len[2] = { 250, 120 }, total = 370, boff = 7, q, d, at, x;
+    int64_t have[2] = { 150, 360 }, wfail[2] = { 90, 350 }, rfail[2] = { 190, 370 };
+    ex_tbx_iovec_t ex[2]; ex_off_t lo[2], co[2], cd[2];
+    unsigned char *ubuf, *dev;
+    char *cb;
+    crypt_rw_t rw;
+    tbx_tbuf_t tb, tbu;
+    char what[96];
+    int c, err;
+
+    C = 100; NDEV = 3; SS = C*NDEV; M = 12; Lbase = 0; NSH = 0; DEVI = 0;
+    kat_load(C, SS);
+    KS = malloc(M*C); P = malloc(M*C); dev = malloc(M*C); cb = malloc(C); ubuf = malloc(boff + total);
+    for (d=0; d<M; d++) chunk_keystream(KS + d*C, chunk_lun(d), ci.crypt_chunk_scale);
+    randombytes_buf(P, M*C);
+    for (d=0; d<M*C; d++) if ((P[d] ^ KS[d]) == 0) P[d] ^= 1;
+
+    for (c=0; c<2; c++) {
+        //** The write
+        snprintf(what, sizeof(what), "write of %ld bytes from a buffer with %ld", total, have[c]);
+        for (q=0; q<have[c]; q++) ubuf[boff+q] = P[op2dev(2, a, len, q)];
+        tbx_tbuf_single(&tbu, boff + have[c], (char *)ubuf);
+        setup(&rw, 2, a, len, ex, lo, co, cd, boff, cb);
+        memset(cb, 0xA5, C);
+        rw.tbuf_crypt = tbu;
+        tbx_tbuf_fn(&tb, total, &rw, crypt_write_op_next_block);
+        memset(dev, 0, M*C);
+        at = run_until_error(&tb, 1, 2, a, len, boff, total, dev);
+        nchecks++;
+        if (at != wfail[c]) {
+            wrong("%s: it failed at op byte %ld, not %ld where the piece that doesn't fit starts", what, at, wfail[c]);
+        } else {
+            for (q=0; q<at; q++) {
+                x = op2dev(2, a, len, q);
+                if (dev[x] != (P[x] ^ KS[x])) { wrong("%s: ciphertext wrong at op byte %ld", what, q); break; }
+            }
+            if (q == at) printf("  %s: ok, failed at op byte %ld\n", what, at);
+        }
+
+        //** The read
+        snprintf(what, sizeof(what), "read of %ld bytes into a buffer with room for %ld", total, have[c]);
+        for (d=0; d<M*C; d++) dev[d] = P[d] ^ KS[d];
+        memset(ubuf, 0x5A, boff + have[c]);
+        tbx_tbuf_single(&tbu, boff + have[c], (char *)ubuf);
+        setup(&rw, 2, a, len, ex, lo, co, cd, boff, cb);
+        memset(cb, 0, C);
+        rw.tbuf_crypt = tbu;
+        tbx_tbuf_fn(&tb, total, &rw, crypt_read_op_next_block);
+        at = run_until_error(&tb, 0, 2, a, len, boff, total, dev);
+        rw.crypt_flush = 1;
+        err = crypt_read_op_next_block(&tb, 0, NULL);
+        nchecks++;
+        if ((at < total) ? (at != rfail[c]) : ((rfail[c] != total) || (err == TBUFFER_OK))) {
+            wrong("%s: %s at op byte %ld and the final call %s.  It should fail %s", what, (at < total) ? "it failed" : "it didn't fail", at,
+                  (err == TBUFFER_OK) ? "worked" : "failed", (rfail[c] < total) ? "at the next piece" : "in the final call");
+        } else {
+            for (q=0; q<have[c]; q++) if (ubuf[boff+q] != P[op2dev(2, a, len, q)]) break;
+            for (x=0; x<boff; x++) if (ubuf[x] != 0x5A) break;
+            if (q < have[c]) {
+                wrong("%s: the data that fits is wrong at op byte %ld", what, q);
+            } else if (x < boff) {
+                wrong("%s: the buffer before the op changed", what);
+            } else {
+                printf("  %s: ok, failed %s\n", what, (at < total) ? "at the next piece" : "in the final call");
+            }
+        }
+    }
+
+    free(KS); free(P); free(dev); free(cb); free(ubuf);
+    crypt_destroykeys(&ci);
+}
+
 int main(int argc, char **argv)
 {
     int iters = (argc > 1) ? atoi(argv[1]) : 300;
@@ -431,6 +540,8 @@ int main(int argc, char **argv)
     known_answers();
     printf("Random ops\n");
     random_ops(iters);
+    printf("A buffer shorter than the ranges\n");
+    short_buffer();
 
     printf("RESULT: %s (%d wrong of %d)\n", (nwrong == 0) ? "PASS" : "FAIL", nwrong, nchecks);
     return((nwrong == 0) ? 0 : 1);
