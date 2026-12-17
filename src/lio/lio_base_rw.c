@@ -778,7 +778,8 @@ wq_context_t *wq_context_create(lio_fd_t *fd, int max_tasks)
 
     //** We need an FD that will persist for as long as the CTX is in use.
     //** The shared FD fields will peresist as long as an FD is using the CTX.
-    //** The path and the OS FD belong to the FD that made the CTX, so the path is duped and the OS FD dropped.
+    //** The path, the OS FD and a FIFO or socket's local end belong to the FD that made the CTX, so the path is duped
+    //** and the others dropped.
     tbx_type_malloc(ctx->fd, lio_fd_t, 1);
     *ctx->fd = *fd;
     ctx->fd->id = 1;  //** This flags that the work is being done by a WQ vs normail I/O for reporting
@@ -790,6 +791,8 @@ wq_context_t *wq_context_create(lio_fd_t *fd, int max_tasks)
     //** Without one the attributes are stored by the file's name, which doesn't wait on the handles' locks.
     ctx->fd->ofd = NULL;
     ctx->fd->fs_fop = NULL;
+    //** The local end is closed with its handle and the number reused, so the CTX's I/O must never use it
+    ctx->fd->sfd = -1;
 
     ctx->max_tasks = (max_tasks <= 0) ? IN_FLIGHT_MAX : max_tasks;
     wq_ctx_init(ctx);

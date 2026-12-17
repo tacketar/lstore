@@ -871,6 +871,9 @@ int lio_wq_enable(lio_fd_t *fd, int max_in_flight)
     wq_context_t *ctx;
     int throwaway = 0;
 
+    //** A FIFO or socket has nothing to sort or merge, and each handle has its own local end, so its I/O isn't queued
+    if (fd->fh->is_special) return(0);
+
     //** Make it outside the lock in case we're dumping to not trigger a deadlock
     ctx = wq_context_create(fd, max_in_flight);
     segment_lock(fd->fh->seg);
@@ -3707,10 +3710,10 @@ int lio_cp_create_dir(tbx_list_t *table, lio_path_tuple_t tuple)
     n = strlen(dname);
     for (i=1; i<n; i++) {
         if ((dname[i] == '/') || (i==n-1)) {
+            if (i<n-1) dname[i] = 0;  //** Each parent is looked up and made in turn
             dstate = tbx_list_search(table, dname);
             if (dstate == NULL) {  //** Need to make the dir
                 skip_insert = 0;
-                if (i<n-1) dname[i] = 0;
                 if (tuple.is_lio == 0) { //** Local dir
                     err = mkdir(dname, S_IRWXU|S_IRGRP|S_IXGRP|S_IROTH|S_IXOTH);
                     if (err != 0) { //** Check if it was already created by someone else
@@ -3722,16 +3725,15 @@ int lio_cp_create_dir(tbx_list_t *table, lio_path_tuple_t tuple)
                     if (err != OP_STATE_SUCCESS) {  //** See if it was created by someone else
                         err = lio_exists(tuple.lc, tuple.creds, dname);
                         err = ((err & OS_OBJECT_DIR_FLAG) > 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;
-                        skip_insert = 1;  //** Either an error or it already exists so don't add it to the list
+                        if (err != OP_STATE_SUCCESS) skip_insert = 1;  //** It's not there so don't add it to the list
                     }
                 }
 
                 //** Add the path to the table
                 if (err != OP_STATE_SUCCESS) error_code = 1;
                 if (skip_insert == 0) tbx_list_insert(table, dname, dname);
-
-                if (i<n-1) dname[i] = '/';
             }
+            if (i<n-1) dname[i] = '/';
         }
     }
 
