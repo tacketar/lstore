@@ -45,6 +45,9 @@ for n in "${names[@]}"; do
         xinc="-I$HT_BIN $(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
         xlib="-lsodium -lzmq"
     fi
+    #** ns_test plays the other end of an encrypted connection, so it makes packets with libsodium.  It includes the
+    #** toolbox's private network.h, found through -I$HT_ROOT/src/toolbox
+    [ "$n" = ns_test ] && xlib="-lsodium"
     if gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 && \
        gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
         rm -f "$HT_BIN/$n.o"; echo "built $n"
