@@ -1,7 +1,10 @@
 //** FIFOs through the LD_PRELOAD wrapper: O_NONBLOCK opens, fcntl(F_SETFL) O_NONBLOCK, pread(), pwrite() and lseek() failing
-//** with ESPIPE, and a rename while a reader waits for a writer in this process.  usage: wfifo_test PATH
+//** with ESPIPE, and a rename while a reader waits for a writer in this process.  usage: wfifo_test PATH [LOCAL_FILE]
 //** The wrapper doesn't wrap mkfifo() so the FIFO's made with open(O_CREAT) and S_IFIFO in the mode, which the wrapper
 //** passes to LStore
+//** With LOCAL_FILE it also writes through a 2nd handle after the 1st is closed and a local file opened.  With the work
+//** queue on (lfs/n_merge) a FIFO's I/O went through the 1st handle's local end, which a reader had opened read only.
+//** Once it was closed the number could be reused, so the write landed in LOCAL_FILE.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE   //** build.sh also sets it
 #endif
@@ -43,6 +46,21 @@ int main(int argc, char **argv)
     if (fd >= 0) close(fd);
 
     signal(SIGALRM, hung); alarm(60);
+    if (argc > 2) {  //** 2 handles that can both read and write so neither waits, and the 2nd doesn't wait on a read
+        const char *lp = argv[2];
+        int a2, b2, lf;
+        unlink(lp);
+        a2 = open(p, O_RDWR); b2 = open(p, O_RDWR|O_NONBLOCK);
+        if (a2 >= 0) close(a2);
+        lf = open(lp, O_RDWR|O_CREAT|O_TRUNC, 0600);
+        n = m = -1; memset(b, 0, sizeof(b)); memset(&s, 0, sizeof(s));
+        if ((b2 >= 0) && (lf >= 0)) { n = write(b2, "hello", 5); m = read(b2, b, 5); fstat(lf, &s); }
+        check("2 handles, close the 1st, open a local file, write the 2nd", (a2 >= 0) && (b2 >= 0) && (lf >= 0) && (n == 5) && (m == 5) && !memcmp(b, "hello", 5) && (s.st_size == 0),
+            "handles=%d,%d local=%d write=%d read=%d got=%.5s local has %ld bytes", a2, b2, lf, n, m, b, (long)s.st_size);
+        if (lf >= 0) close(lf);
+        if (b2 >= 0) close(b2);
+        unlink(lp);
+    }
     errno = 0; w = open(p, O_WRONLY|O_NONBLOCK);
     check("O_WRONLY|O_NONBLOCK with no reader is ENXIO", (w == -1) && (errno == ENXIO), "fd=%d errno=%d", w, errno);
     if (w >= 0) close(w);

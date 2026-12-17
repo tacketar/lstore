@@ -22,7 +22,7 @@
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
 #**   open      open_test: opening with truncate while it's open or not, failed I/O; cpself.sh in both areas; tools.sh
 #**             (the LIO tools with no paths or bad input)
-#**   wrapper   posix_test, wrap_test and wfifo_test through the LD_PRELOAD wrapper
+#**   wrapper   posix_test, wrap_test and wfifo_test through the LD_PRELOAD wrapper, wfifo_test also with the work queue
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
 #**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas
@@ -123,9 +123,13 @@ wrapper() {
         WRAP_HINT="$x" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|'; echo
     done; done; done
     for z in 5000 3000000; do "$H/wrap.sh" "$HT_BIN/wrap_test" "$HT_WRAP_PREFIX$HT_NORMAL/wrap_test_$HT_TAG.dat" $z 2>&1 | tail -1; done
-    echo "FIFOs: $(WRAP_HINT="$SP" "$H/wrap.sh" "$HT_BIN/wfifo_test" "$HT_WRAP_PREFIX$HT_NORMAL/wfifo_test_$HT_TAG.fifo" 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|')"
-    ht_lio lio_rm @:$HT_NORMAL/posix_test_$HT_TAG.dat @:$HT_ENCRYPTED/posix_test_$HT_TAG.dat @:$HT_NORMAL/wrap_test_$HT_TAG.dat @:$HT_NORMAL/wfifo_test_$HT_TAG.fifo @:$HT_NORMAL/wfifo_test_$HT_TAG.fifo2 > /dev/null 2>&1
-    rm -f "$HT_WORK"/lfs_special.*
+    #** Again with the work queue on, which doesn't queue a FIFO's I/O
+    for x in "" "--ini-hint-add lfs/n_merge=128"; do
+        echo "FIFOs${x:+ with the work queue}: $(WRAP_HINT="$SP $x" "$H/wrap.sh" "$HT_BIN/wfifo_test" "$HT_WRAP_PREFIX$HT_NORMAL/wfifo_test_$HT_TAG.fifo" "$HT_WORK/wfifo_local_$HT_TAG" 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|')"
+        ht_lio lio_rm @:$HT_NORMAL/wfifo_test_$HT_TAG.fifo @:$HT_NORMAL/wfifo_test_$HT_TAG.fifo2 > /dev/null 2>&1  #** Left if it hung
+    done
+    ht_lio lio_rm @:$HT_NORMAL/posix_test_$HT_TAG.dat @:$HT_ENCRYPTED/posix_test_$HT_TAG.dat @:$HT_NORMAL/wrap_test_$HT_TAG.dat > /dev/null 2>&1
+    rm -f "$HT_WORK"/lfs_special.* "$HT_WORK"/wfifo_local_*
 }
 fuse() {
     echo "=== FUSE"
