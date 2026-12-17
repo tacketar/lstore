@@ -235,6 +235,9 @@ STDIO_VAR_DECLARE(freopen, FILE *, const char *pathname, const char *mode, FILE 
 STDIO_VAR_DECLARE(freopen64, FILE *, const char *pathname, const char *mode, FILE *stream);
 STDIO_VAR_DECLARE(dup3, int, int oldfd, int newfd, int flags);
 STDIO_VAR_DECLARE(utimensat, int, int dirfd, const char *pathname, const struct timespec times[2], int flags);
+STDIO_VAR_DECLARE(fsync, int, int fd);
+STDIO_VAR_DECLARE(fdatasync, int, int fd);
+STDIO_VAR_DECLARE(syncfs, int, int fd);
 
 //** Looks up a pass through routine if needed.  On a missing one it returns -1 with ENOSYS
 #define STDIO_VAR_GET(fn) if (fn ## _stdio == NULL) fn ## _stdio = dlsym(RTLD_NEXT, #fn); \
@@ -2352,6 +2355,29 @@ FD_TEMPLATE(lseek, off_t, (int fd, off_t offset, int whence), lseek_stdio(fd, of
 FD_TEMPLATE(lseek64, off64_t, (int fd, off64_t offset, int whence), lseek64_stdio(fd, offset, whence), lio_seek_status(lio_fs_seek(cfd->fs, cfd->lfd, offset, whence)))
 FD_TEMPLATE(ftruncate, int, (int fd, off_t length), ftruncate_stdio(fd, length), lio_io_status(lio_fs_ftruncate(cfd->fs, cfd->lfd, length)))
 FD_TEMPLATE(ftruncate64, int, (int fd, off_t length), ftruncate64_stdio(fd, length), lio_io_status(lio_fs_ftruncate(cfd->fs, cfd->lfd, length)))
+
+//***********************************************************************
+// lio_sync_status - fsync(), fdatasync() and syncfs() on an LStore number.  They used to go to the real call with the
+//    number, which isn't open there, so they failed with EBADF.  LStore always writes out the metadata so fsync() and
+//    fdatasync() are the same.  A directory has nothing to write.  A FIFO or socket fails with EINVAL, like Linux,
+//    except for syncfs(), which only asks for its file system to be written.  There's no list of the other open
+//    files, so syncfs() only writes out this one.
+//***********************************************************************
+
+static int lio_sync_status(fd_core_t *cfd, int is_syncfs)
+{
+    int err;
+
+    if (cfd->lfd == NULL) return(0);  //** A directory
+
+    err = lio_fs_flush(cfd->fs, cfd->lfd);
+    if ((is_syncfs) && (err == -EINVAL)) err = 0;
+    return(lio_io_status(err));
+}
+
+FD_TEMPLATE(fsync, int, (int fd), fsync_stdio(fd), lio_sync_status(cfd, 0))
+FD_TEMPLATE(fdatasync, int, (int fd), fdatasync_stdio(fd), lio_sync_status(cfd, 0))
+FD_TEMPLATE(syncfs, int, (int fd), syncfs_stdio(fd), lio_sync_status(cfd, 1))
 
 //***********************************************************************
 

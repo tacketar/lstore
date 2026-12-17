@@ -120,6 +120,9 @@ LIO_STDIO_WRAPPER_API off_t WRAPPER_PREFIX(lseek)(int fd, off_t offset, int when
 
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(ftruncate)(int fd, off_t length);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(truncate)(const char *path, off_t length);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fsync)(int fd);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(fdatasync)(int fd);
+LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(syncfs)(int fd);
 
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(dup)(int oldfd);
 LIO_STDIO_WRAPPER_API int WRAPPER_PREFIX(dup2)(int oldfd, int newfd);
