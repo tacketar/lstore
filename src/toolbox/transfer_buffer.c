@@ -220,13 +220,11 @@ size_t tbx_tbuf_size(tbx_tbuf_t *tb)
 }
 
 //***************************************************************************
-//  tbuffer_copy - Copies data between buffers
-//     This is done very simply by copying only 1 elemet of the tbx_iovec_t at a time
-//     and relying on the tbx_tbuf_next() routine to keep track of the positions
-//     If the source destination is short and blank_missing = 1 then the corresponding
-//     destination blocks are 0'ed.  Otherwise they are left untouched.
-//     Returns how many bytes were skipped since the source or destination had no memory for them,
-//     capped at INT_MAX.  It stops where either buffer runs out.
+//  tbuffer_copy - Copies nbytes from tb_s at off_s to tb_d at off_d, a piece at a time, using tbx_tbuf_next() on
+//     each buffer to find where the bytes are.  Where a source piece has no memory (a NULL iov_base) and
+//     blank_missing = 1, the destination's bytes are set to 0.  Otherwise they're left untouched.  Destination pieces
+//     with no memory are skipped.  Returns how many bytes were skipped since the source or destination had no memory
+//     for them, capped at INT_MAX.  It stops where either buffer runs out, and the return value doesn't say so.
 //
 //     It also stops if a next_block routine hands back nothing, or pieces that hold nothing.  Otherwise it would ask
 //     for the same place forever.  And it doesn't step past the pieces it got, even if they hold less than it was told.
@@ -307,12 +305,11 @@ int tbx_tbuf_copy(tbx_tbuf_t *tb_s, size_t off_s, tbx_tbuf_t *tb_d, size_t off_d
 
 //***************************************************************************
 // tbuffer_memset - Similar to memset but for tbuffers.  Returns 0, or -1 if the range runs past the buffer, and then
-//     nothing is set.  It's also -1 if the buffer's pieces run out before its size does, after setting what they hold.
-//     A piece with no memory is skipped.
+//     nothing is set.  It's also -1 if the buffer's pieces run out before its size does, or a next_block routine hands
+//     back pieces that hold nothing, after setting what came before.  A piece with no memory is skipped.
 //
-//     A start past the end used to wrap the size_t math so it looked like it fit, and then it looped forever since
-//     tbx_tbuf_next() had nothing to give it.  It also set all of the last piece it was given, and counted it, even
-//     if that was more than was asked for.  The pieces can hold more than the buffer's size.
+//     The range is checked without adding off to nbytes, so a start past the end can't wrap and look like it fits.
+//     Only the bytes asked for are set, even where the pieces hold more than the buffer's size.
 //***************************************************************************
 
 int tbx_tbuf_memset(tbx_tbuf_t *tb, size_t off, int c, size_t nbytes)
@@ -407,7 +404,7 @@ int tbx_tbuf_test_read(tbx_tbuf_t *tbuf, char *buffer, int bufsize, int off, int
         log_printf(0, "tbx_tbuf_test_read: ERROR with compare! Printing substring off=%d len=%d\n", off, len);
         c = buffer[off+len];
         buffer[off+len] = 0;
-        output[len] = 0;
+        output[opos+len] = 0;  //** The end of the part printed below
         log_printf(0, "tbx_tbuf_test_read: buffer=!%s!\n", &(buffer[off]));
         log_printf(0, "tbx_tbuf_test_read: output=!%s!\n", &(output[opos]));
         buffer[off+len] = c;
@@ -575,7 +572,7 @@ int tbuffer_copy_test_iovec(int n1_iovec, int n2_iovec, int n_random, char *buff
     }
 
     //** Now do the random offset/len tests.  Each copies len bytes from off1 to off2, so what's at off2 has to match the
-    //** source at off1 and nothing else can change.  It copied the whole buffer from 0 to 0 every time.
+    //** source at off1 and nothing else can change.
     for (i=0; i<n_random; i++) {
         off1 = tbx_random_get_int64(0, bufsize);
         off2 = tbx_random_get_int64(0, bufsize);
