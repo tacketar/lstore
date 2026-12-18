@@ -511,25 +511,26 @@ void *ostc_cache_compact_thread(apr_thread_t *th, void *data)
 }
 
 //***********************************************************************
-// merge_prefix_with_link - Merges an existing prefix with a link and returns
-//      a new string and stores it in merged_path.
+// merge_prefix_with_link - Stores where a link leads in merged_path, which is OS_PATH_MAX long.  An absolute link is
+//      copied.  A relative one is taken from the link's directory, the first n_prefix characters of prefix.
+//      Returns 0, or -1 if it doesn't fit.
 //***********************************************************************
 
-void merge_prefix_with_link(char *merged_path, char *prefix, int n_prefix, char *link)
+int merge_prefix_with_link(char *merged_path, char *prefix, int n_prefix, char *link)
 {
-    int i;
+    size_t n = strlen(link) + 1;
 
-    if (link[0] == '/') { //**  Absolute path so just copy it and return
-        i = strlen(link) + 1;
-        memcpy(merged_path, link, i);
+    if (link[0] == '/') { //**  Absolute path so just copy it
+        if (n > OS_PATH_MAX) return(-1);
+        memcpy(merged_path, link, n);
     } else {  //** Relative path so have to do a merge
+        if ((size_t)n_prefix + 1 + n > OS_PATH_MAX) return(-1);
         memcpy(merged_path, prefix, n_prefix);
         merged_path[n_prefix] = '/';
-        i = strlen(link) + 1;
-        memcpy(merged_path + n_prefix+1, link, i);
+        memcpy(merged_path + n_prefix+1, link, n);
     }
 
-    return;
+    return(0);
 }
 
 //***********************************************************************
@@ -785,13 +786,13 @@ int _ostc_lio_cache_tree_walk(lio_object_service_fn_t *os, char *fname, tbx_stac
             goto finished;
         } else if (next->link) {  //** Got a link
             if (fname[i] != 0) { //** If not at the end we need to follow it
-                //*** Need to make a new stack and recurse it only keeping the bottom element
-                merge_prefix_with_link(merged_prefix, fname, prefix_len, next->link);
+                //** Walk to where it leads on a stack of its own and keep only the bottom element.  A relative link is
+                //** taken from the link's directory, the part of fname before it.
                 tbx_stack_init(&rtree);
-                tbx_stack_dup(tree, &rtree);
                 //** The link isn't the terminal so the terminal's info doesn't apply to what it points to.  If that isn't
                 //** cached the walk fails, rather than making it with the wrong type and inode.
-                if (_ostc_lio_cache_tree_walk(os, next->link, &rtree, NULL, NULL, max_recurse-1) != 0) {
+                if ((merge_prefix_with_link(merged_prefix, fname, prefix_len, next->link) != 0) ||
+                    (_ostc_lio_cache_tree_walk(os, merged_prefix, &rtree, NULL, NULL, max_recurse-1) != 0)) {
                     tbx_stack_empty(&rtree, 0);
                     err = -1;
                     goto finished;
