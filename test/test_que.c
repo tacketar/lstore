@@ -108,7 +108,7 @@ void *producer_thread(apr_thread_t *th, void *arg)
         }
     }
     p->dt = apr_time_now() - start;
-    free(ptr);
+    tbx_free(ptr);
 
     return(NULL);
 }
@@ -157,7 +157,7 @@ void *consumer_thread(apr_thread_t *th, void *arg)
 
     c->dt = apr_time_now() - start;
 
-    free(task);
+    tbx_free(task);
     return(NULL);
 }
 
@@ -447,8 +447,8 @@ int main(int argc, char **argv)
     n = process_results(task, ntasks, producer, np, consumer, nc, runtime);
 
     //** Cleanup
-    free(task);
-    free(producer);
-    free(consumer);
+    tbx_free(task);
+    tbx_free(producer);
+    tbx_free(consumer);
     return(n);
 }
