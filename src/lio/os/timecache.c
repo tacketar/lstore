@@ -228,7 +228,7 @@ static ostc_priv_t ostc_default_options = {
     .cleanup_interval = 120
 };
 
-void _ostc_update_link_count_object(lio_object_service_fn_t *os,  ostcdb_object_t *obj, int delta);
+void _ostc_update_link_count_object(lio_object_service_fn_t *os, tbx_stack_t *tree, ostcdb_object_t *obj, int delta);
 gop_op_status_t ostc_close_object_fn(void *arg, int tid);
 gop_op_status_t ostc_delayed_open_object(lio_object_service_fn_t *os, ostc_fd_t *fd);
 
@@ -758,6 +758,7 @@ int _ostc_lio_cache_tree_walk(lio_object_service_fn_t *os, char *fname, tbx_stac
                     continue;    //** Just restart the loop
                 } else if (n == 2) {
                     if (fname[start+1] == '.') { //** Got a ".."
+                        if (tbx_stack_count(tree) < 2) goto finished;  //** It's above the root, which the server refuses
                         tbx_stack_move_to_bottom(tree);
                         tbx_stack_delete_current(tree, 1, 0);
                         curr = tbx_stack_get_current_data(tree);
@@ -838,7 +839,7 @@ int _ostcdb_resolve_attr_link(lio_object_service_fn_t *os, tbx_stack_t *tree, ch
 {
     tbx_stack_t rtree;
     int i, n;
-    char *aname;
+    char *aname, *apath;
     ostcdb_object_t *lo;
     ostcdb_attr_t *la;
     apr_hash_t *attrs;
@@ -848,17 +849,20 @@ int _ostcdb_resolve_attr_link(lio_object_service_fn_t *os, tbx_stack_t *tree, ch
     lo = NULL;
     la = NULL;
 
-    //** 1st split the link into a path and attribute name
+    //** 1st split the link into a path and attribute name, like the server does.  A link with no '/' is just the
+    //** attribute name, so the path is empty and the walk stays where it starts.  "/key" is on the root.
     n = strlen(alink);
-    aname = NULL;
+    aname = alink;
+    apath = "";
     for (i=n-1; i>=0; i--) {
         if (alink[i] == '/') {
             aname = alink + i + 1;
             alink[i] = 0;
+            apath = (i == 0) ? "/" : alink;
             break;
         }
     }
-    log_printf(5, "alink=%s aname=%s i=%d mr=%d\n", alink, aname, i, max_recurse);
+    log_printf(5, "apath=%s aname=%s i=%d mr=%d\n", apath, aname, i, max_recurse);
 
     //** Copy the stack
     tbx_stack_init(&rtree);
@@ -878,7 +882,7 @@ int _ostcdb_resolve_attr_link(lio_object_service_fn_t *os, tbx_stack_t *tree, ch
     lo = tbx_stack_get_current_data(&rtree);
     if ((lo == NULL) || ((lo->ftype & OS_OBJECT_DIR_FLAG) == 0) || (lo->ftype & OS_OBJECT_SYMLINK_FLAG)) tbx_stack_delete_current(&rtree, 1, 0);
     lo = NULL;
-    if (_ostc_lio_cache_tree_walk(os, alink, &rtree, NULL, 0, OSTC_MAX_RECURSE) != 0) {
+    if (_ostc_lio_cache_tree_walk(os, apath, &rtree, NULL, 0, OSTC_MAX_RECURSE) != 0) {
         if (i> -1) alink[i] = '/';
         goto finished;
     }
@@ -958,7 +962,9 @@ void ostc_cache_move_object(lio_object_service_fn_t *os, lio_creds_t *creds, cha
         parent = tbx_stack_get_current_data(&tree);
         apr_hash_set(parent->objects, obj->fname, APR_HASH_KEY_STRING, NULL);  //** Delete it from it's old location
         if ((obj->ftype & OS_OBJECT_DIR_FLAG) && ((obj->ftype & OS_OBJECT_SYMLINK_FLAG) == 0)) {
-            _ostc_update_link_count_object(os, parent, -1);
+            tbx_stack_move_to_bottom(&tree);
+            tbx_stack_delete_current(&tree, 1, 0);  //** The parent's path is the rest
+            _ostc_update_link_count_object(os, &tree, parent, -1);
         }
 
         //** Peel off the new fname
@@ -987,9 +993,9 @@ void ostc_cache_move_object(lio_object_service_fn_t *os, lio_creds_t *creds, cha
             free_ostcdb_object(os, obj, &ostc->n_objects_removed, &ostc->n_attrs_removed);  //**Failed to walk the destination path
         } else if ((obj->ftype & OS_OBJECT_DIR_FLAG) && ((obj->ftype & OS_OBJECT_SYMLINK_FLAG) == 0)) {
             tbx_stack_move_to_bottom(&tree);
-            tbx_stack_move_up(&tree);
+            tbx_stack_delete_current(&tree, 1, 0);  //** The parent's path is the rest
             parent = tbx_stack_get_current_data(&tree);
-            _ostc_update_link_count_object(os, parent, 1);
+            _ostc_update_link_count_object(os, &tree, parent, 1);
         }
     }
 
@@ -1018,10 +1024,12 @@ void ostc_cache_remove_object(lio_object_service_fn_t *os, char *path)
         parent = tbx_stack_get_current_data(&tree);
         apr_hash_set(parent->objects, obj->fname, APR_HASH_KEY_STRING, NULL);
         if (obj->hard_obj) {
-            _ostc_update_link_count_object(os, obj->hard_obj, -1);
+            _ostc_update_link_count_object(os, &tree, obj->hard_obj, -1);
         }
         if ((obj->ftype & OS_OBJECT_DIR_FLAG) && ((obj->ftype & OS_OBJECT_SYMLINK_FLAG) == 0)) {
-            _ostc_update_link_count_object(os, parent, -1);
+            tbx_stack_move_to_bottom(&tree);
+            tbx_stack_delete_current(&tree, 1, 0);  //** The parent's path is the rest
+            _ostc_update_link_count_object(os, &tree, parent, -1);
         }
 
         free_ostcdb_object(os, obj, &ostc->n_objects_removed, &ostc->n_attrs_removed);
@@ -1547,12 +1555,14 @@ OOPS:
 }
 
 //***********************************************************************
-// _ostc_update_link_count_object - Updates the os.link_count for the object
+// _ostc_update_link_count_object - Updates the os.link_count for the object.
+//     tree is the path to obj, or to the name of a hard link with obj as its
+//     shared object, with that at the bottom.  A relative attribute link is
+//     resolved from there.
 //***********************************************************************
 
-void _ostc_update_link_count_object(lio_object_service_fn_t *os,  ostcdb_object_t *obj, int delta)
+void _ostc_update_link_count_object(lio_object_service_fn_t *os, tbx_stack_t *tree, ostcdb_object_t *obj, int delta)
 {
-    tbx_stack_t tree;
     ostcdb_object_t *aobj;
     ostcdb_attr_t *attr;
     char count[128];
@@ -1563,8 +1573,7 @@ void _ostc_update_link_count_object(lio_object_service_fn_t *os,  ostcdb_object_
     attr = apr_hash_get(obj->attrs, "os.link_count", APR_HASH_KEY_STRING);
     if (attr) {
         if (attr->link != NULL) {  //** Got to resolve the link
-            tbx_stack_init(&tree);
-            _ostcdb_resolve_attr_link(os, &tree, attr->link, &aobj, &attr, OSTC_MAX_RECURSE);
+            _ostcdb_resolve_attr_link(os, tree, attr->link, &aobj, &attr, OSTC_MAX_RECURSE);
         }
 
         if (attr) {
@@ -1614,7 +1623,7 @@ void _ostc_update_link_count(lio_object_service_fn_t *os, char *fname, int delta
         tbx_stack_move_to_bottom(&tree);
         obj = tbx_stack_get_current_data(&tree);
         if (obj->hard_obj) obj = obj->hard_obj;
-        _ostc_update_link_count_object(os,  obj, delta);
+        _ostc_update_link_count_object(os, &tree, obj, delta);
     }
     tbx_stack_empty(&tree, 0);
 }
@@ -1973,7 +1982,7 @@ gop_op_status_t ostc_hardlink_object_fn(void *arg, int tid)
         }
 
         //** Now make the destination object and link it
-        _ostc_update_link_count_object(op->os, hobj, 1);
+        _ostc_update_link_count_object(op->os, &stree, hobj, 1);  //** stree is the path to the source name
 
         base.ftype = hobj->ftype;
         base.link_count = hobj->link_count;
