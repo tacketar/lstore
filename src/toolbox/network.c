@@ -96,6 +96,7 @@ int _tbx_ns_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int size, 
 int _read_netstream_block(tbx_ns_t *ns, apr_time_t end_time, tbx_tbuf_t *buffer, int pos, int size, int dolock);
 int _tbx_ns_write(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bsize, tbx_ns_timeout_t timeout, int dolock);
 int _write_netstream_block(tbx_ns_t *ns, apr_time_t end_time, tbx_tbuf_t *buffer, unsigned int boff, int size, int dolock);
+void _close_ns(tbx_ns_t *ns);
 
 int tcp_bufsize = 0;   //** 0 means use the default TCP buffer sizes for the OS
 
@@ -606,7 +607,6 @@ int tbx_ns_encrypt_server_handshake(tbx_ns_t *ns)
     }
 
     //** Make the session keys
-    memcpy(ns->enc->remote_key_pk, ns->buffer + ENCRYPT_STRING_SIZE, crypto_kx_PUBLICKEYBYTES);
     if (crypto_kx_server_session_keys(ns->enc->my_key_rx, ns->enc->my_key_tx, ns->enc->my_key_pk, ns->enc->my_key_sk, ns->enc->remote_key_pk) != 0) {
         log_printf(0, "ERROR: Failed generating session keys! ns=%d\n", ns->id);
         err = 1;
@@ -642,7 +642,9 @@ done:
 }
 
 //*********************************************************************
-// net_connect - Creates a connection to a remote host.
+// tbx_ns_connect - Creates a connection to a remote host.  If the stream has encryption enabled and the handshake
+//     fails, the connection is closed and 1 is returned.  Encryption stays enabled, so connecting it again tries
+//     the handshake again.
 //*********************************************************************
 
 int tbx_ns_connect(tbx_ns_t *ns, const char *hostname, int port, tbx_ns_timeout_t timeout)
@@ -680,6 +682,11 @@ int tbx_ns_connect(tbx_ns_t *ns, const char *hostname, int port, tbx_ns_timeout_
     log_printf(10, "net_connect:  Made connection to %s:%d on ns=%d address=%s\n", hostname, port, ns->id, ns->peer_address);
 
     err = (ns->encrypted) ? _ns_encrypt_client(ns) : 0;
+    if (err != 0) {  //** Don't leave it connected without the encryption
+        log_printf(5, "net_connect: Encryption handshake failed so closing ns=%d\n", ns->id);
+        _close_ns(ns);
+        ns->encrypted = encrypted;
+    }
 
     _ns_monitor_create(ns, port, "connect");
 
@@ -759,7 +766,8 @@ void *monitor_thread(apr_thread_t *th, void *data)
 }
 
 //*********************************************************************
-// tbx_network_bind - Creates the main port for listening
+// tbx_network_bind - Creates the main port for listening.  A network listens on at most NETWORK_MON_MAX ports.  If
+//     it fails, the caller still owns ns and can destroy it.
 //*********************************************************************
 
 int tbx_network_bind(tbx_network_t *net, tbx_ns_t *ns, char *address, int port, int max_pending, int thread_priority)
@@ -768,6 +776,12 @@ int tbx_network_bind(tbx_network_t *net, tbx_ns_t *ns, char *address, int port, 
     tbx_ns_monitor_t *nm;
 
     apr_thread_mutex_lock(net->ns_lock);
+
+    if (net->used_ports >= NETWORK_MON_MAX) {
+        log_printf(0, "bind_server_port: Already listening on the max of %d ports so can't add address=%s port=%d\n", NETWORK_MON_MAX, address, port);
+        apr_thread_mutex_unlock(net->ns_lock);
+        return(-1);
+    }
 
     slot = net->used_ports;
     nm = &(net->nm[slot]);
@@ -836,6 +850,7 @@ int tbx_network_bind(tbx_network_t *net, tbx_ns_t *ns, char *address, int port, 
 
     return(0);
 error7:
+    nm->port = -1;  //** So tbx_network_close() skips it
     tbx_free(nm->address);
 error6:
     apr_thread_cond_destroy(nm->cond);
@@ -847,6 +862,7 @@ error3:
     // ns->unlisten()
 error2:
     ns->close(ns->sock);
+    ns->sock = NULL;  //** It's freed
 error1:
     apr_thread_mutex_unlock(net->ns_lock);
     return err;
@@ -1111,13 +1127,19 @@ int _ns_encrypt_packet_write(tbx_ns_t *ns, int bsize, tbx_ns_timeout_t timeout)
 //     ns->write().  A packet that isn't all sent by then is finished by the next call before anything else, and its
 //     data is counted then.  So the next call has to start with the same data, which it does when the caller writes
 //     again what wasn't counted.  A failed op closes the connection, so another op's data never comes next.  It's
-//     -1 if the buffer can't supply all of it, or has a piece with no memory, the same as ns->write().
+//     -1 if the buffer can't supply all of it, or has a piece with no memory, the same as ns->write().  It's also -1
+//     if the stream has no encryption state because it was never connected or its connect failed.
 //*********************************************************************
 
 int _ns_encrypt_write(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bsize, tbx_ns_timeout_t timeout)
 {
     int i, n, dn, nbytes, err;
     tbx_tbuf_t ns_tb;
+
+    if (ns->enc == NULL) {  //** Only a handshake makes it
+        log_printf(1, "ERROR: ns=%d has encryption enabled but isn't connected\n", ns->id);
+        return(-1);
+    }
 
     nbytes = 0;
     if (ns->enc->wlen > 0) {  //** Finish the packet the last call started.  It holds the data this call starts with
@@ -1312,46 +1334,32 @@ int tbx_ns_read_block(tbx_ns_t *ns, apr_time_t end_time, tbx_tbuf_t *buffer, uns
 }
 
 //*********************************************************************
-//  scan_and_copy_netstream - Scans the input stream for "\n" or "\r"
+// scan_and_copy_stream - Copies inbuf to outbuf through the first '\n' or '\r'.  outbuf holds outsize bytes and one
+//     is always left for the NUL that ends the string, so at most outsize-1 characters are copied.  The line end can
+//     still go in that last byte since the NUL replaces it.  Returns how many bytes were copied.  finished is 1 if
+//     the last one is the line end.
 //*********************************************************************
 
 int scan_and_copy_stream(char *inbuf, int insize, char *outbuf, int outsize, int *finished)
 {
-    int max_char;
-    int nbytes;
+    int n;
 
     *finished = 0;
-
-    if (outsize > insize) {
-        max_char = insize - 1;
-    } else {
-        max_char = outsize - 1;
+    for (n=0; n<insize; n++) {
+        if ((inbuf[n] == '\r') || (inbuf[n] == '\n')) {
+            if (n >= outsize) break;
+            outbuf[n] = inbuf[n];
+            *finished = 1;
+            n++;
+            break;
+        }
+        if (n >= outsize-1) break;  //** Only the NUL's byte is left
+        outbuf[n] = inbuf[n];
     }
 
-    if (max_char < 0) return(0);  //** Nothing to parse
-    if (insize == 0) {
-        return(0);
-    }
+    log_printf(15, "scan_and_copy_stream: insize=%d outsize=%d nbytes=%d finished=%d\n", insize, outsize, n, *finished);
 
-    nbytes = -1;
-    do {
-        nbytes++;
-        outbuf[nbytes] = inbuf[nbytes];
-    } while ((outbuf[nbytes] != '\r') && (outbuf[nbytes] != '\n') && (nbytes < max_char));
-
-    if ((outbuf[nbytes] == '\r') || (outbuf[nbytes] == '\n')) {
-        *finished = 1;
-    }
-
-    log_printf(15, "scan_and_copy_stream: insize=%d outsize=%d  max_char=%d nbytes=%d finished=%d\n", insize, outsize, max_char, nbytes+1, *finished);
-
-//   log_printf(0, "scan_and_copy_stream: insize=%d nbytes=%d buffer=!", insize, nbytes+1);
-//   int i;
-//   if (insize > nbytes+2) insize = nbytes+2;
-//   for (i=0; i<insize; i++) log_printf(0, "%c", inbuf[i]);
-//   log_printf(0, "!\n");
-
-    return(nbytes+1);
+    return(n);
 }
 
 //*********************************************************************
@@ -1406,13 +1414,19 @@ int _ns_encrypt_packet_read(tbx_ns_t *ns, tbx_ns_timeout_t timeout)
 
 //*********************************************************************
 // _ns_encrypt_read - Reads data from an ecrypted stream.  Returns -1 if the buffer can't hold what was read, or has
-//     a piece with no memory, the same as ns->read() does.
+//     a piece with no memory, the same as ns->read() does.  It's also -1 if the stream has no encryption state
+//     because it was never connected or its connect failed.
 //*********************************************************************
 
 int _ns_encrypt_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bsize, tbx_ns_timeout_t timeout)
 {
     int n, err;
     tbx_tbuf_t ns_tb;
+
+    if (ns->enc == NULL) {  //** Only a handshake makes it
+        log_printf(1, "ERROR: ns=%d has encryption enabled but isn't connected\n", ns->id);
+        return(-1);
+    }
 
     //** See if there is data in the buffer already
     if (ns->enc->end > 0) {
@@ -1539,107 +1553,90 @@ int tbx_ns_read(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int size, t
 }
 
 //*********************************************************************
-// tbx_ns_readline_raw - Performs an attempt to read a complete line
-//    if it fails it returns the partial read
+// tbx_ns_readline_raw - Reads a line into the buffer at boff, which holds size bytes.  It only uses the buffer's 1st
+//     iovec.  The string always ends with a NUL, which replaces the line end, so a line can have at most size-1
+//     characters.  Whatever came after the line stays in the stream buffer for the next read.  Returns how many
+//     characters it put in the buffer.  status is 1 if that finished the line, -1 on an error, which returns 0, or
+//     0 if the line isn't done.  That's either because no more came within the timeout, and the caller can call
+//     again past what it got, or because the buffer is full.
 //*********************************************************************
 
 int tbx_ns_readline_raw(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int size, tbx_ns_timeout_t timeout, int *status)
 {
     tbx_tbuf_t ns_tb;
-    int nbytes, total_bytes, i;
+    int nbytes, total_bytes, n, i, more;
     int finished = 0;
     char *buf;
+    size_t iov_len = buffer->buf.iov[0].iov_len;
+
     *status = 0;
 
-    if (boff > buffer->buf.iov[0].iov_len) {
-        log_printf(0, "ERROR boff>iov_len!  boff=%d iov_len=" ST "\n", boff, buffer->buf.iov[0].iov_len);
-        fprintf(stderr, "ERROR boff>iov_len!  boff=%d iov_len=" ST "\n", boff, buffer->buf.iov[0].iov_len);
-        fprintf(stdout, "ERROR boff>iov_len!  boff=%d iov_len=" ST "\n", boff, buffer->buf.iov[0].iov_len);
+    if ((size < 1) || (boff > iov_len) || ((size_t)size > iov_len - boff)) {  //** Even the NUL has to fit
+        log_printf(0, "ERROR the buffer can't hold it!  boff=%u size=%d iov_len=" ST "\n", boff, size, iov_len);
+        fprintf(stderr, "ERROR the buffer can't hold it!  boff=%u size=%d iov_len=" ST "\n", boff, size, iov_len);
+        fprintf(stdout, "ERROR the buffer can't hold it!  boff=%u size=%d iov_len=" ST "\n", boff, size, iov_len);
         *status = -1;
         return(0);
     }
 
-    buf = (buffer->buf.iov[0].iov_base + boff);
+    buf = (char *)buffer->buf.iov[0].iov_base + boff;
 
-    //*** 1st grab anything currently in the network buffer ***
+    //*** 1st use what the last read left in the stream buffer ***
     total_bytes = 0;
     lock_read_ns(ns);
-    i = ns->end - ns->start + 1;
-    if (i > 0) {
-        //** Assumes buffer has a single iovec element
-        total_bytes = scan_and_copy_stream(&(ns->buffer[ns->start]), i, buf, size, &finished);
+    n = ns->end - ns->start + 1;
+    if (n > 0) {
+        total_bytes = scan_and_copy_stream(&(ns->buffer[ns->start]), n, buf, size, &finished);
         ns->start = ns->start + total_bytes;
         if (ns->start > ns->end) {
             ns->start = 0;
             ns->end = -1;
         }
-
-        if (finished == 1) {
-            *status = 1;
-            total_bytes--;
-            buf[total_bytes] = '\0';   //** Make sure and NULL terminate the string remove the \n
-            debug_printf(15, "BUFFER ns=%d Command : %s * nbytes=%d\n", ns->id, buffer,total_bytes);
-            flush_debug();
-            unlock_read_ns(ns);
-            return(total_bytes);
-        }
     }
+    more = ((finished == 0) && (ns->end < ns->start)) ? 1 : 0;  //** If any is left the buffer is full
     unlock_read_ns(ns);
 
-    //*** Now grab the data off the network port ****
+    //*** Then read more off the network into the empty stream buffer ****
     nbytes = 0;
-    if (finished == 0) {
+    if (more == 1) {
         tbx_tbuf_single(&ns_tb, N_BUFSIZE, ns->buffer);
-        nbytes = tbx_ns_read(ns, &ns_tb, 0, N_BUFSIZE, timeout);  //**there should be 0 bytes in buffer now
+        nbytes = tbx_ns_read(ns, &ns_tb, 0, N_BUFSIZE, timeout);
         debug_printf(15, "ns=%d Command : !", ns->id);
         for (i=0; i< nbytes; i++) debug_printf(15, "%c", ns->buffer[i]);
         debug_printf(15, "! * nbytes =%d\n", nbytes);
         flush_debug();
 
         if (nbytes > 0) {
-            //** Assumes buffer has a single iovec element
             lock_read_ns(ns);
-            i = scan_and_copy_stream(ns->buffer, nbytes, &(buf[total_bytes]), size-total_bytes, &finished);
+            n = scan_and_copy_stream(ns->buffer, nbytes, &(buf[total_bytes]), size-total_bytes, &finished);
+            ns->start = n;  //** Keep the rest for the next read
+            ns->end = nbytes-1;
+            if (ns->start > ns->end) {
+                ns->start = 0;
+                ns->end = -1;
+            }
             unlock_read_ns(ns);
-            total_bytes += i;
+            total_bytes += n;
         }
     }
 
-    buf[total_bytes] = '\0';   //** Make sure and NULL terminate the string
-
-    if (finished == 1) {  //*** Push the unprocessed characters back onto the stream buffer ****
+    if (finished == 1) {
         *status = 1;
-        total_bytes--;
-        buf[total_bytes] = '\0';   //** Make sure and NULL terminate the string remove the \n
-        lock_read_ns(ns);
-        ns->start = i;
-        ns->end = nbytes-1;
-        if (ns->start > ns->end) {
-            ns->start = 0;
-            ns->end = -1;
-        }
-        unlock_read_ns(ns);
-
-        debug_printf(15, "readline_stream_raw: ns=%d Command : %s * nbytes=%d\n", ns->id, buffer,total_bytes);
-        flush_debug();
+        total_bytes--;   //** The NUL replaces the line end
     } else if (nbytes == -1) {  //** Socket error
         *status = -1;
-        debug_printf(15, "readline_stream_raw: Socket error! ns=%d nbytes=%d  buffer=%s\n", ns->id, total_bytes, buffer);
-        flush_debug();
-        return(0);
-    } else {       //*** Not enough space in input buffer
-        *status = 0;
-        lock_read_ns(ns);
-        ns->start = i;
-        ns->end = nbytes-1;
-        if (ns->start > ns->end) {
-            ns->start = 0;
-            ns->end = -1;
-        }
-        unlock_read_ns(ns);
-        debug_printf(15, "Out of buffer space or nothing read! ns=%d nbytes=%d  buffer=%s\n", ns->id, total_bytes, buffer);
-        flush_debug();
     }
+    buf[total_bytes] = '\0';
+
+    if (*status == 1) {
+        debug_printf(15, "readline_stream_raw: ns=%d Command : %s * nbytes=%d\n", ns->id, buf, total_bytes);
+    } else if (*status == -1) {
+        debug_printf(15, "readline_stream_raw: Socket error! ns=%d nbytes=%d  buffer=%s\n", ns->id, total_bytes, buf);
+        total_bytes = 0;
+    } else {
+        debug_printf(15, "Out of buffer space or nothing read! ns=%d nbytes=%d  buffer=%s\n", ns->id, total_bytes, buf);
+    }
+    flush_debug();
 
     return(total_bytes);
 }
@@ -1667,7 +1664,8 @@ int tbx_ns_readline(tbx_ns_t *ns, tbx_tbuf_t *buffer, unsigned int boff, int bsi
 //  tbx_network_accept_pending_connection - Accepts a pending connection and stores
 //    it in the provided ns.  The ns should be uninitialize, ie closed
 //    since the sock structure is inherited from the server ports
-//    ns type
+//    ns type.  Returns 0 if it got one.  Otherwise, nothing was pending or the accept failed,
+//    and ns has no connection and can be destroyed.
 //*********************************************************************
 
 int tbx_network_accept_pending_connection(tbx_network_t *net, int do_encrypt_handshake, tbx_ns_t *ns)
@@ -1726,6 +1724,7 @@ int tbx_network_accept_pending_connection(tbx_network_t *net, int do_encrypt_han
         _ns_monitor_create(ns, 0, "accept");
         tbx_monitor_obj_message(&ns->mo_recv, "accepted nsid=%d", ns->id);
     } else {
+        ns->id = -1;  //** ns_clone() gave it the server port's id, so destroying it would log the port's monitor objects as destroyed
         log_printf(10, "accept_pending_connection: Failed getting a new connection\n");
     }
 
