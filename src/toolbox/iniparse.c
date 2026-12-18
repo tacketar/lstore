@@ -3,36 +3,43 @@
 //#define _DISABLE_LOG 1
 
 #include <apr_time.h>
+#include <errno.h>
 #include <limits.h>
-#include <stdio.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#include "tbx/assert_result.h"
 #include "tbx/append_printf.h"
 #include "tbx/atomic_counter.h"
-#include "tbx/fmttypes.h"
 #include "tbx/iniparse.h"
 #include "tbx/io.h"
 #include "tbx/log.h"
+#include "tbx/random.h"
 #include "tbx/stack.h"
 #include "tbx/string_token.h"
 #include "tbx/type_malloc.h"
 
 #define BUFMAX 8192
+#define MAX_INCLUDE_DEPTH 1024  //** Most includes that can be nested.  This also stops include loops
+#define MAX_PARAM_PASSES 20  //** Most passes over the parameters before it's called a parameter loop
+#define MAX_PARAM_VALUE (1024*1024)  //** Longest a value can get from substitutions.  This stops runaway parameter loops
+#define LINE_TOO_LONG 1      //** Line reading errors
+#define LINE_READ_ERROR 2
 #define PARAMS "_parameters"
 #define VAR_DECLARE '$'
 #define  VAR_RANDOM "RANDOM"
 
+#define KV_DELIMS " \t=\r\n"  //** Separate a key and its value.  Blanks are spaces and tabs
+#define NAME_DELIMS " \t\n"   //** End an include's file name or path
+
 #define HINT_OPS_SIZE 5
-char *hint_ops[] = { "--ini-hint-add", "--ini-hint-remove", "--ini-hint-replace", "--ini-hint-default", "--ini-hint-merge" };
+static const char *hint_ops[] = { "--ini-hint-add", "--ini-hint-remove", "--ini-hint-replace", "--ini-hint-default", "--ini-hint-merge" };
 
 typedef struct {
     FILE *fd;
+    char *name;   //** Include file name for messages.  NULL for the top level
     char buffer[BUFMAX];
     int used;
     char *text;
@@ -44,6 +51,7 @@ typedef struct {  //** Used for Reading the ini file
     tbx_stack_t *stack;
     tbx_stack_t *include_paths;
     const char *jail_prefix;
+    char jail_real[PATH_MAX];  //** The jail with any symlinks resolved
     int n_jail_len;
     int error;
 } bfile_t;
@@ -67,7 +75,8 @@ struct tbx_inip_file_t {  //File
     tbx_inip_group_t *tree;
     int n_groups;
     int n_substitution_checks;
-    int use_env;
+    int params_applied;  //** Parameters are resolved: it was loaded resolved or tbx_inip_apply_params() was called
+    int param_errors;    //** and the errors it found the last time
     tbx_atomic_int_t ref_count;
     int auto_free_string;
     char *string;
@@ -81,8 +90,6 @@ struct tbx_inip_hint_t {  //** Overriding hint
     int section_rank;
     int key_rank;
 };
-
-static int used_random = 0;
 
 // Accessors
 void tbx_inip_string_auto_destroy(tbx_inip_file_t *ifd) {
@@ -127,22 +134,52 @@ void tbx_inip_group_set(tbx_inip_group_t *ig, char *value) {
     ig->group = value;
 }
 
+static tbx_inip_element_t *_find_key(tbx_inip_group_t *group, const char *name);
+
+//***********************************************************************
+// _param_find - Returns the parameter's element or NULL if it's not
+//     defined.  Every [_parameters] section is searched and the last
+//     definition wins, the same as for other keys.
+//***********************************************************************
+
+static tbx_inip_element_t *_param_find(tbx_inip_file_t *fd, const char *name)
+{
+    tbx_inip_group_t *g;
+    tbx_inip_element_t *ele, *found;
+
+    found = NULL;
+    for (g = fd->tree; g != NULL; g = g->next) {
+        if (strcmp(g->group, PARAMS) != 0) continue;
+        ele = _find_key(g, name);
+        if (ele) found = ele;
+    }
+
+    return(found);
+}
+
 //***********************************************************************
 // substitute_params - Performs the parameter substitution. If a
 //     substitution occurred a pointer to a newly malloced string is
-//     returned.  Otherwise NULL is returns.
+//     returned.  Otherwise NULL is returned.  A name that isn't a parameter
+//     is looked up in the environment.  A '$' that isn't followed by a '{' is
+//     kept as is.  An undefined name is an error and is kept as is too, and
+//     so is a "${" without a '}'.  If the result would be MAX_PARAM_VALUE
+//     bytes or more it's an error and NULL is returned.
 //***********************************************************************
 
-char *substitute_params(tbx_inip_file_t *fd, char *text, int *error, int report_error, int use_env)
+static char *substitute_params(tbx_inip_file_t *fd, char *text, int *error, int report_error)
 {
-    char *start, *end, *last, *dest, *c, *value, *newtext, *textend, *vtmp;
-    char param[1024], subtext[1024];
-    int n, ndest, nmax, changed, pid;
+    char *start, *end, *last, *dest, *c, *value, *newtext, *textend, *vtmp, *param;
+    int n, ndest, nmax, changed;
+    uint32_t rnd;
+    tbx_inip_element_t *pele;
 
     if (error) *error = 0;
-    nmax = sizeof(subtext);
+    if (index(text, VAR_DECLARE) == NULL) return(NULL);  //** Nothing to do
+
     textend = text + strlen(text);
-    dest = subtext;
+    nmax = textend - text + 1;
+    tbx_type_malloc(dest, char, nmax);
     last = text;
     changed = 0;
     ndest = 0;
@@ -150,7 +187,6 @@ char *substitute_params(tbx_inip_file_t *fd, char *text, int *error, int report_
         value = NULL;
         start = index(last, VAR_DECLARE);
         if (start == NULL) {
-            if (ndest == 0) return(NULL);  //** Nothing done
             start = textend;
             end = textend-1;
             goto finished;
@@ -163,11 +199,9 @@ char *substitute_params(tbx_inip_file_t *fd, char *text, int *error, int report_
         }
 
         //** Do another substitution
-        //** Next character should be '{'
+        //** Next character should be '{' otherwise it's just a '$'
         if (start[1] != '{') {
-            fprintf(stderr, "ERROR: Missing { from substitution: %s\n", text);
-            start = textend;
-            end = textend-1;
+            end = start++;
             goto finished;
         }
 
@@ -181,53 +215,46 @@ char *substitute_params(tbx_inip_file_t *fd, char *text, int *error, int report_
             }
             n++;
         }
-        if (end == NULL) {
-            fprintf(stderr, "ERROR: Missing } from substitution: %s\n", text);
-            start = textend;
-            end = textend-1;
-            goto finished;
-        } else if (end[0] != '}') {
-            fprintf(stderr, "ERROR: Missing } from substitution: %s\n", text);
+        if (end == NULL) {  //** No '}' so the rest is kept as is
+            if (report_error) fprintf(stderr, "iniparse:  ERROR missing } in a substitution! text=%.100s\n", text);
+            if (error) *error = 1;
             start = textend;
             end = textend-1;
             goto finished;
         }
 
         //** Copy the parameter over
-        strncpy(param, start+2, n);
+        tbx_type_malloc(param, char, n+1);
+        memcpy(param, start+2, n);
         param[n] = 0;
 
         //** Look up the parameter
-        if (strcmp(param, VAR_RANDOM) == 0) {  //** Random number
-            if (used_random == 0) {
-                used_random = 1;
-                pid = getpid();
-                srandom(pid);
-            }
+        if (strcmp(param, VAR_RANDOM) == 0) {  //** Random number from 0 to 2^31-1
+            rnd = 0;
+            tbx_random_get_bytes(&rnd, sizeof(rnd));
             tbx_type_malloc(value, char, 20);
-            snprintf(value, 20, "%ld", random());
-        } else {    //** Look it up
-            value = tbx_inip_get_string(fd, PARAMS, param, "_^MISSING-PARAM^_");
-            if (strcmp(value, "_^MISSING-PARAM^_") == 0) {
-                if (use_env) {  //** If using env variables let's see if it's defined there
-                    vtmp = getenv(param);
-                    if (vtmp) {
-                        tbx_free(value);
-                        value = tbx_stk_strdup(vtmp);
-                    }
-                }
-                if (strcmp(value, "_^MISSING-PARAM^_") == 0) {
-                    if (report_error) fprintf(stderr, "iniparse:  ERROR undefined parameter! parm=%s\n", param);
-                    tbx_free(value);
-                    value = NULL;
-                    if (error) *error = 1;
-                }
-            }
+            snprintf(value, 20, "%u", (unsigned int)(rnd & 0x7FFFFFFF));
+        } else if ((pele = _param_find(fd, param)) != NULL) {    //** Look it up
+            value = tbx_stk_strdup((pele->value) ? pele->value : "");
+        } else if ((vtmp = getenv(param)) != NULL) {  //** Not a parameter so see if it's an environment variable
+            value = tbx_stk_strdup(vtmp);
+        } else {
+            if (report_error) fprintf(stderr, "iniparse:  ERROR undefined parameter! parm=%s\n", param);
+            if (error) *error = 1;
+            start = end + 1;  //** Undefined so it's kept as is
         }
+        tbx_free(param);
 
 finished:
         n = ndest + start - last + 1;
         if (value) n += strlen(value);
+        if (n > MAX_PARAM_VALUE) {  //** Too big so probably a parameter loop
+            if (report_error) fprintf(stderr, "iniparse:  ERROR substitutions make a value over %d bytes!  Is there a parameter loop? text=%.100s\n", MAX_PARAM_VALUE, text);
+            if (error) *error = 1;
+            if (value) tbx_free(value);
+            tbx_free(dest);
+            return(NULL);
+        }
         if (n > nmax) {
             nmax = 2*n;
             tbx_type_realloc(dest, char, nmax);
@@ -251,54 +278,64 @@ finished:
         last = end+1;
     } while (last[0] != 0);
 
-    newtext = (changed) ? tbx_stk_strdup(dest) : NULL;
-    if (dest != subtext) tbx_free(dest);
+    if (changed) {
+        newtext = dest;
+    } else {
+        newtext = NULL;
+        tbx_free(dest);
+    }
 
     return(newtext);
 }
 
 //***********************************************************************
-// resolve_params - Resolves the parameters
+// resolve_params - Resolves the parameters in every [_parameters] section
 //***********************************************************************
 
-int resolve_params(tbx_inip_file_t  *fd, int use_env)
+static int resolve_params(tbx_inip_file_t  *fd)
 {
-    int loop, n, error, n_errors;
+    int loop, n, changed, error, n_errors;
     char *str;
     tbx_inip_group_t  *g;
     tbx_inip_element_t  *ele;
 
     n_errors = 0;
 
-    //** Find the params section
-    for (g = tbx_inip_group_first(fd); g != NULL; g = tbx_inip_group_next(g)) {
-        if (strcmp(g->group, PARAMS) == 0) break;
-    }
-
-    if (!g) return(n_errors);;  //** Nothing to do so kick out
-
-    //** We need to loop over the params repeatedly reapplying the substitions until
-    //** nothing is done or we encounter a loop.  Fixed the number of iterations
-    //** is an easy way to detect a loop:)
-    for (loop=0; loop<20; loop++) {
+    //** We need to loop over the params repeatedly reapplying the substitutions until
+    //** nothing is done or we encounter a loop.  Parameters that are still changing
+    //** after MAX_PARAM_PASSES passes are in a loop.
+    n = 0;
+    for (loop=0; loop<MAX_PARAM_PASSES; loop++) {
         n = 0;
-        for (ele = tbx_inip_ele_first(g); ele != NULL; ele = tbx_inip_ele_next(ele)) {
-            if ((str = substitute_params(fd, ele->key, &error, 1, use_env)) != NULL) {
-                n++;
-                tbx_free(ele->key);
-                ele->key = str;
+        for (g = tbx_inip_group_first(fd); g != NULL; g = tbx_inip_group_next(g)) {
+            if (strcmp(g->group, PARAMS) != 0) continue;
+
+            for (ele = tbx_inip_ele_first(g); ele != NULL; ele = tbx_inip_ele_next(ele)) {
+                changed = 0;
+                if ((str = substitute_params(fd, ele->key, &error, 1)) != NULL) {
+                    changed = 1;
+                    tbx_free(ele->key);
+                    ele->key = str;
+                }
+                n_errors += error;
+                if ((str = substitute_params(fd, ele->value, &error, 1)) != NULL) {
+                    changed = 1;
+                    tbx_free(ele->value);
+                    ele->value = str;
+                }
+                n_errors += error;
+
+                n += changed;
+                if ((changed) && (loop == MAX_PARAM_PASSES-1)) {
+                    fprintf(stderr, "iniparse:  ERROR parameter %.100s is still changing after %d passes!  Is there a parameter loop?\n", ele->key, MAX_PARAM_PASSES);
+                }
             }
-            n_errors += error;
-            if ((str = substitute_params(fd, ele->value, &error, 1, use_env)) != NULL) {
-                n++;
-               tbx_free(ele->value);
-               ele->value = str;
-            }
-            n_errors += error;
         }
 
         if (n == 0) break;  //** Nothing done so kick out
     }
+
+    if (n > 0) n_errors++;  //** Still changing so it's a loop
 
     return(n_errors);
 }
@@ -316,12 +353,13 @@ int tbx_inip_apply_params(tbx_inip_file_t  *fd)
     int n_errors, error;
 
     fd->n_substitution_checks = 0;  //** Flag that we've applied the param substitutions
+    fd->params_applied = 1;
 
-    n_errors = resolve_params(fd, fd->use_env);
+    n_errors = resolve_params(fd);
 
     for (g = tbx_inip_group_first(fd); g != NULL; g = tbx_inip_group_next(g)) {
         if (g->substitution_check) {
-            if ((str = substitute_params(fd, g->group, &error, 1, fd->use_env)) != NULL) {
+            if ((str = substitute_params(fd, g->group, &error, 1)) != NULL) {
                 tbx_free(g->group);
                 g->group = str;
             }
@@ -331,12 +369,12 @@ int tbx_inip_apply_params(tbx_inip_file_t  *fd)
         if (g->n_kv_substitution_check) {
             for (ele = tbx_inip_ele_first(g); ele != NULL; ele = tbx_inip_ele_next(ele)) {
                 if (ele->substitution_check) {
-                    if ((str = substitute_params(fd, ele->key, &error, 1, fd->use_env)) != NULL) {
+                    if ((str = substitute_params(fd, ele->key, &error, 1)) != NULL) {
                         tbx_free(ele->key);
                         ele->key = str;
                     }
                     n_errors += error;
-                    if ((str = substitute_params(fd, ele->value, &error, 1, fd->use_env)) != NULL) {
+                    if ((str = substitute_params(fd, ele->value, &error, 1)) != NULL) {
                         tbx_free(ele->value);
                         ele->value = str;
                     }
@@ -347,34 +385,60 @@ int tbx_inip_apply_params(tbx_inip_file_t  *fd)
     }
 
     fd->n_substitution_checks = 0;  //** No need to run this again
+    fd->param_errors = n_errors;
 
     return(n_errors);
 }
 
 //***********************************************************************
-// _jail_check - Check's if the path resides in the jail prefix and returns
-//     1 if it is 0 otherwise
+// _jail_set - Sets the jail prefix for includes.  The jail is used with
+//     any symlinks resolved since it's compared with resolved include paths.
+//     No jail means no includes are allowed and "/" allows everything.
 //***********************************************************************
 
-int _jail_check(const char *fname, const char *jail_prefix, int n_jail_len)
+static void _jail_set(bfile_t *bfd, const char *jail_prefix)
 {
-    char rpath[PATH_MAX];
+    bfd->jail_prefix = jail_prefix;
+    if ((jail_prefix) && (strlen(jail_prefix) > 1)) {
+        if (realpath(jail_prefix, bfd->jail_real) != NULL) bfd->jail_prefix = bfd->jail_real;
+    }
+    bfd->n_jail_len = (bfd->jail_prefix) ? strlen(bfd->jail_prefix) : 0;
+}
+
+//***********************************************************************
+// _jail_check - Checks if the opened file resides in the jail prefix and
+//     returns 1 if it does and 0 otherwise.  The path checked is the one
+//     the kernel has for the open file so changing a symlink after the open
+//     can't fool it.  Without /proc the file's name is used.
+//***********************************************************************
+
+static int _jail_check(FILE *fd, const char *fname, const char *jail_prefix, int n_jail_len)
+{
+    char rpath[PATH_MAX+1], fdpath[64];
     char *rp;
+    ssize_t n;
 
     if (n_jail_len == 0) return(0); //** No include files are allowed
     if (n_jail_len == 1) return(1); //** Everything matches a "/"
 
-    rp = realpath(fname, rpath);
+    snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", fileno(fd));
+    n = readlink(fdpath, rpath, PATH_MAX);
+    if ((n > 0) && (n < PATH_MAX)) {
+        rpath[n] = '\0';
+        rp = rpath;
+    } else if (access("/proc/self/fd", F_OK) != 0) {  //** No /proc so go by the name
+        rp = realpath(fname, rpath);
+    } else {
+        rp = NULL;
+    }
     if (!rp) return(0);  //** No valid path so kick out
 
     if (strncmp(rp, jail_prefix, n_jail_len) != 0) return(0); //** No match so kick out
 
-    //** Got a possible mathc if we made it here
+    //** Got a possible match if we made it here
     if (jail_prefix[n_jail_len-1] == '/') {  //** Jail has a terminating '/' so no need to check further
         return(1);
-    } else if (fname[n_jail_len-1] == '\0') {  //** End of fname
-        return(1);
-    } else if (fname[n_jail_len] == '/') { //** Make sure next character is a "/" otherwise it's a similarly spelled name
+    } else if ((rp[n_jail_len] == '\0') || (rp[n_jail_len] == '/')) { //** The jail itself or something under it and not a similarly spelled name
         return(1);
     }
 
@@ -382,12 +446,14 @@ int _jail_check(const char *fname, const char *jail_prefix, int n_jail_len)
 }
 
 //***********************************************************************
-// bfile_fopen - Opens the requested file scanning the include paths
-//     if the file doesn't exist in the CWD and is not an absolute path.
-//     IF the file cannot be found NULL is returned.
+// bfile_fopen - Opens the requested file.  An absolute path is opened as
+//     is.  A relative one is looked for in each include path in turn: the
+//     config file's directory when it was read from a file, then the CWD,
+//     then the %include_path directories in the order given.  The 1st one
+//     found in the jail is used.  If none is found NULL is returned.
 //***********************************************************************
 
-FILE *bfile_fopen(tbx_stack_t *include_paths, char *fname, const char *jail_prefix, int n_jail_len)
+static FILE *bfile_fopen(tbx_stack_t *include_paths, char *fname, const char *jail_prefix, int n_jail_len)
 {
     FILE *fd;
     char fullpath[BUFMAX];
@@ -396,7 +462,7 @@ FILE *bfile_fopen(tbx_stack_t *include_paths, char *fname, const char *jail_pref
     if (fname[0] == '/') { //** Absolute path so just try and open it
         fd = tbx_io_fopen(fname, "r");
         if (fd) { //** Check the path
-            if (_jail_check(fname, jail_prefix, n_jail_len)) return(fd);
+            if (_jail_check(fd, fname, jail_prefix, n_jail_len)) return(fd);
             tbx_io_fclose(fd);
             return(NULL);
         }
@@ -410,7 +476,7 @@ FILE *bfile_fopen(tbx_stack_t *include_paths, char *fname, const char *jail_pref
         fd = tbx_io_fopen(fullpath, "r");
         log_printf(15, "checking path=%s fname=%s fullpath=%s fd=%p\n", path, fname, fullpath, fd);
         if (fd != NULL) { //** Found a possible match so check if it's in the jail
-            if (_jail_check(fullpath, jail_prefix, n_jail_len)) return(fd);
+            if (_jail_check(fd, fullpath, jail_prefix, n_jail_len)) return(fd);
             tbx_io_fclose(fd);  //** Not in the jail so try another prefix
         }
 
@@ -421,121 +487,275 @@ FILE *bfile_fopen(tbx_stack_t *include_paths, char *fname, const char *jail_pref
 }
 
 //***********************************************************************
-// bfile_cleanup - Clean's up and closes all the open files on error
+// _dir_of - Cuts the file name off the path, leaving its directory.  A
+//     file in "/" leaves "/".
 //***********************************************************************
 
-void bfile_cleanup(tbx_stack_t *stack)
+static void _dir_of(char *path)
+{
+    char *c = rindex(path, '/');
+
+    if (c == path) {
+        c[1] = '\0';
+    } else if (c) {
+        c[0] = '\0';
+    }
+}
+
+//***********************************************************************
+// _entry_free - Closes the entry's file, unless it's stdin, and frees it
+//***********************************************************************
+
+static void _entry_free(bfile_entry_t *entry)
+{
+    if ((entry->fd) && (entry->fd != stdin)) tbx_io_fclose(entry->fd);
+    if (entry->name) tbx_free(entry->name);
+    tbx_free(entry);
+}
+
+//***********************************************************************
+// bfile_cleanup - Cleans up and closes all the open files on error
+//***********************************************************************
+
+static void bfile_cleanup(tbx_stack_t *stack)
 {
     bfile_entry_t *entry;
 
     if (!stack) return;
 
     while ((entry = (bfile_entry_t *)tbx_stack_pop(stack)) != NULL) {
-        if (entry->fd) tbx_io_fclose(entry->fd);
-        tbx_free(entry);
+        _entry_free(entry);
     }
 }
 
 //***********************************************************************
-//  _fetch_text - Fetches the next line of text.
+// _is_continued - Returns 1 if the n characters in s end in a '\' and a
+//     newline.  The '\' can't be escaped itself so it takes an odd number
+//     of them.
 //***********************************************************************
 
-char *_fetch_text(char *buf, int bsize, bfile_entry_t *entry)
+static int _is_continued(const char *s, int n)
 {
-    char *c = entry->text_pos;
     int i;
 
-    if (entry->text_pos == NULL) return(NULL);
-
-    for (i=0; i<bsize-1; i++) {
-        buf[i] = *c;
-        if (*c == 0) {
-           entry->text_pos = NULL;
-           return(buf);
-        } else if  (*c == '\n') {
-           buf[i+1] = 0;  //** Make sure to NULL terminate
-           c++;  //** Skip over the '\n'
-           entry->text_pos = c;  //** Update the position
-           return(buf);
-        }
-
-        c++;
-    }
-
-    return(NULL);
+    if ((n < 2) || (s[n-1] != '\n')) return(0);
+    for (i=n-2; (i>=0) && (s[i] == '\\'); i--) {}
+    return((((n-2) - i) % 2) == 1);
 }
 
 //***********************************************************************
-//  fgets_multiline - Same as fgets but supports line continuation
+//  _fetch_text - Fetches the next line of text.  A "\r\n" line ending is
+//     read as a "\n".  A line ending in a '\' is joined with the next line.
+//     Returns NULL at the end of the text.  If the line doesn't fit in the
+//     buffer *bad is set to LINE_TOO_LONG and NULL is returned.
 //***********************************************************************
 
-char *fgets_multiline(char *s, int size, FILE *stream)
+static char *_fetch_text(char *buf, int bsize, bfile_entry_t *entry, int *bad)
 {
-    char *c;
-    int n, left, k;
+    char *c = entry->text_pos;
+    int n;
 
-    left = size;
+    *bad = 0;
+    if (c == NULL) return(NULL);
+
+    n = 0;
+    while (1) {
+        if (*c == '\0') {  //** End of the text.  This also drops a continuation on the last line
+           buf[n] = '\0';
+           entry->text_pos = NULL;
+           return(buf);
+        } else if (n == bsize-1) {  //** No room left for the NULL terminator
+           *bad = LINE_TOO_LONG;
+           return(NULL);
+        }
+
+        buf[n] = *c;
+        n++;
+        c++;
+        if (buf[n-1] == '\n') {
+            if ((n >= 2) && (buf[n-2] == '\r')) {  //** A "\r\n" ending is a "\n"
+                buf[n-2] = '\n';
+                n--;
+            }
+            if (_is_continued(buf, n)) {  //** Continued so the next line replaces the '\' and newline
+                n -= 2;
+            } else {
+                buf[n] = '\0';  //** Make sure to NULL terminate
+                entry->text_pos = c;
+                return(buf);
+            }
+        }
+    }
+}
+
+//***********************************************************************
+//  fgets_multiline - Same as fgets but a "\r\n" line ending is read as a
+//     "\n" and a line ending in a '\' is joined with the next line like
+//     _fetch_text does.  Returns NULL at EOF.  If the line doesn't fit in
+//     the buffer *bad is set to LINE_TOO_LONG, or to LINE_READ_ERROR if
+//     reading fails, and NULL is returned.
+//***********************************************************************
+
+static char *fgets_multiline(char *s, int size, FILE *stream, int *bad)
+{
+    int n, c;
+
+    *bad = 0;
     n = 0;
 
     do {
         //** Get the next line
-        c = fgets(s + n, left, stream);
-        if (!c) return(c);  //** Ifnothing left kick out
-
-        //** See if it's a multiline
-        k = strlen(s + n);
-        if (k < 1) {
-            return(c);
-        } else if ((s[n+k-2] == '\\') && (s[n+k-1] == '\n')) {
-            n = n + k - 2;
-            left = size - n;
-        } else {
-            return(c);
+        if (fgets(s + n, size - n, stream) == NULL) {  //** Nothing left
+            if (ferror(stream)) {
+                *bad = LINE_READ_ERROR;
+                return(NULL);
+            }
+            if (n == 0) return(NULL);
+            s[n] = '\0';  //** The file ended after a continuation so drop the continuation
+            return(s);
         }
-    } while (left > 0);
+        n += strlen(s + n);
 
-    return(c);
+        if ((n == 0) || (s[n-1] != '\n')) {  //** No newline so it's the last line or it didn't fit
+            c = getc(stream);
+            if (c == EOF) {
+                if (!ferror(stream)) return(s);
+                *bad = LINE_READ_ERROR;
+                return(NULL);
+            }
+            ungetc(c, stream);
+            *bad = LINE_TOO_LONG;
+            return(NULL);
+        }
+
+        if ((n >= 2) && (s[n-2] == '\r')) {  //** A "\r\n" ending is a "\n"
+            s[n-2] = '\n';
+            s[n-1] = '\0';
+            n--;
+        }
+
+        if (!_is_continued(s, n)) return(s);  //** Not continued so we're done
+
+        n -= 2;  //** Continued so the next line replaces the '\' and newline
+    } while (1);
 }
 
 //***********************************************************************
-// _get_line - Reads a line of text from the file
+// _directive - Returns where the directive's argument starts if the line,
+//     after any blanks, is the directive followed by a blank or the end of
+//     the line, and NULL otherwise
 //***********************************************************************
 
-char * _get_line(bfile_t *bfd, int *err)
+static char *_directive(char *line, const char *name)
+{
+    int n = strlen(name);
+
+    while ((*line == ' ') || (*line == '\t')) line++;
+    if (strncmp(line, name, n) != 0) return(NULL);
+    if ((line[n] == ' ') || (line[n] == '\t') || (line[n] == '\n') || (line[n] == '\0')) return(line + n);
+    return(NULL);
+}
+
+//***********************************************************************
+// _unescape - Drops the '\' escapes from the string in place.  A '\' keeps
+//     the character after it, and a trailing one is dropped.
+//***********************************************************************
+
+static char *_unescape(char *str)
+{
+    char *r = str, *w = str;
+
+    while (*r) {
+        if (*r == '\\') {
+            r++;
+            if (*r == '\0') break;
+        }
+        *w++ = *r++;
+    }
+    *w = '\0';
+
+    return(str);
+}
+
+//***********************************************************************
+// _get_line - Reads a line of text from the file.  An %include or
+//     %include_path can have blanks before it and its argument is separated
+//     from it by blanks.  A blank or '#' in the argument is escaped with a
+//     '\', and the escapes are dropped before it's used.  Without a jail an include is an error and nothing
+//     is opened.  An include's lines come next, then the rest of the file.
+//***********************************************************************
+
+static char * _get_line(bfile_t *bfd, int *err)
 {
     bfile_entry_t *entry;
     char *comment;
-    char *fname, *last;
-    int fin;
+    char *fname, *last, *arg;
+    int fin, bad, read_errno;
 
-    *err = 0;
+    *err = bfd->error;
+    if (bfd->error != 0) return(NULL);  //** Already hit an error so stop reading
     if (bfd->curr == NULL) return(NULL);
 
     if (bfd->curr->used == 1) return(bfd->curr->buffer);
 
 again:
-    comment = (bfd->curr->text) ? _fetch_text(bfd->curr->buffer, BUFMAX, bfd->curr) : fgets_multiline(bfd->curr->buffer, BUFMAX, bfd->curr->fd);
+    comment = (bfd->curr->text) ? _fetch_text(bfd->curr->buffer, BUFMAX, bfd->curr, &bad) : fgets_multiline(bfd->curr->buffer, BUFMAX, bfd->curr->fd, &bad);
+    read_errno = errno;
     if (comment) { log_printf(15, "_get_line: fgets=%s\n", comment); }
 
-    if (comment == NULL) {  //** EOF or error
-        if (bfd->curr->fd) tbx_io_fclose(bfd->curr->fd);
-        tbx_free(bfd->curr);
+    if (bad) {
+        fname = (bfd->curr->name) ? bfd->curr->name : "the config";
+        if (bad == LINE_TOO_LONG) {
+            log_printf(0, "_get_line: ERROR: a line in %s is too long.  The limit is %d bytes including the newline\n", fname, BUFMAX-1);
+            fprintf(stderr, "_get_line: ERROR: a line in %s is too long.  The limit is %d bytes including the newline\n", fname, BUFMAX-1);
+        } else {
+            log_printf(0, "_get_line: ERROR: problem reading %s: %s\n", fname, strerror(read_errno));
+            fprintf(stderr, "_get_line: ERROR: problem reading %s: %s\n", fname, strerror(read_errno));
+        }
+        *err = -1;
+        bfd->error = -1;
+        return(NULL);
+    }
+
+    if (comment == NULL) {  //** EOF
+        _entry_free(bfd->curr);
 
         bfd->curr = (bfile_entry_t *) tbx_stack_pop(bfd->stack);
-        if (bfd->curr == NULL) {
-            return(NULL);   //** EOF or Error
-        } else {
-            return(_get_line(bfd, err));
-        }
+        if (bfd->curr == NULL) return(NULL);   //** EOF
+        goto again;  //** Back to the file that included it
     }
 
     //** Remove any comments
     comment = tbx_stk_escape_strchr('\\', bfd->curr->buffer, '#');
     if (comment != NULL) comment[0] = '\0';
 
-    if (strncmp(bfd->curr->buffer, "%include ", 9) == 0) { //** In include so open and recurse
-        fname = tbx_stk_escape_string_token(&(bfd->curr->buffer[8]), " \n", '\\', 1, &last, &fin);
+    if ((arg = _directive(bfd->curr->buffer, "%include")) != NULL) { //** In include so open it and read from it
+        fname = _unescape(tbx_stk_escape_string_token(arg, NAME_DELIMS, '\\', 1, &last, &fin));
         log_printf(10, "_get_line: Opening include file %s\n", fname);
+
+        if (fname[0] == '\0') {  //** No file name
+            log_printf(-1, "_get_line: ERROR: %%include without a file name in %s\n", (bfd->curr->name) ? bfd->curr->name : "the config");
+            fprintf(stderr, "_get_line: ERROR: %%include without a file name in %s\n", (bfd->curr->name) ? bfd->curr->name : "the config");
+            *err = -1;
+            bfd->error = -1;
+            return(NULL);
+        }
+
+        if (bfd->n_jail_len == 0) {  //** No jail so no includes.  The file isn't opened since that could block
+            log_printf(-1, "_get_line: ERROR: includes aren't allowed here: %s\n", fname);
+            fprintf(stderr, "_get_line: ERROR: includes aren't allowed here: %s\n", fname);
+            *err = -1;
+            bfd->error = -1;
+            return(NULL);
+        }
+
+        if (tbx_stack_count(bfd->stack) >= MAX_INCLUDE_DEPTH) {  //** Too deep so probably an include loop
+            log_printf(-1, "_get_line: ERROR: includes are nested more than %d deep at %s.  Is there an include loop?\n", MAX_INCLUDE_DEPTH, fname);
+            fprintf(stderr, "_get_line: ERROR: includes are nested more than %d deep at %s.  Is there an include loop?\n", MAX_INCLUDE_DEPTH, fname);
+            *err = -1;
+            bfd->error = -1;
+            return(NULL);
+        }
 
         tbx_type_malloc(entry, bfile_entry_t, 1);
         entry->fd = bfile_fopen(bfd->include_paths, fname, bfd->jail_prefix, bfd->n_jail_len);
@@ -547,14 +767,22 @@ again:
             bfd->error = -1;
             return(NULL);
         }
+        entry->name = tbx_stk_strdup(fname);
         entry->used = 0;
         tbx_stack_push(bfd->stack, (void *)bfd->curr);
         bfd->curr = entry;
 
-        return(_get_line(bfd, err));
-    } else if (strncmp(bfd->curr->buffer, "%include_path ", 14) == 0) { //** Add an include path to the search list
-        fname = tbx_stk_escape_string_token(&(bfd->curr->buffer[13]), " \n", '\\', 1, &last, &fin);
+        goto again;  //** Read from the include
+    } else if ((arg = _directive(bfd->curr->buffer, "%include_path")) != NULL) { //** Add an include path to the search list
+        fname = _unescape(tbx_stk_escape_string_token(arg, NAME_DELIMS, '\\', 1, &last, &fin));
         log_printf(10, "_get_line: Adding include path %s\n", fname);
+        if (fname[0] == '\0') {  //** No path
+            log_printf(-1, "_get_line: ERROR: %%include_path without a path in %s\n", (bfd->curr->name) ? bfd->curr->name : "the config");
+            fprintf(stderr, "_get_line: ERROR: %%include_path without a path in %s\n", (bfd->curr->name) ? bfd->curr->name : "the config");
+            *err = -1;
+            bfd->error = -1;
+            return(NULL);
+        }
         tbx_stack_move_to_bottom(bfd->include_paths);
         tbx_stack_insert_below(bfd->include_paths, tbx_stk_strdup(fname));
         goto again;  //** Loop back and get another line
@@ -567,9 +795,23 @@ again:
 
 
 //***********************************************************************
-// new_ele -Makes a new Key/value element
+// _group_start - Returns where the section heading starts if the line is
+//     one and NULL otherwise.  A heading's first non-blank character is a
+//     '['.  Anywhere else a '[' is just part of the text.
 //***********************************************************************
-tbx_inip_element_t *new_ele(char *key, char *val)
+
+static char *_group_start(char *text)
+{
+    char *c = text;
+
+    while ((*c == ' ') || (*c == '\t')) c++;
+    return((*c == '[') ? c : NULL);
+}
+
+//***********************************************************************
+// new_ele - Makes a new Key/value element
+//***********************************************************************
+static tbx_inip_element_t *new_ele(char *key, char *val)
 {
     tbx_inip_element_t *ele;
 
@@ -577,23 +819,28 @@ tbx_inip_element_t *new_ele(char *key, char *val)
     ele->substitution_check = (index(key, VAR_DECLARE) == NULL) ? 0 : 1;
     ele->substitution_check += (index(val, VAR_DECLARE) == NULL) ? 0 : 1;
     ele->key = key;
-    ele->value = val;;
+    ele->value = val;
     ele->next = NULL;
     return(ele);
 }
 
 //***********************************************************************
-//  _parse_ele - Parses the element
+//  _parse_ele - Parses the next key and value in the section and returns
+//     NULL at the next section or the end.  The key and value are separated
+//     by an '=' or blanks, which are spaces and tabs, and blanks around them
+//     are dropped.  A key followed by an '=' is kept even with
+//     nothing after it, as an empty value.  A key by itself is dropped, no
+//     matter what follows it on the line.
 //***********************************************************************
 
-tbx_inip_element_t *_parse_ele(bfile_t *bfd)
+static tbx_inip_element_t *_parse_ele(bfile_t *bfd)
 {
-    char *text, *key, *val, *last, *isgroup;
+    char *text, *key, *val, *last, *isgroup, *eq;
     int fin, err;
     tbx_inip_element_t *ele;
 
     while ((text = _get_line(bfd, &err)) != NULL) {
-        isgroup = tbx_stk_escape_strchr('\\', text, '[');  //** Start of a new group
+        isgroup = _group_start(text);  //** Start of a new group
         if (isgroup != NULL) {
             log_printf(15, "_parse_ele: New group! text=%s\n", text);
             return(NULL);
@@ -601,15 +848,17 @@ tbx_inip_element_t *_parse_ele(bfile_t *bfd)
 
         bfd->curr->used = 0;
 
-        key = tbx_stk_escape_string_token(text, " =\r\n", '\\', 1, &last, &fin);
+        eq = tbx_stk_escape_strchr('\\', text, '=');  //** The 1st '=' if any.  Taking the key doesn't move it
+        key = tbx_stk_escape_string_token(text, KV_DELIMS, '\\', 1, &last, &fin);
         log_printf(15, "_parse_ele: key=!%s!\n", key);
-        if (fin == 0) {
-            val = tbx_stk_escape_string_token_to_end(NULL, " =\r\n", '\\', 1, &last, &fin);
+        if (key[0] == '\0') continue;  //** Blank line
 
-            ele = new_ele(tbx_stk_strdup(key), (val ? tbx_stk_strdup(val) : NULL));
-            log_printf(15, "_parse_ele: key=%s value=%s\n", ele->key, ele->value);
-            return(ele);
-        }
+        val = (fin == 0) ? tbx_stk_escape_string_token_to_end(NULL, KV_DELIMS, '\\', 1, &last, &fin) : "";
+        if ((val[0] == '\0') && ((eq == NULL) || (eq < key))) continue;  //** No value and no '=' after the key
+
+        ele = new_ele(tbx_stk_strdup(key), tbx_stk_strdup(val));
+        log_printf(15, "_parse_ele: key=%s value=%s\n", ele->key, ele->value);
+        return(ele);
     }
 
     if (text) log_printf(15, "_parse_ele: END text=%s\n", text);
@@ -622,7 +871,7 @@ tbx_inip_element_t *_parse_ele(bfile_t *bfd)
 //  _parse_group - Parses the group
 //***********************************************************************
 
-void _parse_group(bfile_t *bfd, tbx_inip_group_t *group)
+static void _parse_group(bfile_t *bfd, tbx_inip_group_t *group)
 {
     tbx_inip_element_t *ele, *prev;
 
@@ -645,7 +894,7 @@ void _parse_group(bfile_t *bfd, tbx_inip_group_t *group)
 // new_group
 //***********************************************************************
 
-tbx_inip_group_t *new_group(char *name)
+static tbx_inip_group_t *new_group(char *name)
 {
     tbx_inip_group_t *g;
 
@@ -659,10 +908,27 @@ tbx_inip_group_t *new_group(char *name)
 }
 
 //***********************************************************************
-//  _next_group - Retreives the next group from the input file
+// _trim_blanks - Drops the spaces and tabs at both ends of the string
 //***********************************************************************
 
-tbx_inip_group_t *_next_group(bfile_t *bfd)
+static char *_trim_blanks(char *str)
+{
+    char *end;
+
+    while ((*str == ' ') || (*str == '\t')) str++;
+    end = str + strlen(str);
+    while ((end > str) && ((end[-1] == ' ') || (end[-1] == '\t'))) end--;
+    *end = '\0';
+
+    return(str);
+}
+
+//***********************************************************************
+//  _next_group - Retrieves the next group from the input file.  Blanks
+//     around the section name are dropped.
+//***********************************************************************
+
+static tbx_inip_group_t *_next_group(bfile_t *bfd)
 {
     char *text, *start, *end;
     tbx_inip_group_t *g;
@@ -671,11 +937,10 @@ tbx_inip_group_t *_next_group(bfile_t *bfd)
     while ((text = _get_line(bfd, &err)) != NULL) {
         bfd->curr->used = 0;
 
-        start = tbx_stk_escape_strchr('\\', text, '[');
+        start = _group_start(text);
         if (start != NULL) {   //** Got a match!
-            end = tbx_stk_escape_strchr('\\', text, ']');
+            end = tbx_stk_escape_strchr('\\', start, ']');
             if (end == NULL) {
-                printf("_next_group: ERROR: missing ] for group heading.  Parsing line: %s\n", text);
                 fprintf(stderr, "_next_group: ERROR: missing ] for group heading.  Parsing line: %s\n", text);
                 log_printf(0, "_next_group: ERROR: missing ] for group heading.  Parsing line: %s\n", text);
                 bfd->error = 1;
@@ -685,7 +950,7 @@ tbx_inip_group_t *_next_group(bfile_t *bfd)
             end[0] = '\0';  //** Terminate the ending point
             start++;  //** Move the starting point to the next character
 
-            text = tbx_stk_string_trim(start); //** Trim the whitespace
+            text = _trim_blanks(start); //** Trim the whitespace
             g = new_group(tbx_stk_strdup(text));
             log_printf(15, "_next_group: group=%s\n", g->group);
             _parse_group(bfd, g);
@@ -697,10 +962,10 @@ tbx_inip_group_t *_next_group(bfile_t *bfd)
 }
 
 //***********************************************************************
-//  _free_element - Frees an individual key/valure pair
+//  _free_element - Frees an individual key/value pair
 //***********************************************************************
 
-void _free_element(tbx_inip_element_t *ele)
+static void _free_element(tbx_inip_element_t *ele)
 {
     tbx_free(ele->key);
     tbx_free(ele->value);
@@ -711,7 +976,7 @@ void _free_element(tbx_inip_element_t *ele)
 //  _free_list - Frees memory associated with the list
 //***********************************************************************
 
-void _free_list(tbx_inip_element_t *ele)
+static void _free_list(tbx_inip_element_t *ele)
 {
     tbx_inip_element_t *next;
 
@@ -729,7 +994,7 @@ void _free_list(tbx_inip_element_t *ele)
 //  _free_group - Frees the memory associated with a group structure
 //***********************************************************************
 
-void _free_group(tbx_inip_group_t *group)
+static void _free_group(tbx_inip_group_t *group)
 {
     log_printf(15, "_free_group: group=%s\n", group->group);
     _free_list(group->list);
@@ -738,7 +1003,7 @@ void _free_group(tbx_inip_group_t *group)
 }
 
 //***********************************************************************
-// inip_destroy - Destroys an inip structure
+// tbx_inip_destroy - Destroys an inip structure
 //***********************************************************************
 
 void tbx_inip_destroy(tbx_inip_file_t *inip)
@@ -748,10 +1013,7 @@ void tbx_inip_destroy(tbx_inip_file_t *inip)
     if (inip == NULL) return;
 
     //** See if we are the last reference before closing
-    if (tbx_atomic_get(inip->ref_count) > 1) {
-        tbx_atomic_dec(inip->ref_count);
-        return;
-    }
+    if (tbx_atomic_dec(inip->ref_count) > 0) return;
 
     group = inip->tree;
     while (group != NULL) {
@@ -772,7 +1034,7 @@ void tbx_inip_destroy(tbx_inip_file_t *inip)
 //       matching element
 //***********************************************************************
 
-tbx_inip_element_t *_find_key(tbx_inip_group_t *group, const char *name)
+static tbx_inip_element_t *_find_key(tbx_inip_group_t *group, const char *name)
 {
     tbx_inip_element_t *ele, *found;
 
@@ -787,7 +1049,7 @@ tbx_inip_element_t *_find_key(tbx_inip_group_t *group, const char *name)
 }
 
 //***********************************************************************
-//  inip_find_key - Scans the group for the given key and returns the value
+//  tbx_inip_find_key - Scans the group for the given key and returns the value
 //***********************************************************************
 
 char *tbx_inip_find_key(tbx_inip_group_t *group, const char *name)
@@ -802,7 +1064,7 @@ char *tbx_inip_find_key(tbx_inip_group_t *group, const char *name)
 
 
 //***********************************************************************
-//  inip_find_group - Scans the tree for the given group and returns
+//  tbx_inip_group_find - Scans the tree for the given group and returns
 //      the last one encountered
 //***********************************************************************
 
@@ -823,7 +1085,7 @@ tbx_inip_group_t *tbx_inip_group_find(tbx_inip_file_t *inip, const char *name)
 //       combination
 //***********************************************************************
 
-tbx_inip_element_t *_find_group_key(tbx_inip_file_t *inip, const char *group_name, const char *key)
+static tbx_inip_element_t *_find_group_key(tbx_inip_file_t *inip, const char *group_name, const char *key)
 {
     log_printf(15, "_find_group_key: Looking for group=%s key=%s!\n", group_name, key);
 
@@ -845,7 +1107,7 @@ tbx_inip_element_t *_find_group_key(tbx_inip_file_t *inip, const char *group_nam
 }
 
 //***********************************************************************
-// inip_get_* - Routines for getting group/key values
+// tbx_inip_get_* - Routines for getting group/key values
 //***********************************************************************
 
 int64_t tbx_inip_get_integer(tbx_inip_file_t *inip, const char *group, const char *key, int64_t def)
@@ -854,16 +1116,6 @@ int64_t tbx_inip_get_integer(tbx_inip_file_t *inip, const char *group, const cha
     if (ele == NULL) return(def);
 
     return(tbx_stk_string_get_integer(ele->value));
-}
-
-uint64_t inip_get_unsigned_integer(tbx_inip_file_t *inip, const char *group, const char *key, uint64_t def)
-{
-    tbx_inip_element_t *ele = _find_group_key(inip, group, key);
-    if (ele == NULL) return(def);
-
-    uint64_t n;
-    sscanf(ele->value, LU, &n);
-    return(n);
 }
 
 //***********************************************************************
@@ -895,11 +1147,12 @@ char *tbx_inip_get_string_full(tbx_inip_file_t *inip, const char *group, const c
     char *value = def;
     char *ret;
 
+    if (error) *error = 0;
     tbx_inip_element_t *ele = _find_group_key(inip, group, key);
     if (ele != NULL) {
         value = ele->value;
     } else if (def != NULL) {
-        sub = substitute_params(inip, def, error, (error) ? 0 : 1, inip->use_env);
+        sub = substitute_params(inip, def, error, (error) ? 0 : 1);
         value = (sub) ? sub : def;
     }
 
@@ -920,10 +1173,11 @@ char *tbx_inip_get_string(tbx_inip_file_t *inip, const char *group, const char *
 //    fd - File descriptor containing data to parse
 //    text - Parse the data contained in the character array
 //
-//    NOTE:  Either fd or text showld be non-NULL but not both.
+//    NOTE:  Either fd or text should be non-NULL but not both.  With
+//    neither NULL is returned.
 //***********************************************************************
 
-tbx_inip_file_t *inip_load(FILE *fd, const char *text, const char *prefix, const char *hints_string, int resolve_params, const char *jail_prefix)
+static tbx_inip_file_t *inip_load(FILE *fd, const char *text, const char *prefix, const char *hints_string, int resolve_params, const char *jail_prefix)
 {
     tbx_inip_file_t *inip;
     tbx_inip_group_t *group, *prev;
@@ -933,6 +1187,8 @@ tbx_inip_file_t *inip_load(FILE *fd, const char *text, const char *prefix, const
     char *hstr = NULL;
     int argc;
     char **argv = NULL;
+
+    if ((fd == NULL) && (text == NULL)) return(NULL);  //** Nothing to parse
 
     tbx_type_malloc_clear(entry, bfile_entry_t, 1);
     entry->fd = fd;
@@ -954,12 +1210,11 @@ tbx_inip_file_t *inip_load(FILE *fd, const char *text, const char *prefix, const
     entry->used = 0;
     bfd.error = 0;
     bfd.curr = entry;
-    bfd.jail_prefix = jail_prefix;
-    bfd.n_jail_len = (jail_prefix) ? strlen(jail_prefix) : 0;
+    _jail_set(&bfd, jail_prefix);
     bfd.stack = tbx_stack_new();
     bfd.include_paths = tbx_stack_new();
-    tbx_stack_push(bfd.include_paths, tbx_stk_strdup("."));  //** By default always look in the CWD 1st
-    if (prefix) tbx_stack_push(bfd.include_paths, tbx_stk_strdup(prefix));  //** By default always look in the CWD 1st
+    tbx_stack_push(bfd.include_paths, tbx_stk_strdup("."));  //** Includes are looked for in the CWD
+    if (prefix) tbx_stack_push(bfd.include_paths, tbx_stk_strdup(prefix));  //** but 1st in the config's directory
 
     tbx_type_malloc_clear(inip, tbx_inip_file_t, 1);
 
@@ -968,7 +1223,6 @@ tbx_inip_file_t *inip_load(FILE *fd, const char *text, const char *prefix, const
     inip->n_groups = 0;
     if (text) inip->string = (char *)text;
     tbx_atomic_set(inip->ref_count, 1);
-    inip->use_env = resolve_params;
 
     prev = NULL;
     while (group != NULL) {
@@ -994,6 +1248,7 @@ tbx_inip_file_t *inip_load(FILE *fd, const char *text, const char *prefix, const
     tbx_stack_free(bfd.include_paths, 1);
 
     if (inip && resolve_params) {
+        inip->params_applied = 1;  //** Even with nothing to substitute so merges are resolved right away
         if (inip->n_substitution_checks) {
             if (tbx_inip_apply_params(inip) != 0) {  //** Apply the parameters
                 tbx_inip_destroy(inip);   //** Got an undefined substition error
@@ -1002,8 +1257,17 @@ tbx_inip_file_t *inip_load(FILE *fd, const char *text, const char *prefix, const
         }
     }
 
-    if (inip && hints_string) {
-        tbx_inip_hint_list_apply(inip, hints);  //** Apply the hints
+    if (hints) {
+        if (inip) {
+            tbx_inip_hint_list_apply(inip, hints);  //** Apply the hints after the parameters so they see the final section names
+            if (resolve_params) {  //** and then substitute the parameters in what they added.  A merge may have done it already
+                if (inip->n_substitution_checks) tbx_inip_apply_params(inip);
+                if (inip->param_errors != 0) {
+                    tbx_inip_destroy(inip);
+                    inip = NULL;
+                }
+            }
+        }
         tbx_inip_hint_list_destroy(hints);     //** and cleanup
     }
 
@@ -1020,7 +1284,6 @@ tbx_inip_file_t *tbx_inip_file_read_jail(const char *fname, int resolve_params, 
     FILE *fd;
     char *prefix;
     char rpath[PATH_MAX];
-    int i;
 
     log_printf(15, "Parsing file %s\n", fname);
     if(!strcmp(fname, "-")) {
@@ -1034,14 +1297,7 @@ tbx_inip_file_t *tbx_inip_file_read_jail(const char *fname, int resolve_params, 
     }
 
     prefix = realpath(fname, rpath);
-    if (prefix != NULL) {
-        for (i=strlen(prefix); i>0; i--) {
-            if (prefix[i] == '/') {
-                prefix[i] = '\0';
-                break;
-            }
-        }
-    }
+    if (prefix != NULL) _dir_of(prefix);  //** Includes are also looked for in the config's directory
 
     tbx_inip_file_t *ret = inip_load(fd, NULL, prefix, NULL, resolve_params, jail_prefix);
 
@@ -1067,7 +1323,7 @@ tbx_inip_file_t *tbx_inip_string_read(const char *text, int resolve_params)
 }
 
 //***********************************************************************
-//  tbx_inip_string_read_with_hint_string - Loads a string and parses it into a INI structure
+//  tbx_inip_string_read_with_hints_string - Loads a string and parses it into a INI structure
 //     and applies supplied hints string
 //***********************************************************************
 
@@ -1078,7 +1334,8 @@ tbx_inip_file_t *tbx_inip_string_read_with_hints_string(const char *text, const 
 
 //***********************************************************************
 //  tbx_inip_string_read_jail - Loads a string and parses it into a INI structure
-//     using the jail prefix to limit include scope
+//     using the jail prefix to limit include scope.  With a NULL jail any
+//     include fails the load, so it's for text from someone else.
 //***********************************************************************
 tbx_inip_file_t *tbx_inip_string_read_jail(const char *text, int resolve_params, const char *jail_prefix)
 {
@@ -1087,15 +1344,22 @@ tbx_inip_file_t *tbx_inip_string_read_jail(const char *text, int resolve_params,
 
 //***********************************************************************
 // inip_convert2string_jail - Loads the file and resolves all dependencies
-//     and converts it to a string isolated to the jail prefix for include files
+//     and converts it to a string isolated to the jail prefix for include files.
+//     With neither a file nor text it's an error.
 //***********************************************************************
 
-int inip_convert2string_jail(FILE *fd_in, const char *text_in, char **text_out, int *nbytes, const char *prefix, const char *jail_prefix)
+static int inip_convert2string_jail(FILE *fd_in, const char *text_in, char **text_out, int *nbytes, const char *prefix, const char *jail_prefix)
 {
     bfile_t bfd;
     bfile_entry_t *entry;
     char *text, *line;
     int n_total, n_max, n, err;
+
+    if ((fd_in == NULL) && (text_in == NULL)) {  //** Nothing to convert
+        *text_out = NULL;
+        *nbytes = 0;
+        return(-1);
+    }
 
     tbx_type_malloc_clear(entry, bfile_entry_t, 1);
     entry->fd = fd_in;
@@ -1106,13 +1370,12 @@ int inip_convert2string_jail(FILE *fd_in, const char *text_in, char **text_out, 
 
     entry->used = 0;
     bfd.curr = entry;
-    bfd.jail_prefix = jail_prefix;
-    bfd.n_jail_len = (jail_prefix) ? strlen(jail_prefix) : 0;
+    _jail_set(&bfd, jail_prefix);
     bfd.stack = tbx_stack_new();
     bfd.error = 0;
     bfd.include_paths = tbx_stack_new();
-    tbx_stack_push(bfd.include_paths, tbx_stk_strdup("."));  //** By default always look in the CWD 1st
-    if (prefix) tbx_stack_push(bfd.include_paths, tbx_stk_strdup(prefix));  //** By default always look in the CWD 1st
+    tbx_stack_push(bfd.include_paths, tbx_stk_strdup("."));  //** Includes are looked for in the CWD
+    if (prefix) tbx_stack_push(bfd.include_paths, tbx_stk_strdup(prefix));  //** but 1st in the config's directory
 
 
     n_max = 10*1024;
@@ -1121,8 +1384,8 @@ int inip_convert2string_jail(FILE *fd_in, const char *text_in, char **text_out, 
     while ((line = _get_line(&bfd, &err)) != NULL) {
         bfd.curr->used = 0;
         n = strlen(line);
-        if ((n_total+n+1) > n_max) {
-            n_max = 1.5*n_max;
+        if ((n_total+n+1) > n_max) {  //** Make room for the line and a newline
+            while ((n_total+n+1) > n_max) n_max = 1.5*n_max;
             tbx_type_realloc(text, char, n_max);
         }
 
@@ -1158,8 +1421,8 @@ int inip_convert2string_jail(FILE *fd_in, const char *text_in, char **text_out, 
 }
 
 //***********************************************************************
-//  inip_file2string_jail - Loads a INI file resolving dependencies and
-//     converts it ot a string using a jail prefix for includes
+//  tbx_inip_file2string_jail - Loads a INI file resolving dependencies and
+//     converts it to a string using a jail prefix for includes
 //***********************************************************************
 
 int tbx_inip_file2string_jail(const char *fname, char **text_out, int *nbytes, const char *jail_prefix)
@@ -1183,14 +1446,7 @@ int tbx_inip_file2string_jail(const char *fname, char **text_out, int *nbytes, c
     }
 
     prefix = realpath(fname, rpath);
-    if (prefix != NULL) {
-        for (i=strlen(prefix); i>0; i--) {
-            if (prefix[i] == '/') {
-                prefix[i] = '\0';
-                break;
-            }
-        }
-    }
+    if (prefix != NULL) _dir_of(prefix);  //** Includes are also looked for in the config's directory
 
     i = inip_convert2string_jail(fd, NULL, text_out, nbytes, prefix, jail_prefix);
 
@@ -1198,8 +1454,8 @@ int tbx_inip_file2string_jail(const char *fname, char **text_out, int *nbytes, c
 }
 
 //***********************************************************************
-//  inip_file2string_jail - Loads a INI file resolving dependencies and
-//     converts it ot a string.
+//  tbx_inip_file2string - Loads a INI file resolving dependencies and
+//     converts it to a string.
 //***********************************************************************
 
 int tbx_inip_file2string(const char *fname, char **text_out, int *nbytes)
@@ -1208,8 +1464,8 @@ int tbx_inip_file2string(const char *fname, char **text_out, int *nbytes)
 }
 
 //***********************************************************************
-//  inip_text2string_jail - Loads a INI file resolving dependencies and
-//     converts it ot a string localizing include scope to the jail prefix
+//  tbx_inip_text2string_jail - Resolves the dependencies in INI text and
+//     converts it to a string localizing include scope to the jail prefix
 //***********************************************************************
 
 int tbx_inip_text2string_jail(const char *text, char **text_out, int *nbytes, const char *jail_prefix)
@@ -1218,8 +1474,8 @@ int tbx_inip_text2string_jail(const char *text, char **text_out, int *nbytes, co
 }
 
 //***********************************************************************
-//  inip_text2string - Loads a INI file resolving dependencies and
-//     converts it ot a string.
+//  tbx_inip_text2string - Resolves the dependencies in INI text and
+//     converts it to a string.
 //***********************************************************************
 
 int tbx_inip_text2string(const char *text, char **text_out, int *nbytes)
@@ -1309,61 +1565,77 @@ void tbx_inip_hint_list_destroy(tbx_stack_t *list)
 }
 
 //***********************************************************************
-// tbx_inip_hint_parse - Parses a hint string and creates a new hint
-//    Format: section:rank/key:rank=value
-//            section:rank
+// tbx_inip_hint_parse - Parses a hint string and creates a new hint.
+//    Returns NULL if the hint is malformed.
+//    Format: section[:rank]/key[:rank]=value
+//            section[:rank]/key[:rank]   (Only for removing a key)
+//            section[:rank]
+//    The value is everything after the first '=' and can be empty.  For a
+//    merge the whole text is the file name.
 //***********************************************************************
 
-tbx_inip_hint_t *tbx_inip_hint_parse(int op, char *text)
+static tbx_inip_hint_t *tbx_inip_hint_parse(int op, char *text)
 {
     tbx_inip_hint_t *h;
-    char *base, *section, *key, *value, *bstate, *bs2, *tmp, *s;
+    char *base, *section, *key, *value, *c;
     int srank, krank;
 
     base = tbx_stk_strdup(text);
 
-    h = 0;
-    bstate = bs2 = NULL;  //** Compiler thinks this may be used uninitialized
-    section = key = value = NULL;
+    h = NULL;
+    key = value = NULL;
     srank = krank = 0;
-    if (index(text, '/') == NULL) {  //** section:rank
-        section = strtok_r(base, ":", &bstate);
-        if (!section) {
-            log_printf(-1, "(1)ERROR parsing INI hint: %s\n", text);
-            goto error;
-        }
-        tmp = strtok_r(NULL, ":", &bstate);
-        srank = (tmp) ? atol(tmp) : 0;
-    } else {
-        s = strtok_r(base, "/", &bstate);
-        if (index(s, ':') != NULL) {
-            section = strtok_r(s, ":", &bs2);
-            tmp = strtok_r(NULL, "/", &bs2);
-            srank = (tmp) ? atol(tmp) : 0;
-        } else {
-            section = s;
-        }
 
-        if (!section) {
-            log_printf(-1, "(2)ERROR parsing INI hint: %s\n", text);
-            goto error;
+    //** A merge is just the file name
+    if (op == TBX_INIP_HINT_MERGE) {
+        if (base[0] == '\0') {
+            log_printf(-1, "ERROR parsing INI hint. Missing the file name: %s\n", text);
+            goto done;
         }
+        h = tbx_inip_hint_new(op, base, 0, NULL, 0, NULL);
+        goto done;
+    }
 
-        //** Now process the key:rank=value
-        s = strtok_r(NULL, "=", &bstate);
-        if (index(s, ':') != NULL) {
-            key = strtok_r(s, ":", &bs2);
-            tmp = strtok_r(NULL, "=", &bs2);
-            krank = (tmp) ? atol(tmp) : 0;
-            value = strtok_r(NULL, "=", &bstate);
-        } else {
-            key = s;
-            value = strtok_r(NULL, "=", &bstate);
+    //** Split off the key:rank=value if any
+    c = index(base, '/');
+    if (c) {
+        c[0] = '\0';
+        key = c + 1;
+        c = index(key, '=');
+        if (c) {
+            c[0] = '\0';
+            value = c + 1;
+        }
+        c = index(key, ':');
+        if (c) {
+            c[0] = '\0';
+            krank = atol(c + 1);
         }
     }
 
+    //** And the section:rank
+    section = base;
+    c = index(section, ':');
+    if (c) {
+        c[0] = '\0';
+        srank = atol(c + 1);
+    }
+
+    if (section[0] == '\0') {
+        log_printf(-1, "ERROR parsing INI hint. Missing the section: %s\n", text);
+        goto done;
+    }
+    if ((key) && (key[0] == '\0')) {
+        log_printf(-1, "ERROR parsing INI hint. Missing the key: %s\n", text);
+        goto done;
+    }
+    if ((key) && (!value) && ((op == TBX_INIP_HINT_ADD) || (op == TBX_INIP_HINT_REPLACE) || (op == TBX_INIP_HINT_DEFAULT))) {
+        log_printf(-1, "ERROR parsing INI hint. Missing the =value: %s\n", text);
+        goto done;
+    }
+
     h = tbx_inip_hint_new(op, section, srank, key, krank, value);
-error:
+done:
     tbx_free(base);
     return(h);
 }
@@ -1389,8 +1661,12 @@ void tbx_inip_hint_options_parse(tbx_stack_t *list, char **argv, int *argc)
                     fprintf(stderr, "Missing the value for option %s!  Ignoring it\n", argv[i]);
                 } else {
                     h = tbx_inip_hint_parse(op, argv[i+1]);
-                    tbx_stack_move_to_bottom(list);
-                    tbx_stack_insert_below(list, h);
+                    if (h) {
+                        tbx_stack_move_to_bottom(list);
+                        tbx_stack_insert_below(list, h);
+                    } else {
+                        fprintf(stderr, "Can't parse the value for option %s %s!  Ignoring it\n", argv[i], argv[i+1]);
+                    }
                 }
                 hit = 1;
                 break;
@@ -1412,10 +1688,15 @@ void tbx_inip_hint_options_parse(tbx_stack_t *list, char **argv, int *argc)
 
 
 //***********************************************************************
-// hint_add - Applies the add hint
+// hint_add - Applies the add hint.  A section or key with rank N is added
+//    before the current Nth match, or after the last match if there are
+//    only N-1.  Rank 0 adds it before the first match and rank -1 after the
+//    last one.  With no matches at all rank 0, 1 or -1 adds it at the end.
+//    Adding a key creates a missing section only for section rank 0 or -1.
+//    Anything added with parameters is flagged for tbx_inip_apply_params().
 //***********************************************************************
 
-int hint_add(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
+static int hint_add(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
 {
     int n, gr_match, kr_match;
     tbx_inip_group_t *g, *group, *pg, *gprev;
@@ -1439,20 +1720,24 @@ int hint_add(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
         pg = g;
     }
 
-    if (h->section_rank == -1) {
-        gr_match = 1;
-    }
-    if (h->key == NULL) {
-        if (((h->section_rank-1) == n) || (h->section_rank == -1)) {
-             gr_match = 1;
-             gprev = group;
-             group = group->next;
+    if (n == 0) {  //** No matching section so it goes at the end
+        if ((h->section_rank == 0) || (h->section_rank == -1) || ((h->key == NULL) && (h->section_rank == 1))) {
+            gr_match = 1;
+            group = NULL;
+            gprev = pg;
         }
-    }
-    if ((gr_match == 0) && (h->section_rank == 0)) {  //** No match is Ok if an ADD operation
-        gr_match = 1;
-        group = NULL;
-        gprev = pg;
+    } else if (gr_match == 0) {   //** Have matches but not the requested rank
+        if (h->section_rank == -1) {
+            gr_match = 1;
+            if (h->key == NULL) { //** Adding a section so it goes after the last match
+                gprev = group;
+                group = group->next;
+            }
+        } else if ((h->key == NULL) && ((h->section_rank-1) == n)) {  //** Adding the next section after the last match
+            gr_match = 1;
+            gprev = group;
+            group = group->next;
+        }
     }
 
     if (gr_match == 0) return(1);  //** No match so kick out
@@ -1474,11 +1759,11 @@ int hint_add(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
             pk = k;
         }
         if (kr_match == 0) {
-            if (h->key_rank == 0) {  //** No match is Ok if an ADD operation
+            if ((n == 0) && ((h->key_rank == 0) || (h->key_rank == 1) || (h->key_rank == -1))) {  //** No matching key so it goes at the end
                 kr_match = 1;
                 key = NULL;
                 kprev = pk;
-            } else if (((h->key_rank-1) == n) || (h->key_rank == -1)) {
+            } else if ((n > 0) && (((h->key_rank-1) == n) || (h->key_rank == -1))) {  //** Goes after the last match
                 kr_match = 1;
                 kprev = key;
                 key = key->next;
@@ -1489,28 +1774,30 @@ int hint_add(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
 
     }
 
-    if (!group) { //** No group so add it
-        group = new_group(tbx_stk_strdup(h->section));
-        if (gprev) {
-            gprev->next = group;
-        } else {
-            fd->tree = group;
-        }
-    } else if (!h->key) {
+    if ((!group) || (!h->key)) { //** Add the section before group
         g = new_group(tbx_stk_strdup(h->section));
-        gprev->next = g;
+        if (gprev) {
+            gprev->next = g;
+        } else {
+            fd->tree = g;
+        }
         g->next = group;
+        group = g;
+        fd->n_groups++;
+        fd->n_substitution_checks += g->n_kv_substitution_check;
     }
 
     //** Make the new key
     if (h->key) {
-        k = new_ele(tbx_stk_strdup(h->key), (h->value ? tbx_stk_strdup(h->value) : NULL));
+        k = new_ele(tbx_stk_strdup(h->key), tbx_stk_strdup(h->value));
         if (kprev) {
             kprev->next = k;
         } else {
             group->list = k;
         }
         k->next = key;
+        group->n_kv_substitution_check += k->substitution_check;
+        fd->n_substitution_checks += k->substitution_check;
     }
 
     return(0);
@@ -1521,7 +1808,7 @@ int hint_add(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
 // hint_remove - Applies the remove hint
 //***********************************************************************
 
-int hint_remove(tbx_inip_file_t *fd, tbx_inip_hint_t *h, int check_only)
+static int hint_remove(tbx_inip_file_t *fd, tbx_inip_hint_t *h, int check_only)
 {
     int n, gr_match, kr_match;
     tbx_inip_group_t *g, *group, *pg, *gprev;
@@ -1587,6 +1874,7 @@ int hint_remove(tbx_inip_file_t *fd, tbx_inip_hint_t *h, int check_only)
             fd->tree = group->next;
         }
         _free_group(group);
+        fd->n_groups--;
     }
 
     return(0);
@@ -1594,48 +1882,68 @@ int hint_remove(tbx_inip_file_t *fd, tbx_inip_hint_t *h, int check_only)
 
 //***********************************************************************
 // hint_merge - Merges another INI file with this one.  No deduplication
-//     is done. A straight merge of the 2 INI trees is done
+//     is done. A straight merge of the 2 INI trees is done.  The merged
+//     file's parameters are substituted along with the original's so each
+//     can use the other's.  If the original's parameters were already
+//     applied they're applied again right away, so later hints see the
+//     merged sections' names.  Otherwise it's done the next time
+//     tbx_inip_apply_params() is called.
 //***********************************************************************
 
-int hint_merge(tbx_inip_file_t *fd, tbx_inip_hint_t *h, int resolve_params)
+static int hint_merge(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
 {
     tbx_inip_file_t *fd2;
     tbx_inip_group_t *group;
 
     //** Load the other file
-    fd2 = tbx_inip_file_read(h->section, resolve_params);
+    fd2 = tbx_inip_file_read(h->section, 0);
     if (!fd2) return(1);
 
-    //** Move to the end of the original
-    group = fd->tree;
-    while (group->next) {
-        group = group->next;
+    //** Merge it in at the end of the original
+    if (fd->tree == NULL) {
+        fd->tree = fd2->tree;
+    } else {
+        group = fd->tree;
+        while (group->next) {
+            group = group->next;
+        }
+        group->next = fd2->tree;
     }
-
-    //** Merge it it
-    group->next = fd2->tree;
+    fd->n_groups += fd2->n_groups;
+    fd->n_substitution_checks += fd2->n_substitution_checks;
 
     //** And clear it for cleanup
     fd2->tree = NULL;
     tbx_inip_destroy(fd2);
+
+    if ((fd->params_applied) && (fd->n_substitution_checks)) {
+        if (tbx_inip_apply_params(fd) != 0) return(1);
+    }
 
     return(0);
 }
 
 //***********************************************************************
 // tbx_inip_hint_apply - Applies the hint to the current INI
-//    file descriptor
+//    file descriptor.  A section or key without a rank is the 1st match
+//    for an add.  For a remove, replace or default it's the last match,
+//    which is the one lookups return.  Parameters in the values it adds are
+//    substituted the next time tbx_inip_apply_params() is called.
 //***********************************************************************
 
 int tbx_inip_hint_apply(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
 {
-    int n, err;
+    int err;
+    tbx_inip_hint_t last;
 
-    //** Hints should all be applied before any queries on he INI file are done.
-    //** This means the hints could contain parameters so save the state and
-    //** fake the application
-    n = fd->n_substitution_checks;
-    fd->n_substitution_checks = 0;
+    //** Every hint needs a section.  Adding a key also needs a value
+    if (!h->section) return(1);
+    if ((h->key) && (!h->value) && ((h->op == TBX_INIP_HINT_ADD) || (h->op == TBX_INIP_HINT_REPLACE) || (h->op == TBX_INIP_HINT_DEFAULT))) return(1);
+
+    //** The same hint with no rank meaning the last match
+    last = *h;
+    if (last.section_rank == 0) last.section_rank = -1;
+    if (last.key_rank == 0) last.key_rank = -1;
 
     err = 1;
     switch(h->op) {
@@ -1643,21 +1951,19 @@ int tbx_inip_hint_apply(tbx_inip_file_t *fd, tbx_inip_hint_t *h)
             err = hint_add(fd, h);
             break;
         case TBX_INIP_HINT_REMOVE:
-            err = hint_remove(fd, h, 0);
+            err = hint_remove(fd, &last, 0);
             break;
         case TBX_INIP_HINT_REPLACE:
-            hint_remove(fd, h, 0);
-            err = hint_add(fd,h);
+            hint_remove(fd, &last, 0);
+            err = hint_add(fd, &last);
             break;
         case TBX_INIP_HINT_DEFAULT:
-            err = (hint_remove(fd, h, 1) != 0) ? hint_add(fd, h) : 0;
+            err = (hint_remove(fd, &last, 1) != 0) ? hint_add(fd, &last) : 0;
             break;
         case TBX_INIP_HINT_MERGE:
-            err = hint_merge(fd, h, 1);
+            err = hint_merge(fd, h);
             break;
     }
-
-    fd->n_substitution_checks = n;
 
     return(err);
 }
@@ -1697,7 +2003,9 @@ void tbx_inip_print_hint_options(FILE *fd)
     fprintf(fd, "          key     - Key within the INI section\n");
     fprintf(fd, "          value   - Key value\n");
     fprintf(fd, "          index   - Which section or key to target. Since sections and keys are not unique\n");
-    fprintf(fd, "                    this allows you select a specific one. The special value -1 insures the\n");
-    fprintf(fd, "                    last option is selected with numbering starting at 1.\n");
+    fprintf(fd, "                    this allows you to select a specific one. The special value -1 ensures the\n");
+    fprintf(fd, "                    last option is selected with numbering starting at 1.  Without an index\n");
+    fprintf(fd, "                    an add targets the 1st match and the others the last one, which is the\n");
+    fprintf(fd, "                    one that's used.\n");
     fprintf(fd, "\n");
 }
