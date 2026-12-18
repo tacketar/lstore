@@ -331,17 +331,16 @@ ex_id_t exnode_exchange_get_default_view_id(lio_exnode_exchange_t *exp)
 }
 
 //*************************************************************************
-// lio_exnode_exchange_text_parse - Parses a text based exnode and returns it
+// _exchange_text_wrap - Wraps the parsed exnode text in an exchange, which
+//     keeps the text.  Returns NULL if it didn't parse.
 //*************************************************************************
 
-lio_exnode_exchange_t *lio_exnode_exchange_text_parse(char *text)
+static lio_exnode_exchange_t *_exchange_text_wrap(char *text, tbx_inip_file_t *ifd)
 {
     lio_exnode_exchange_t *exp;
-    tbx_inip_file_t *ifd;
 
-    ifd = tbx_inip_string_read(text, 1);
     if (ifd == NULL) {
-        log_printf(0, "ERROR: tbx_inip_string_read() returned NULL!\n"); tbx_log_flush();
+        log_printf(0, "ERROR: Can't parse the exnode text!\n"); tbx_log_flush();
         return(NULL);
     }
 
@@ -352,9 +351,23 @@ lio_exnode_exchange_t *lio_exnode_exchange_text_parse(char *text)
     return(exp);
 }
 
+//*************************************************************************
+// lio_exnode_exchange_text_parse - Parses a text based exnode and returns it.
+//     Exnodes are written by users so includes aren't allowed and parameters
+//     aren't substituted.  Either would read the files or the environment of
+//     whatever process parses it.  An exnode with an include doesn't parse.
+//*************************************************************************
+
+lio_exnode_exchange_t *lio_exnode_exchange_text_parse(char *text)
+{
+    return(_exchange_text_wrap(text, tbx_inip_string_read_jail(text, 0, NULL)));
+}
+
 
 //*************************************************************************
-// lio_exnode_exchange_create - Returns an empty exportable exnode
+// lio_exnode_exchange_load_file - Loads an exnode from a local file and
+//     returns it.  The file is the user's own, so unlike a stored exnode
+//     it can have includes and parameters.
 //*************************************************************************
 
 lio_exnode_exchange_t *lio_exnode_exchange_load_file(char *fname)
@@ -394,7 +407,7 @@ lio_exnode_exchange_t *lio_exnode_exchange_load_file(char *fname)
     text[i+1] = '\0';
     tbx_io_fclose(fd);
 
-    return(lio_exnode_exchange_text_parse(text));
+    return(_exchange_text_wrap(text, tbx_inip_string_read(text, 1)));  //** A local file so includes and parameters work
 }
 
 //*************************************************************************
