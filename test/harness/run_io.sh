@@ -45,6 +45,8 @@
 #**             IBP client's and the depot's loops, a failed client handshake, sock_config on a connected stream and
 #**             a negative timeout; on a local port with no server), chk_test (stream checksums, plain and encrypted,
 #**             with writes in pieces, a stalled reader and a byte corrupted on the wire)
+#**   toolbox   range_stack_test from the LStore build (BUILD_TESTS=ON): the range lists lio_inspect keeps its bad ranges
+#**             in, merged and overlap only, bad input and an empty list
 #**   counters  hit_test, ppage_test, user_test
 #**   rw        lio_rw_test with the write queue and with aio, if $HT_RW_PARAMS exists (default $HT_BUILD/rw_params.cfg)
 . "$(dirname "$0")/env.sh"
@@ -223,6 +225,16 @@ net() {
         fi
     done
 }
+toolbox() {
+    echo "=== toolbox code on its own"
+    local p=$HT_BUILD/range_stack_test o=$HT_OUT/range_stack_test.out
+    if [ -x "$p" ]; then
+        echo "range_stack_test: $(timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    else
+        echo "range_stack_test: SKIP (not built: configure LStore with -DBUILD_TESTS=ON)"
+    fi
+}
 counters() {
     echo "=== cache counters"
     echo "hit_test: $(timeout 300 "$HT_BIN/hit_test" -c "$HT_CFG" @:$HT_NORMAL/hit_test_$HT_TAG.tmp 2>&1 | grep RESULT)"
@@ -242,7 +254,7 @@ rw() {
 }
 
 for p in race_test append_test open_test posix_test wrap_test wfifo_test hit_test ppage_test user_test sym_test psym_test; do ht_prog $p > /dev/null || exit 1; done
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear net counters rw)
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear net toolbox counters rw)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }
