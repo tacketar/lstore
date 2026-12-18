@@ -2858,6 +2858,7 @@ int va_attr_type_get_attr(lio_os_virtual_attr_t *myva, lio_object_service_fn_t *
     *atype = OS_OBJECT_VIRTUAL_FLAG;
 
     n = (int)(long)myva->priv;  //** HACKERY ** to get the attribute prefix length
+    if (fullkey[n] != '.') { osf_store_val(NULL, 0, val, v_size); return(1); }  //** No attribute after the prefix
     key = &(fullkey[n+1]);
 
     //** See if we have a VA first
@@ -2865,7 +2866,7 @@ int va_attr_type_get_attr(lio_os_virtual_attr_t *myva, lio_object_service_fn_t *
     if (va != NULL) {
         ftype = OS_OBJECT_VIRTUAL_FLAG;
     } else {
-        if (fd->attr_dir == NULL) { osf_store_val(NULL, 0, val, v_size); return(1); }
+        if ((fd->attr_dir == NULL) || (!osf_attr_key_ok(key))) { osf_store_val(NULL, 0, val, v_size); return(1); }
         snprintf(fullname, OS_PATH_MAX, "%s/%s", fd->attr_dir, key);
         ftype = lio_os_local_filetype(fullname);
         if (ftype & OS_OBJECT_BROKEN_LINK_FLAG) ftype = ftype ^ OS_OBJECT_BROKEN_LINK_FLAG;
@@ -2900,6 +2901,7 @@ int va_attr_link_get_attr(lio_os_virtual_attr_t *myva, lio_object_service_fn_t *
     *atype = OS_OBJECT_VIRTUAL_FLAG;
 
     n = (int)(long)myva->priv;  //** HACKERY ** to get the attribute prefix length
+    if (fullkey[n] != '.') { osf_store_val(NULL, 0, val, v_size); return(1); }  //** No attribute after the prefix
     key = &(fullkey[n+1]);
 
     //** Do a Virtual Attr check
@@ -2925,7 +2927,7 @@ int va_attr_link_get_attr(lio_os_virtual_attr_t *myva, lio_object_service_fn_t *
 
 
     //** Now check the normal attributes
-    if (fd->attr_dir == NULL) { osf_store_val(NULL, 0, val, v_size); return(1); }
+    if ((fd->attr_dir == NULL) || (!osf_attr_key_ok(key))) { osf_store_val(NULL, 0, val, v_size); return(1); }
     snprintf(fullname, OS_PATH_MAX, "%s/%s", fd->attr_dir, key);
 
     err = lstat(fullname, &s);
@@ -3694,9 +3696,11 @@ int fast_get_attr(lio_object_service_fn_t *os, osfile_fd_t *ofd, char *attr, voi
 
     err = 0;
 
-    snprintf(fname, OS_PATH_MAX, "%s/%s", ofd->attr_dir, attr);
-
-    fd = tbx_io_fopen(fname, "r");
+    fd = NULL;
+    if (osf_attr_key_ok(attr)) {
+        snprintf(fname, OS_PATH_MAX, "%s/%s", ofd->attr_dir, attr);
+        fd = tbx_io_fopen(fname, "r");
+    }
     if (fd == NULL) {
         if (*v_size < 0) *val = NULL;
         *v_size = -1;
@@ -5867,7 +5871,8 @@ gop_op_status_t osfile_symlink_multiple_attrs_fn(void *arg, int id)
 
     status = gop_success_status;
     for (i=0; i<op->n; i++) {
-        if (osaz_attr_create(osf->osaz, op->creds, NULL, op->fd_dest->realpath, op->key_dest[i]) == 1) {
+        if (osf_attr_key_ok(op->key_dest[i]) && osf_attr_key_ok(op->key_src[i]) &&
+                (osaz_attr_create(osf->osaz, op->creds, NULL, op->fd_dest->realpath, op->key_dest[i]) == 1)) {
 
             osf_make_attr_symlink(op->os, sfname, op->src_path[i], op->key_src[i]);
             snprintf(dfname, OS_PATH_MAX, "%s/%s", op->fd_dest->attr_dir, op->key_dest[i]);
@@ -5966,7 +5971,7 @@ gop_op_status_t osfile_move_multiple_attrs_fn(void *arg, int id)
             //** Do a Virtual Attr check
             va1 = apr_hash_get(osf->vattr_hash, op->key_old[i], APR_HASH_KEY_STRING);
             va2 = apr_hash_get(osf->vattr_hash, op->key_new[i], APR_HASH_KEY_STRING);
-            if ((va1 != NULL) || (va2 != NULL)) {
+            if ((va1 != NULL) || (va2 != NULL) || (!osf_attr_key_ok(op->key_old[i])) || (!osf_attr_key_ok(op->key_new[i]))) {
                 err = 1;
             } else {
                 snprintf(sfname, OS_PATH_MAX, "%s/%s", op->fd->attr_dir, op->key_old[i]);
@@ -6449,6 +6454,7 @@ int osf_set_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
     }
 
     if (v_size == -2) { //** Want to remove the attribute from the object ignoring if it's a symlink
+        if (!osf_attr_key_ok(attr)) return(1);
         if (osaz_attr_remove(osf->osaz, creds, NULL, ofd->realpath, attr) == 0) return(1);
         snprintf(fname, OS_PATH_MAX, "%s/%s", ofd->attr_dir, attr);
         if (safe_remove(os, fname) != 0) {
