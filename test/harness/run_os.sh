@@ -32,6 +32,11 @@
 #**             on this host with inode_path set, and skips otherwise.  INODE_LIVE_SECS sets how long the load runs
 #**             (180).  The merge reads the changelog_name and writes the mergelog_name in the server's config, so start
 #**             it with those in $HT_WORK (see the README).  About 4 minutes
+#**   escapes   Paths, attribute names and attribute links that lead out of where they should.  osl.sh osesc runs the
+#**             object service in-process, plain and through the attribute cache: paths above the root or through a
+#**             symlink that leads out, attribute names with a / or that are . or .., in every call that takes one,
+#**             attribute links that lead out of the namespace or resolve differently in the cache, and the path ACLs of
+#**             what a link leads to.  Then esc.sh checks the paths through the server, with and without the cache
 . "$(dirname "$0")/env.sh"
 
 P=$(ht_prog os_test) || exit 1
@@ -417,7 +422,14 @@ inode_live() {
     fi
 }
 
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode inode_race create inode_live)
+escapes() {
+    echo "=== paths, attribute names and attribute links that lead out"
+    local m
+    for m in plain tc; do "$HT_HOME/osl.sh" osesc $m 0 1; done
+    "$HT_HOME/esc.sh" normal
+}
+
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode inode_race create escapes inode_live)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }

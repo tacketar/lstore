@@ -5,7 +5,7 @@ object service. There are C programs that use the LIO API, Python programs that 
 and scripts that set up, run and clean up after them. There are also two long regression runs and a short one.
 
 Unlike the unit tests in `test/`, almost all of these need a working LStore system: a LIO config, a server and two
-directories to work in. The exceptions are `osl`, `lkw` and `osacl` (through `osl.sh`), which run the server's object service
+directories to work in. The exceptions are `osl`, `lkw`, `osacl` and `osesc` (through `osl.sh`), which run the server's object service
 code inside the test process against a local directory.
 
 **The harness is NOT part of any package.** The CMake build doesn't build or install anything here, so none of it is
@@ -217,6 +217,7 @@ minutes of it `lio_rw_test`.
 | `inode` | `lio_inode_mgmt` builds an inode DB of a small tree in `$HT_WORK`, looks every object up and checks the path it gives, deletes one and checks it's gone. A missing start directory and a missing DB have to exit 1. Then it merges changelog entries the way the server's merge thread does, for a directory whose path is gone, a file and a directory moved to another directory, a directory renamed, and a file removed, and checks where each one ends up. Lookups through the in-memory LUT (`--lut`) have to match the DB's, the root included, and a shard count of 0 has to be refused, both for a new DB and in an existing DB's `n_shards`. Merging entries the DB already has can't change it: all the entries above are merged again, once directly and once through the LUT, then an entry for every object in the tree is merged twice into a DB just generated from it, then entries with the paths things had before the moves. `--fsck` compares the DB with what it should be after every merge, since a merge that breaks an entry repairs it on the next one |
 | `inode_race` | `inode_race`: a merge racing the server's own DB updates, made deterministic. It merges changelog entries into a DB of its own with the same code as the server's merge thread and `lio_inode_mgmt --merge`, and a hook in the walk renames something at the racy moment, along with the DB update the server makes for it. The server makes that update after the rename, so each case runs with it landing before the merge writes and after. A directory renamed while the merge checks a path through it used to lose its entry and the ones below it. A parent directory renamed while the merge walks up the path used to leave the object with parent 0, as if it were in the root, plus an entry for inode 0. An object renamed after the merge read it used to get its old name back. Each case also checks the rename happened during the merge, or the race wasn't tested. Then `rocksdb_get()` is replaced so another thread renames or removes an object right after a DB read, the way another server thread can. A LUT miss refilled from the DB used to put the old entry back in the LUT, and an exec-modify's ftype update used to write back the old name. The other thread gets 1s, so where the reader holds the lock its update lands after the read instead. Last, a merge checks an object while every lookup under a directory above it fails with `ETIMEDOUT`, failed in the test process itself. A failed lookup used to be taken as the object being gone, so the merge removed the directory's entry. And a merge entry for a directory that's been removed: the lookup of the missing directory set the entry's ftype to 0, so the merge skipped the dir DB and left the directory there. Then a merge entry through a directory without a `system.inode`, for which the server returns `OS_INODE_MISSING`: the merge stored that as the directory's inode, and the server then took it as the current record of every new object and gave the ones set with just an inode its parent. It also checks such a record left by older code is ignored. The LUT's dentry table, as FUSE uses it, after another client moves a file to another directory keeping its name: the new name was added as a hardlink's, keeping the old parent and name. A merge entry while the DB reads of a directory fail, failed in the test process by the `rocksdb_get()` wrapper: a failed read was taken as missing, so the merge removed the entry. And a merge entry when the DB has a parent loop: the lookup returned success with 32k entries, which can overrun the server's buffer for `os.inode.lookup.binary`, and the merge has to repair the loop. The LUT's oldest epoch after its oldest records are removed: it only moved when a record of the current epoch was removed, and could then go past the current one. Records read back that are too short for their header or name are ignored instead of read past, and a put replaces them. A lookup with no dentry wanted, with and without the LUT. An ftype changed from a directory leaves the dir DB. A LUT name lookup and a merge entry too long for their buffers. And deletes that fail, failed in the test process by a `rocksdb_delete()` wrapper: they were reported as done, so the merge said it removed an entry that was still there. The test's output is line buffered, so with the old code the lines before a sanitizer abort are kept |
 | `create` | `create_test`, then `lio_touch -ex` and `lio_mkdir -ex`. `create_test mkpath` runs `lio_mkpath_gop()` with an id and no exnode, the way `lio_fs_mkpath()` calls it: one level under a directory that's there, 3 new levels, and a file 2 levels down. It passed the id where the exnode goes, and its loop only made directories that were already there and never made the last one. Everything has to be there with the right type and the id, and each directory has to have its parent's exnode. `create_test exnode` creates a file with an exnode given, the way `-ex` does. That skipped fetching the parent's inode and sent uninitialized memory after the inode, which the server kept in `system.inode`. It has to be just the inode, and the server's inode DB has to give the file's path. Each tool gets two paths, so two creates use the exnode. The create used to free a given exnode twice, and the tools freed it before the creates ran |
+| `escapes` | `osl.sh osesc` plain and through the attribute cache, then `esc.sh normal`: paths, attribute names and attribute links that lead out of where they should, and the path ACLs of what an attribute link leads to. About 15 seconds. See "Paths, attribute names and attribute links that lead out" |
 | `inode_live` | The live server's inode DB. First `system.inode` is set to values shorter than the one before: alone, and after a longer one in the same request, with the parent and without. The server didn't terminate the value, so it used to pick up digits left in its buffer and file the entry under the wrong inode or with a parent that doesn't exist; a FUSE create came out like that. Each one has to resolve through `os.inode.lookup`. Setting an inode another object already has gives the object a new one instead, and setting an object's own inode again keeps it. Then the DB under load: 4 processes make file and directory changes through a FUSE mount (`posix/inode_load.py`): files created, appended to, renamed, moved and removed, a few kept open and written while they're moved, some past 1 MiB, and directories created, renamed, moved and removed with what's in them. Meanwhile the server merges a changelog every few seconds, made the normal way: `lio_inode_mgmt --generate` of the tree, then `--missing` against the live DB. Each changelog also has an entry for every object, and the last round's entries, which are stale by then. When the load stops, with no merge since, the live DB has to match a fresh DB of the tree, the inodes of everything removed have to be gone from it, and `os.inode.lookup` through the server has to give each object's path. Then every entry from every round is merged again and it's all checked again. Each load process checks its directory holds exactly what it made, contents included. Needs your own server: see "The server". `INODE_LIVE_SECS` sets how long the load runs (180) |
 
 ## Known failures
@@ -255,6 +256,10 @@ wrapper's arguments.
 Tests remove what they make, but a crash or an interrupted run leaves things behind. `clean.sh` unmounts the harness's
 FUSE mounts and removes everything named `<name>_<tag>` in the two test areas (names from `HT_NAMES` only). It refuses
 to run while harness programs are running.
+
+`clean.sh` finds what to remove by listing the test areas, so it can't find `esc_<tag>`, the symlink `esc.sh` makes
+that leads out of the namespace. The server hides it from listings and won't remove it by name. `esc.sh` removes it
+before it starts, so if a run was interrupted, run `esc.sh` again.
 
 Files deleted while open go to `/.lfs` until they're closed. When a process crashes they stay there. `clean.sh`
 counts them. `clean.sh --lfs` removes the ones `hl_test` and `sym_test` left. Their names have the program's name
@@ -418,6 +423,38 @@ every K. The server isn't touched.
 
 **`login_test`** (`logins.sh logout|kill`) makes a file, write locks it, and starts more write locked opens of it that
 wait. Then it logs out with them still waiting, or sleeps to be killed.
+
+### Paths, attribute names and attribute links that lead out
+
+These test that the server's object service (`src/lio/os/file.c`) keeps clients inside its namespace, its
+`base_path`'s `file` directory, and that the attribute cache (`os_timecache`) resolves the same way.
+
+**`osesc`** (`osl.sh osesc plain|tc 0 1`) runs the object service in-process, so it can make what the API can't on
+disk: `BASE/outside`, a directory next to `file` with an attribute `user.v=outside`, and attribute links. `tc` puts
+the attribute cache over the object service; the test adds the options for that, and checks the reads really come
+from the cache. Before these fixes, 90 checks failed in `plain`, and `tc` crashed.
+- Paths above the root (`/..`, `/../hardlink`, `/d1/../..`) or through `/d1/d2/esc -> ../../..` have to be
+  refused by `stat`, `lstat`, `exists` and `realpath`. Ones that go out and come back in (`/../file/d1`) resolve to
+  where they land. A symlink that leads out can't be removed by name, but it can be removed as a symlink.
+- Attribute names with a `/`, or that are `.` or `..`, have to be refused by every call that takes one: getting and
+  setting (`_^FA^_c/user.v` through a directory reaches its file's attributes), `os.attr_link.*`, `os.attr_type.*`,
+  listings, making attribute links, moving and removing (`v_size` -2). They used to read and write files anywhere the
+  server could, including another object's attributes. Nothing outside the namespace may change, and no file may be
+  added there.
+- Attribute links that lead out of the namespace (relative, or absolute with `..`) can't be followed. Ones that go
+  out and come back in can. The cache has to resolve `/user.v` (the root's), `user.v` (no `/`: the holder's directory)
+  and a link that names no attribute like the server, and can't store a value where a wrong resolution would.
+- In `plain` only, links are checked against the path ACLs in `osl/pacl.cfg` for `acl_reader`, `osacl`'s other
+  account. It can only read `/osesc_ro` and can't use anything in `/osesc_none`. Through attribute links it holds, it
+  has to get `/osesc_ro`'s exnode without the write and manage caps and nothing from `/osesc_none/f`, in a listing
+  too, and writes through them have to fail. It used to get both exnodes with every cap, and could overwrite them.
+  The attribute cache doesn't keep values apart by account, so `tc` leaves these out.
+- Last, the bare `os.attr_type` and `os.attr_link`, which used to read past the end of the key.
+
+**`esc`** (`esc.sh [normal|encrypted]`) makes `<area>/esc_<tag>`, a symlink with one more `..` than the area is deep,
+so it leads to the server's `base_path`. Then it checks paths above the root and through the link the way `osesc`
+does, through the server, with and without the attribute cache, and removes the link. It only looks things up, so it's
+safe against any server. See "Cleaning up" if a run is interrupted.
 
 ### Reads, writes, truncates and the cache
 
