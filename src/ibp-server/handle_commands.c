@@ -2814,7 +2814,7 @@ int handle_copy(ibp_task_t *task)
         to = apr_time_make(20, 0);      //** If no connection in 20 sec die anyway
     if (apr_time_sec(to) <= 0)
         to = apr_time_make(1, 0);
-    tbx_ns_timeout_set(&tm, to, 0);
+    tbx_ns_timeout_set(&tm, apr_time_sec(to), 0);
     ppath.p_count = 0;
 
     if (r->ctype == IBP_PHOEBUS) {
