@@ -45,8 +45,10 @@
 #**             IBP client's and the depot's loops, a failed client handshake, sock_config on a connected stream and
 #**             a negative timeout; on a local port with no server), chk_test (stream checksums, plain and encrypted,
 #**             with writes in pieces, a stalled reader and a byte corrupted on the wire)
-#**   toolbox   range_stack_test from the LStore build (BUILD_TESTS=ON): the range lists lio_inspect keeps its bad ranges
-#**             in, merged and overlap only, bad input and an empty list
+#**   toolbox   from the LStore build (BUILD_TESTS=ON): range_stack_test (the range lists lio_inspect keeps its bad
+#**             ranges in, merged and overlap only, bad input and an empty list), que_test (the que's order, bulk calls,
+#**             finished ques, TBX_QUE_BLOCK waits, how closedir stops its readdir thread, timed waits) and test_que
+#**             (producers and consumers through a small que) in 2 setups
 #**   counters  hit_test, ppage_test, user_test
 #**   rw        lio_rw_test with the write queue and with aio, if $HT_RW_PARAMS exists (default $HT_BUILD/rw_params.cfg)
 . "$(dirname "$0")/env.sh"
@@ -227,13 +229,27 @@ net() {
 }
 toolbox() {
     echo "=== toolbox code on its own"
-    local p=$HT_BUILD/range_stack_test o=$HT_OUT/range_stack_test.out
-    if [ -x "$p" ]; then
-        echo "range_stack_test: $(timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
-        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
-    else
-        echo "range_stack_test: SKIP (not built: configure LStore with -DBUILD_TESTS=ON)"
-    fi
+    local t p o x
+    for t in range_stack_test que_test; do
+        p=$HT_BUILD/$t; o=$HT_OUT/$t.out
+        if [ -x "$p" ]; then
+            echo "$t: $(timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+            grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+        else
+            echo "$t: SKIP (not built: configure LStore with -DBUILD_TESTS=ON)"
+        fi
+    done
+
+    #** test_que: 4 producers and 4 consumers with dt 0, then 8 and 2 with bulk calls and TBX_QUE_BLOCK (123456789)
+    p=$HT_BUILD/test_que; o=$HT_OUT/test_que.out
+    for x in "--que 16 --dt 0 --np 4 --nc 4 --ntasks 200000" "--que 3 --dt 123456789 --np 8 --nc 2 --np_bulk 2 --nc_bulk 3 --ntasks 100000"; do
+        if [ -x "$p" ]; then
+            echo "test_que $x: $(timeout 120 "$p" $x > "$o" 2>&1; echo "rc=$? $(grep -aE 'SUCCESS|ERROR|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        else
+            echo "test_que: SKIP (not built: configure LStore with -DBUILD_TESTS=ON)"
+            break
+        fi
+    done
 }
 counters() {
     echo "=== cache counters"
