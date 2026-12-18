@@ -17,6 +17,9 @@
 #include <lio/fs.h>
 #include <lio/os.h>
 #include <tbx/type_malloc.h>
+void _tm_free(void *ptr);  //** liblio's values carry the toolbox's malloc header, which this file isn't built with
+#undef tbx_free
+#define tbx_free _tm_free
 #include "skiplist.h"
 #include <tbx/list.h>
 #include <lio/segment.h>
@@ -142,34 +145,72 @@ static void rpdbg()
     for (i=0; i<3; i++) { for (e=0; e<3; e++) { memset(rp, '#', 200); rp[200] = 0; int r = lio_fs_realpath(fs, o[i], rp); printf("DBG %s try %d: err=%d realpath=[%s] open=%d\n", o[i], e, r, rp, lio_fs_is_open(fs, rp)); apr_time_t n = apr_time_now(); if (e < 2) { r = lio_fs_stat(fs, NULL, o[i], &s, NULL, e, 1); printf("DBG    stat follow=%d err=%d %.1lfs\n", !e, r, (apr_time_now()-n)/1e6); } } }
     lio_fs_close(fs, f); cleanup();
 }
-//** --- Relative links in the middle of a path, which the attribute cache (os_timecache) has to follow from the link's
-//** directory.  base.rx points to "<this directory without its leading />/base.dd", which leads to <dir>/<dir>/base.dd,
-//** but taken from / it leads to <dir>/base.dd, a different directory with a different file in it.  The files are all
-//** named RFN, and /RFN shouldn't exist, so finding it means a link was taken to the top of the namespace.
+//** --- Relative links in the middle of a path, which the attribute cache (os_timecache) has to follow from where the
+//** link really is, like the server does.  base.rx points to "<this directory without its leading />/base.dd", which leads
+//** to <dir>/<dir>/base.dd, but taken from / it leads to <dir>/base.dd, a different directory with a different file in
+//** it.  base.sd -> base.pd/real, and real/up -> ../base.x, which is base.pd/base.x, but going up from base.sd instead
+//** leads to <dir>/base.x.  base.nl -> base.nd, which only has a symlink to base.rd/RFN in it, so nothing looks in it
+//** and the cache doesn't have it until it's looked up by name.  The files are all named RFN, and neither /RFN nor
+//** <dir>/RFN exist, so finding one means a link was taken to the wrong directory.  Relative attribute links go from
+//** the object if it's a directory and from its directory otherwise, which leads to a different value than the other
+//** way around.
 #define RFN "sym_test.rel"
-static char DIRP[4096], RD[4096], RL[4096], RS[4096], SL[4096], RA[4096], RX[4096], DD[4096], MD[4096];
+#define KV "user.sym_test.v"
+#define KL "user.sym_test.l"
+#define KN "user.sym_test.n"
+static char DIRP[4096], RD[4096], RL[4096], RS[4096], SL[4096], RA[4096], RX[4096], DD[4096], MD[4096], PD[4096], PR[4096], PU[4096], PX[4096], SD[4096], SDU[4096], SX[4096], XD[4096], NL[4096], ND[4096], AD[4096], AF[4096], AOU[4096], AOD[4096], AN[4096];
 static void mkd(const char *p) { if (!OKST(gop_sync_exec(lio_mkpath_gop(lc, t.creds, (char *)p, OS_OBJECT_DIR_FLAG, NULL, NULL, NULL, NULL, NULL, 0)))) printf("  WRONG  mkdir %s failed\n", p); }
+static void aset(const char *p, const char *key, const char *v) { if (!OKST(lio_setattr(lc, t.creds, p, NULL, (char *)key, (void *)v, strlen(v)))) printf("  WRONG  setattr %s %s failed\n", p, key); }
+static void aget(const char *p, const char *key, char *b, int n) { char *v = NULL; int vs = -1000; b[0] = 0; if (OKST(lio_getattr(lc, t.creds, p, NULL, (char *)key, (void **)&v, &vs)) && v && (vs > 0)) snprintf(b, n, "%.*s", vs, v); else snprintf(b, n, "(none)"); if (v) tbx_free(v); }
+static void alink(const char *holder, const char *key, const char *src, const char *skey)
+{
+    os_fd_t *fd = NULL; char *sp = (char *)src, *sk = (char *)skey, *dk = (char *)key;
+    if (!OKST(gop_sync_exec(os_open_object(lc->os, t.creds, (char *)holder, OS_MODE_READ_IMMEDIATE, NULL, &fd, 30)))) { printf("  WRONG  open %s failed\n", holder); return; }
+    if (!OKST(gop_sync_exec(os_symlink_multiple_attrs(lc->os, t.creds, &sp, &sk, fd, &dk, 1)))) printf("  WRONG  attribute link %s %s -> %s/%s failed\n", holder, key, src, skey);
+    gop_sync_exec(os_close_object(lc->os, fd));
+}
 static void relcleanup()
 {
-    char p[4200]; const char *dirs[] = { RD, DD, MD }; int i; size_t n = strlen(DIRP);
-    rm(RL); rm(SL); rm(RS); rm(RA); rm(RX);
-    for (i=0; i<3; i++) { snprintf(p, sizeof(p), "%s/" RFN, dirs[i]); rm(p); }
-    rm(RD); rm(DD); strcpy(p, MD); while (strlen(p) > n) { rm(p); *strrchr(p, '/') = 0; }  //** MD and the directories made for it
+    char p[4200]; const char *dirs[] = { RD, DD, MD, PX, XD, ND }; int i; size_t n = strlen(DIRP);
+    rm(RL); rm(SL); rm(RS); rm(RA); rm(RX); rm(SD); rm(PU); rm(PR); rm(NL); rm(AF); rm(AOD); rm(AN); rm(AD); rm(AOU);
+    for (i=0; i<6; i++) { snprintf(p, sizeof(p), "%s/" RFN, dirs[i]); rm(p); }
+    rm(RD); rm(DD); rm(PX); rm(PD); rm(XD); rm(ND); strcpy(p, MD); while (strlen(p) > n) { rm(p); *strrchr(p, '/') = 0; }  //** MD and the directories made for it
+}
+static void relattr()
+{
+    const char *nm[] = { "relative attribute link with .. on a file", "relative attribute link on a directory", "relative attribute link on a directory to something not looked up yet" };
+    const char *hold[] = { AF, AD, AD }, *key[] = { KL, KL, KN }, *want[] = { "up", "down", "an" }, *own[] = { AOU, AOD, AD }, *ownv[] = { "up", "down", "self" };
+    char b[256], tgt[4200]; int c, k, p;
+    mkd(AOU); mkd(AOD); mkd(AN); fillp(AF, 10, 'F');
+    aset(AOU, KV, "up"); aset(AOD, KV, "down"); aset(AN, KV, "an"); aset(AD, KV, "self");
+    snprintf(tgt, sizeof(tgt), "../%s", strrchr(AOU, '/')+1); alink(AF, KL, tgt, KV); alink(AD, KL, strrchr(AOD, '/')+1, KV); alink(AD, KN, strrchr(AN, '/')+1, KV);
+    for (p=0; p<2; p++) {
+        for (c=0; c<3; c++) aget(own[c], KV, b, sizeof(b));  //** Puts the values they could be confused with in the cache
+        if (p) aget(AN, KV, b, sizeof(b));
+        for (c=0; c<3; c++) for (k=0; k<2; k++) { aget(hold[c], key[c], b, sizeof(b)); check(strcmp(b, want[c]) == 0, "%s, %s, look up %d: %s", nm[c], p ? "target looked up" : "target not looked up", k+1, b); }
+        for (c=0; c<3; c++) { aget(own[c], KV, b, sizeof(b)); check(strcmp(b, ownv[c]) == 0, "%s: %s's own " KV " changed to %s", p ? "target looked up" : "target not looked up", own[c], b); }
+    }
 }
 static void reltest()
 {
-    const char *nm[] = { "relative link", "relative link with ..", "absolute link", "relative link that also leads somewhere from /" };
-    const char *lk[] = { RL, SL, RA, RX }, *tg[] = { RD, RD, RD, MD }; ex_off_t tsz[] = { 1111, 1111, 1111, 3333 }; char tch[] = { 'R', 'R', 'R', 'M' };
-    char via[4200], tf[4200], df[4200], tgt[4200], rp[OS_PATH_MAX], w[512]; const char *when; struct stat s; ino_t ino[4], vino[4][2], dino; int c, k, p, r; lio_fd_t *fd;
-    relcleanup(); mkd(RD); mkd(RS); mkd(DD); mkd(MD);
-    snprintf(tf, sizeof(tf), "%s/" RFN, RD); fillp(tf, 1111, 'R'); snprintf(tf, sizeof(tf), "%s/" RFN, MD); fillp(tf, 3333, 'M'); snprintf(df, sizeof(df), "%s/" RFN, DD); fillp(df, 2222, 'D');
+    const char *nm[] = { "relative link", "relative link with ..", "absolute link", "relative link that also leads somewhere from /", "link with .. in a symlinked directory", "path with .. after a symlinked directory", "relative link to a directory not looked in" };
+    const char *lk[] = { RL, SL, RA, RX, SDU, SX, NL }, *tg[] = { RD, RD, RD, MD, PX, PX, ND }, *rpt[] = { RD, RD, RD, MD, PX, PX, RD };  //** rpt: where the realpath is
+    ex_off_t tsz[] = { 1111, 1111, 1111, 3333, 4444, 4444, 1111 }; char tch[] = { 'R', 'R', 'R', 'M', 'X', 'X', 'R' };
+    const char *dec[] = { DD, XD }; ex_off_t dsz[] = { 2222, 5555 }; ino_t dino[2]; const char *none[] = { "", DIRP };
+    char via[4200], tf[4200], df[4200], tgt[4200], rp[OS_PATH_MAX], w[512]; const char *when; struct stat s; ino_t ino[7], vino[7][2]; int c, k, p, r; lio_fd_t *fd;
+    relcleanup(); mkd(RD); mkd(RS); mkd(DD); mkd(MD); mkd(PR); mkd(PX); mkd(XD); mkd(ND); mkd(AD);
+    snprintf(tf, sizeof(tf), "%s/" RFN, RD); fillp(tf, 1111, 'R'); snprintf(tf, sizeof(tf), "%s/" RFN, MD); fillp(tf, 3333, 'M'); snprintf(tf, sizeof(tf), "%s/" RFN, PX); fillp(tf, 4444, 'X');
+    for (c=0; c<2; c++) { snprintf(df, sizeof(df), "%s/" RFN, dec[c]); fillp(df, dsz[c], 'D'); }
     ln(strrchr(RD, '/')+1, RL); snprintf(tgt, sizeof(tgt), "../%s", strrchr(RD, '/')+1); ln(tgt, SL); ln(RD, RA); snprintf(tgt, sizeof(tgt), "%s/%s", DIRP+1, strrchr(DD, '/')+1); ln(tgt, RX);
-    r = lio_stat(lc, t.creds, df, &s, NULL, 0, 0); check((r == 0) && (s.st_size == 2222), "%s: err=%d size=%lld", df, r, (long long)s.st_size); dino = s.st_ino;  //** In the cache now
+    snprintf(tgt, sizeof(tgt), "%s/real", strrchr(PD, '/')+1); ln(tgt, SD); snprintf(tgt, sizeof(tgt), "../%s", strrchr(PX, '/')+1); ln(tgt, PU); ln(strrchr(ND, '/')+1, NL);
+    snprintf(tf, sizeof(tf), "%s/" RFN, RD); snprintf(df, sizeof(df), "%s/" RFN, ND); ln(tf, df);  //** Making a symlink in it doesn't put base.nd in the cache
+    for (c=0; c<2; c++) { snprintf(df, sizeof(df), "%s/" RFN, dec[c]); r = lio_stat(lc, t.creds, df, &s, NULL, 0, 0); check((r == 0) && (s.st_size == dsz[c]), "%s: err=%d size=%lld", df, r, (long long)s.st_size); dino[c] = s.st_ino; }  //** In the cache now
     for (p=0; p<2; p++) {
         when = p ? "target looked up by name" : "target not looked up by name";
-        if (p) for (c=0; c<4; c++) { snprintf(tf, sizeof(tf), "%s/" RFN, tg[c]); r = lio_stat(lc, t.creds, tf, &s, NULL, 0, 0); check((r == 0) && (s.st_size == tsz[c]), "%s: err=%d size=%lld", tf, r, (long long)s.st_size); ino[c] = s.st_ino; }
-        for (c=0; c<4; c++) {
-            snprintf(via, sizeof(via), "%s/" RFN, lk[c]); snprintf(tf, sizeof(tf), "%s/" RFN, tg[c]);
+        r = lio_stat(lc, t.creds, PR, &s, NULL, 0, 0); check(r == 0, "%s: err=%d", PR, r);  //** So the cache follows the link in it
+        if (p) for (c=0; c<7; c++) { snprintf(tf, sizeof(tf), "%s/" RFN, tg[c]); r = lio_stat(lc, t.creds, tf, &s, NULL, 0, 0); check((r == 0) && (s.st_size == tsz[c]), "%s: err=%d size=%lld", tf, r, (long long)s.st_size); ino[c] = s.st_ino; }
+        for (c=0; c<7; c++) {
+            snprintf(via, sizeof(via), "%s/" RFN, lk[c]); snprintf(tf, sizeof(tf), "%s/" RFN, rpt[c]);
             for (k=0; k<2; k++) {  //** The 1st look up can put the link in the cache, and the 2nd uses it
                 snprintf(w, sizeof(w), "%s, %s, look up %d", nm[c], when, k+1);
                 memset(&s, 0, sizeof(s)); r = lio_stat(lc, t.creds, via, &s, NULL, 0, 0); check((r == 0) && (s.st_size == tsz[c]), "%s: stat err=%d size=%lld should be " XOT, w, r, (long long)s.st_size, tsz[c]);
@@ -179,10 +220,11 @@ static void reltest()
             }
             fd = op(via, "r", NULL); check((fd != NULL) && (lio_size(fd) == tsz[c]) && is(fd, tch[c], tsz[c], 0), "%s, %s: reading it gets the wrong data. size=" XOT, nm[c], when, fd ? lio_size(fd) : -1); if (fd) cl(fd);
         }
-        r = lio_stat(lc, t.creds, df, &s, NULL, 0, 0); check((r == 0) && (s.st_size == 2222) && (s.st_ino == dino), "%s: %s changed. err=%d size=%lld inode %s", when, df, r, (long long)s.st_size, (s.st_ino == dino) ? "same" : "changed");
-        r = lio_stat(lc, t.creds, "/" RFN, &s, NULL, 0, 0); check(r != 0, "%s: /" RFN " shows up at the top. size=%lld", when, (long long)s.st_size);  //** exists() isn't cached
+        for (c=0; c<2; c++) { snprintf(df, sizeof(df), "%s/" RFN, dec[c]); r = lio_stat(lc, t.creds, df, &s, NULL, 0, 0); check((r == 0) && (s.st_size == dsz[c]) && (s.st_ino == dino[c]), "%s: %s changed. err=%d size=%lld inode %s", when, df, r, (long long)s.st_size, (s.st_ino == dino[c]) ? "same" : "changed"); }
+        for (c=0; c<2; c++) { snprintf(df, sizeof(df), "%s/" RFN, none[c]); r = lio_stat(lc, t.creds, df, &s, NULL, 0, 0); check(r != 0, "%s: %s shows up. size=%lld", when, df, (long long)s.st_size); }  //** exists() isn't cached
     }
-    for (c=0; c<4; c++) for (k=0; k<2; k++) check(vino[c][k] == ino[c], "%s, target not looked up by name, look up %d: inode isn't the target's", nm[c], k+1);
+    for (c=0; c<7; c++) for (k=0; k<2; k++) check(vino[c][k] == ino[c], "%s, target not looked up by name, look up %d: inode isn't the target's", nm[c], k+1);
+    relattr();
     check(nopen() == 0, "%d still open", nopen()); relcleanup();
 }
 int main(int argc, char **argv)
@@ -192,6 +234,8 @@ int main(int argc, char **argv)
     t = lio_path_resolve(lio_gc->auto_translate, argv[1]); m = argv[2]; n = (argc > 3) ? atoi(argv[3]) : 10; lc = t.lc; b = strrchr(t.path, '/')+1;
     sprintf(A, "%s.a", t.path); sprintf(A2, "%s.a2", t.path); sprintf(L, "%s.l", t.path); sprintf(C, "%s.c", t.path); sprintf(D, "%s.d", t.path); sprintf(DA, "%s/%s.a", D, b); sprintf(DL, "%s/%s.l", D, b); sprintf(B, "%s.b", t.path); sprintf(LD, "%s.ld", t.path);
     strcpy(DIRP, t.path); *strrchr(DIRP, '/') = 0; sprintf(RD, "%s.rd", t.path); sprintf(RL, "%s.rl", t.path); sprintf(RS, "%s.rs", t.path); sprintf(SL, "%s/lnk", RS); sprintf(RA, "%s.ra", t.path); sprintf(RX, "%s.rx", t.path); sprintf(DD, "%s.dd", t.path); sprintf(MD, "%s/%s/%s.dd", DIRP, DIRP+1, b);
+    sprintf(PD, "%s.pd", t.path); sprintf(PR, "%s/real", PD); sprintf(PU, "%s/up", PR); sprintf(PX, "%s/%s.x", PD, b); sprintf(SD, "%s.sd", t.path); sprintf(SDU, "%s/up", SD); sprintf(SX, "%s/../%s.x", SD, b); sprintf(XD, "%s.x", t.path); sprintf(NL, "%s.nl", t.path); sprintf(ND, "%s.nd", t.path);
+    sprintf(AD, "%s.ad", t.path); sprintf(AF, "%s/%s.af", AD, b); sprintf(AOU, "%s.ao", t.path); sprintf(AOD, "%s/%s.ao", AD, b); sprintf(AN, "%s/%s.an", AD, b);
     setvbuf(stdout, NULL, _IOLBF, 0); signal(SIGALRM, hung); alarm(280);
     fs = lio_fs_create(lio_gc->ifd, "lfs", lio_gc, getuid(), getgid());
     if (!strcmp(m, "share")) share(); else if (!strcmp(m, "broken")) broken(); else if (!strcmp(m, "stress")) { stress(n, 600*KI); stress(n, 4*MI); } else if (!strcmp(m, "fs")) { fstests(5000); fstests(3*MI); } else if (!strcmp(m, "lock")) locktest(); else if (!strcmp(m, "rel")) { if (DIRP[0]) reltest(); else check(0, "rel needs a base path below /"); } else if (!strcmp(m, "rp")) rpdbg();

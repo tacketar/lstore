@@ -308,8 +308,9 @@ The attribute cache can't see what another process does until it times out, so w
 **`sym_test`** (`sym_test.sh normal|encrypted MODE N`): opening a file by its name and through symlinks, including
 broken links. Modes are `share` (the same file open by its name and through links at once), `broken` (links that go
 nowhere), `stress` (N seconds of threads doing the same), `fs` (the same through the `lio_fs` calls) and `lock`
-(`fs` with internal locks; pass the lock mode options) and `rel` (relative links in the middle of a path, one of them
-leading somewhere else if it's taken from `/`, which the attribute cache has to follow from the link's directory). `rp`
+(`fs` with internal locks; pass the lock mode options) and `rel` (relative links in the middle of a path, `..` after a
+symlinked directory, and relative attribute links, each set up so that following it from the wrong directory gets a
+different file or value; the attribute cache has to follow them from where they really are, like the server). `rp`
 only prints what the path lookups return.
 
 **`sdw_test`** (`sdw.sh`, or directly on a FUSE mount): plain POSIX calls on a file opened by its name and through
