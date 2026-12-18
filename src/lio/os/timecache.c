@@ -511,29 +511,6 @@ void *ostc_cache_compact_thread(apr_thread_t *th, void *data)
 }
 
 //***********************************************************************
-// merge_prefix_with_link - Stores where a link leads in merged_path, which is OS_PATH_MAX long.  An absolute link is
-//      copied.  A relative one is taken from the link's directory, the first n_prefix characters of prefix.
-//      Returns 0, or -1 if it doesn't fit.
-//***********************************************************************
-
-int merge_prefix_with_link(char *merged_path, char *prefix, int n_prefix, char *link)
-{
-    size_t n = strlen(link) + 1;
-
-    if (link[0] == '/') { //**  Absolute path so just copy it
-        if (n > OS_PATH_MAX) return(-1);
-        memcpy(merged_path, link, n);
-    } else {  //** Relative path so have to do a merge
-        if ((size_t)n_prefix + 1 + n > OS_PATH_MAX) return(-1);
-        memcpy(merged_path, prefix, n_prefix);
-        merged_path[n_prefix] = '/';
-        memcpy(merged_path + n_prefix+1, link, n);
-    }
-
-    return(0);
-}
-
-//***********************************************************************
 // ostc_attr_cacheprep_setup - Sets up the arrays for storing the attributes
 //    in the time cache.
 //***********************************************************************
@@ -671,7 +648,15 @@ ostc_base_object_info_t ostc_attr_cacheprep_info_process(ostc_cacheprep_t *cp, i
 //   and optionally creates the target node if needed.
 //
 //   Returns 0 on success or a positive value representing the prefix that could
-//      be mapped.
+//      be mapped.  It's -1 if a link couldn't be followed or the first name of a
+//      relative fname isn't cached.
+//
+//   An absolute fname starts from the top of the cache.  A relative one starts
+//      from the bottom of tree, if it has anything on it.  Following a link in the
+//      middle of the path replaces tree with the path to where the link leads, so
+//      a relative link and a later .. go from where the link really is, like they
+//      do on the server.  Callers only use the bottom of tree and the directory
+//      above it.
 //
 //   NOTE:  Assumes the cache lock is held
 //***********************************************************************
@@ -679,10 +664,9 @@ ostc_base_object_info_t ostc_attr_cacheprep_info_process(ostc_cacheprep_t *cp, i
 int _ostc_lio_cache_tree_walk(lio_object_service_fn_t *os, char *fname, tbx_stack_t *tree, ostcdb_object_t *replacement_obj, ostc_base_object_info_t *add_terminal_info, int max_recurse)
 {
     ostc_priv_t *ostc = (ostc_priv_t *)os->priv;
-    int i, n, start, end, loop, err, prefix_len;
+    int i, n, start, end, loop, err;
     tbx_stack_t rtree;
     ostcdb_object_t *curr, *next, *prev, *hard;
-    char merged_prefix[OS_PATH_MAX];
 
     if (add_terminal_info) {
         log_printf(5, "fname=%s add_terminal_ftype=%d inode=" XIDT "\n", fname, add_terminal_info->ftype, add_terminal_info->inode);
@@ -696,18 +680,17 @@ int _ostc_lio_cache_tree_walk(lio_object_service_fn_t *os, char *fname, tbx_stac
     if ((tbx_stack_count(tree) == 0) || (fname[i] == '/')) {
         curr = ostc->cache_root;
         tbx_stack_empty(tree, 0);
-    } else {
+        tbx_stack_insert_below(tree, curr);
+    } else {  //** Start from the bottom, which is already on the stack, so a .. goes up from it
+        tbx_stack_move_to_bottom(tree);
         curr = tbx_stack_get_current_data(tree);
     }
-    tbx_stack_move_to_bottom(tree);
-    tbx_stack_insert_below(tree, curr);
 
     loop = 0;
     while (fname[i] != 0) {
         //** Pick off any multiple /'s
-        prefix_len = i;
         for (start=i; fname[start] == '/' ; start++) {}
-        err = start;
+        err = (start > 0) ? start : -1;  //** For a miss.  A relative fname's first name is at 0, which would read as success
         log_printf(5, "loop=%d start=%d i=%d\n", loop, start, i);
         if (fname[start] == 0) {
             if (loop == 0) {  //** This is the first (and last) token so push the root on the stack
@@ -786,20 +769,26 @@ int _ostc_lio_cache_tree_walk(lio_object_service_fn_t *os, char *fname, tbx_stac
             goto finished;
         } else if (next->link) {  //** Got a link
             if (fname[i] != 0) { //** If not at the end we need to follow it
-                //** Walk to where it leads on a stack of its own and keep only the bottom element.  A relative link is
-                //** taken from the link's directory, the part of fname before it.
+                //** Walk to where it leads on a stack of its own.  A relative link starts from a copy of the path so
+                //** far, whose bottom is the link's directory.
                 tbx_stack_init(&rtree);
+                if (next->link[0] != '/') tbx_stack_dup(&rtree, tree);
                 //** The link isn't the terminal so the terminal's info doesn't apply to what it points to.  If that isn't
                 //** cached the walk fails, rather than making it with the wrong type and inode.
-                if ((merge_prefix_with_link(merged_prefix, fname, prefix_len, next->link) != 0) ||
-                    (_ostc_lio_cache_tree_walk(os, merged_prefix, &rtree, NULL, NULL, max_recurse-1) != 0)) {
+                if (_ostc_lio_cache_tree_walk(os, next->link, &rtree, NULL, NULL, max_recurse-1) != 0) {
                     tbx_stack_empty(&rtree, 0);
                     err = -1;
                     goto finished;
                 }
-                tbx_stack_move_to_bottom(&rtree);
-                next = tbx_stack_get_current_data(&rtree);  //** This will get placed as the next object on the stack
+
+                //** The path to where it leads replaces the path so far, so a .. later on goes up from there
+                tbx_stack_empty(tree, 0);
+                tbx_stack_dup(tree, &rtree);
                 tbx_stack_empty(&rtree, 0);
+                tbx_stack_move_to_bottom(tree);
+                curr = tbx_stack_get_current_data(tree);
+                loop++;
+                continue;
             }
         }
 
@@ -883,9 +872,12 @@ int _ostcdb_resolve_attr_link(lio_object_service_fn_t *os, tbx_stack_t *tree, ch
     }
     lo = NULL;
 
-    //** and pop the terminal which is up.  This will pop us up to the directory for the walk
+    //** A relative link starts from the object if it's a directory and from its directory otherwise, like on the
+    //** server, so pop anything else off.  The walk starts from the bottom.
     tbx_stack_move_to_bottom(&rtree);
-    tbx_stack_delete_current(&rtree, 1, 0);
+    lo = tbx_stack_get_current_data(&rtree);
+    if ((lo == NULL) || ((lo->ftype & OS_OBJECT_DIR_FLAG) == 0) || (lo->ftype & OS_OBJECT_SYMLINK_FLAG)) tbx_stack_delete_current(&rtree, 1, 0);
+    lo = NULL;
     if (_ostc_lio_cache_tree_walk(os, alink, &rtree, NULL, 0, OSTC_MAX_RECURSE) != 0) {
         if (i> -1) alink[i] = '/';
         goto finished;
