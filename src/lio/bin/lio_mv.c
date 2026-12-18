@@ -62,7 +62,11 @@ gop_op_status_t mv_fn(void *arg, int id)
     tbx_log_flush();
 
     //** Normalize the destination path
-    mv->dest_tuple.path = tbx_normalize_path(mv->dest_tuple.path, npath);
+    if (tbx_normalize_path(mv->dest_tuple.path, npath) == NULL) {
+        fprintf(stderr, "ERROR: Bad destination path %s\n", mv->dest_tuple.path);
+        return(gop_failure_status);
+    }
+    mv->dest_tuple.path = npath;
 
     status = gop_success_status;
 

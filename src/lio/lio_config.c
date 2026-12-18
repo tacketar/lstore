@@ -816,7 +816,9 @@ char *tuple_fname_helper(lio_config_t *lc, char *fname)
 
 //***************************************************************
 //  lio_path_resolve_base - Returns a  path tuple object
-//      containing the cred, lc, and path
+//      containing the cred, lc, and path.  If the path can't be parsed,
+//      has no file name, or its config can't be loaded, is_lio is -1
+//      and lc, creds and path are NULL.
 //***************************************************************
 
 lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
@@ -839,19 +841,17 @@ lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
     pp_section = NULL;
     hints_string = NULL;
     fname = NULL;
+    uri[0] = '\0';
     memset(&tuple, 0, sizeof(tuple));
 
     is_lio = lio_parse_path(lpath, &userid, &pp_mq, &pp_host, &pp_port, &pp_cfg, &pp_section, NULL, &fname, path_is_literal);
     if (is_lio == -1) { //** Can't parse the path
-        memset(&tuple, 0, sizeof(tuple));
-        goto finished;
+        goto unlocked;
     }
 
-    if (!fname) {
-        memset(&tuple, 0, sizeof(tuple));
-        is_lio = 0;
+    if (!fname) {  //** Nothing to resolve, e.g. "@:" or a relative path after it, which is taken as a config name
         fprintf(stderr, "lio_path_resolve_base:  ERROR: fname=NULL lpath=%s\n", lpath);
-        goto finished;
+        goto unlocked;
     }
 
     if ((lio_gc) && (!pp_mq) && (!pp_host) && (!pp_cfg) && (!pp_section) && (pp_port == 0)) { //** Check if we just have defaults if so use the global context
@@ -972,6 +972,7 @@ lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
 finished:
     apr_thread_mutex_unlock(_lc_lock);
 
+unlocked:  //** The early failures come here since they never took the lock
     if (pp_mq != NULL) tbx_free(pp_mq);
     if (pp_host != NULL) tbx_free(pp_host);
     if (pp_cfg != NULL) tbx_free(pp_cfg);
@@ -979,8 +980,8 @@ finished:
     if (userid != NULL) tbx_free(userid);
     if (hints_string) tbx_free(hints_string);
 
-    tuple.is_lio = is_lio;
-    log_printf(15, "END: uri=%s path=%s is_lio=%d\n", tuple.path, uri, tuple.is_lio);
+    tuple.is_lio = (tuple.lc == NULL) ? -1 : is_lio;  //** Every failure leaves the tuple cleared so flag it as bad
+    log_printf(15, "END: uri=%s path=%s is_lio=%d\n", uri, tuple.path, tuple.is_lio);
     return(tuple);
 }
 
@@ -1879,7 +1880,23 @@ void lio_print_object_type_options(FILE *fd, int obj_type_default)
 }
 
 //***************************************************************
-// lio_parse_path_options - Parses the path options
+// path_options_tuple_check - Quits like lio_option_values_check() if an -rp or -gp path couldn't be resolved
+//***************************************************************
+
+static void path_options_tuple_check(lio_path_tuple_t *tuple, const char *path)
+{
+    if (tuple->is_lio >= 0) return;
+
+    fprintf(stderr, "Unable to parse path: %s\n", path);
+    if (lio_gc) lio_shutdown();
+    exit(EINVAL);
+}
+
+//***************************************************************
+// lio_parse_path_options - Pulls the -rp/-gp path and -ro/-go object regex or glob options out of argv,
+//   leaving the other arguments in order.  An -rp or -gp path is resolved into tuple.  Returns 1 if any
+//   were found and 0 if not.  Like lio_option_values_check() it's for the command line tools: if an
+//   option is missing its value or its path can't be resolved, it says so, logs out and quits with EINVAL.
 //***************************************************************
 
 int lio_parse_path_options(int *argc, char **argv, int auto_mode, lio_path_tuple_t *tuple, lio_os_regex_table_t **rp, lio_os_regex_table_t **ro)
@@ -1896,20 +1913,26 @@ int lio_parse_path_options(int *argc, char **argv, int auto_mode, lio_path_tuple
     i=1;
     do {
         if (strcmp(argv[i], "-rp") == 0) { //** Regex for path
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             *tuple = lio_path_resolve(auto_mode, argv[i]);  //** Pick off the user/host
+            path_options_tuple_check(tuple, argv[i]);
             *rp = lio_os_regex2table(tuple->path);
             i++;
         } else if (strcmp(argv[i], "-ro") == 0) {  //** Regex for object
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             *ro = lio_os_regex2table(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-gp") == 0) {  //** Glob for path
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             *tuple = lio_path_resolve(auto_mode, argv[i]);  //** Pick off the user/host
+            path_options_tuple_check(tuple, argv[i]);
             *rp = lio_os_path_glob2regex(tuple->path);
             i++;
         } else if (strcmp(argv[i], "-go") == 0) {  //** Glob for object
+            lio_option_values_check(*argc, argv, i, 1);
             i++;
             *ro = lio_os_path_glob2regex(argv[i]);
             i++;

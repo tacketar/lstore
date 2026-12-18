@@ -147,6 +147,11 @@ int main(int argc, char **argv)
 
     //** Get the destination
     tuple = lio_path_resolve(lio_gc->auto_translate, argv[start_index]);
+    if (tuple.is_lio < 0) {
+        fprintf(stderr, "Unable to parse path: %s\n", argv[start_index]);
+        err = EINVAL;
+        goto finished;
+    }
     if (tuple.is_lio == 0) {
         if (enable_local == 1) {
             err = local_put(&tuple, bufsize, buffer, offset, len, truncate, cp_hints);

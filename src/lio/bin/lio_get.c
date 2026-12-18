@@ -141,6 +141,12 @@ int main(int argc, char **argv)
     while ((path = tbx_stdinarray_iter_next(it)) != NULL) {
         //** Get the source
         tuple = lio_path_resolve(lio_gc->auto_translate, path);
+        if (tuple.is_lio < 0) {
+            fprintf(stderr, "Unable to parse path: %s\n", path);
+            tbx_free(path);
+            return_code = EINVAL;
+            goto finished_early;
+        }
         tbx_free(path);
         if (tuple.is_lio == 0) {
             if (enable_local == 1) {
