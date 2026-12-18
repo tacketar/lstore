@@ -488,6 +488,7 @@ int tbx_sl_insert(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_data_t *data)
     int cmp;
     tbx_sl_ele_t *se;
     tbx_sl_node_t *sn;
+    tbx_sl_key_t *new_key;
     tbx_sl_node_t *ptr[SKIPLIST_MAX_LEVEL];
 
     memset(ptr, 0, sizeof(ptr));
@@ -495,11 +496,13 @@ int tbx_sl_insert(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_data_t *data)
     if (cmp == 0) {  //** Already a node with this value
         sn = ptr[0]->next[0];
         if (sl->allow_dups == 0) {  //** Replace the old data and its key, which may belong to the old data
+            //** Dup the new key 1st since it can live in the old data
+            new_key = (sn->key != key) ? sl->dup(key) : NULL;
             if (sn->ele.data != data) sl->data_free(sn->ele.data);
             sn->ele.data = data;
             if (sn->key != key) {
                 sl->key_free(sn->key);
-                sn->key = sl->dup(key);
+                sn->key = new_key;
             }
         } else {
             se = create_skiplist_ele();
