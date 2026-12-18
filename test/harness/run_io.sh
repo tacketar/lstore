@@ -47,8 +47,9 @@
 #**             with writes in pieces, a stalled reader and a byte corrupted on the wire)
 #**   toolbox   from the LStore build (BUILD_TESTS=ON): range_stack_test (the range lists lio_inspect keeps its bad
 #**             ranges in, merged and overlap only, bad input and an empty list), que_test (the que's order, bulk calls,
-#**             finished ques, TBX_QUE_BLOCK waits, how closedir stops its readdir thread, timed waits) and test_que
-#**             (producers and consumers through a small que) in 2 setups
+#**             finished ques, TBX_QUE_BLOCK waits, how closedir stops its readdir thread, timed waits), pigeon_test
+#**             (pigeon holes and coops against a model, rejected releases, an iterator on a shelf that's made again)
+#**             and test_que (producers and consumers through a small que) in 2 setups
 #**   counters  hit_test, ppage_test, user_test
 #**   rw        lio_rw_test with the write queue and with aio, if $HT_RW_PARAMS exists (default $HT_BUILD/rw_params.cfg)
 . "$(dirname "$0")/env.sh"
@@ -230,7 +231,7 @@ net() {
 toolbox() {
     echo "=== toolbox code on its own"
     local t p o x
-    for t in range_stack_test que_test; do
+    for t in range_stack_test que_test pigeon_test; do
         p=$HT_BUILD/$t; o=$HT_OUT/$t.out
         if [ -x "$p" ]; then
             echo "$t: $(timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
