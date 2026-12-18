@@ -18,16 +18,25 @@
 #ifndef ACCRE_ASSERT_RESULT_H_INCLUDED
 #define ACCRE_ASSERT_RESULT_H_INCLUDED
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <tbx/log.h>
 
 // Preprocessor macros
+
+//** FATAL_UNLESS - If expr is false the error goes to the log, stderr and stdout and the program aborts
 #define FATAL_UNLESS(expr)                                      \
     do {                                                        \
         if (!(expr)) {                                          \
             log_printf(-1, "Fatal Error in %s at %s:%d\n",      \
                             __FUNCTION__, __FILE__, __LINE__);  \
             tbx_log_flush();                                    \
+            fprintf(stderr, "Fatal Error in %s at %s:%d\n",     \
+                            __FUNCTION__, __FILE__, __LINE__);  \
+            fprintf(stdout, "Fatal Error in %s at %s:%d\n",     \
+                            __FUNCTION__, __FILE__, __LINE__);  \
+            fflush(stderr);                                     \
+            fflush(stdout);                                     \
             abort();                                            \
             exit(EXIT_FAILURE);                                 \
         }                                                       \
