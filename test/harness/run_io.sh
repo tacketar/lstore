@@ -39,8 +39,8 @@
 #**             check modes on files in both areas and on encrypted files with n_shift=1 and with no n_shift)
 #**   linear    linear_test.sh (the linear segment on the depots: plain, encrypted, from segment_linear_create(), and one
 #**             mk_linear makes)
-#**   net       ns_test (encrypted connections when the other end stalls reading or writing, on a local port with no
-#**             server)
+#**   net       ns_test (encrypted connections when the other end stalls reading or writing, the handshake with its
+#**             messages in pieces, plain clients, a failed key send and a reconnect, on a local port with no server)
 #**   counters  hit_test, ppage_test, user_test
 #**   rw        lio_rw_test with the write queue and with aio, if $HT_RW_PARAMS exists (default $HT_BUILD/rw_params.cfg)
 . "$(dirname "$0")/env.sh"
@@ -209,7 +209,7 @@ linear() {
     echo "=== the linear segment"; "$H/linear_test.sh"
 }
 net() {
-    echo "=== encrypted connections when the other end stalls"
+    echo "=== encrypted connections: stalls, the handshake and reconnects"
     local p o=$HT_OUT/ns_test.out
     if p=$(ht_prog ns_test); then
         echo "ns_test: $(timeout 120 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"

@@ -4,6 +4,15 @@
 //**   read stalls   The other end waits 3 s before a packet, inside a packet's size, and inside its ciphertext.
 //**   write stall   The other end doesn't read for 3 s while 8 MB is written through a small socket buffer.
 //**   controls      1 MB each way, so packets come over several socket reads, and 2 packets read 50 bytes at a time.
+//** Then the handshake and the server side, where one end is made by hand here:
+//**   handshake     The toolbox's server side with the client's packet and header each sent in 2 pieces 300 ms apart,
+//**                 and its client side with the server's key and header sent that way.  A packet then goes each way.
+//**   plain         The server side with plain clients, which mustn't be held up: one sends a command first and it
+//**                 has to arrive whole, one sends nothing and the handshake has to give up after its 100 ms.  Then a
+//**                 server read with a 1 s timeout has to take 1 s.
+//**   key fails     The server's send of its key fails.  The handshake has to give up at once, not wait for the header.
+//**   reconnect     One stream closed and connected again, encrypted both times.  The close has to free the
+//**                 encryption state, or the next connect drops it and it leaks.
 //** The other end builds the packets it sends in pieces itself, so this uses the toolbox's private network.h.
 //** usage: ns_test [port]      Default: the 1st free port from 47000 + (pid % 1000)*2
 #include <stdio.h>
@@ -18,17 +27,29 @@
 #include <tbx/net_sock.h>
 #include <tbx/transfer_buffer.h>
 #include <tbx/dns_cache.h>
+#include <tbx/io.h>
+#include <errno.h>
+#include <sys/uio.h>
 #include "network.h"
 
 #define BIG (1024*1024)
 #define WBIG (8*1024*1024)
 #define TOO_LONG 1.6     //** A 1 s read or write that takes longer than this waited past its timeout
+#define HDR crypto_secretstream_xchacha20poly1305_HEADERBYTES
+#define AB crypto_secretstream_xchacha20poly1305_ABYTES
+#define PK crypto_kx_PUBLICKEYBYTES
+#define PAUSE 300000     //** Between the 2 pieces of a handshake message
+#define HS_NOTHING 0.2   //** The handshake's 100 ms wait for a plain client that sends nothing.  Unfixed it was 0.31 s
+#define READ_1S 1.15     //** A server read with a 1 s timeout.  Unfixed it was 1.21 s
 
 static int port;
 static tbx_network_t *net;
 static pthread_barrier_t bar;
 static int nwrong = 0, nchecks = 0;
 static int srv_got, srv_bad;   //** What the other end read in a case, for the main thread to report
+static int hs_ok, hs_rn;       //** What the other end found in a handshake case
+static double hs_dt, hs_rdt;
+static char hs_line[100];
 
 #define WRONG(...) do { nwrong++; printf("    WRONG  "); printf(__VA_ARGS__); printf("\n"); } while (0)
 
@@ -77,6 +98,54 @@ static int write_all(tbx_ns_t *ns, char *buf, int len, double *maxdt, int *nzero
     return(put);
 }
 
+//** Plain I/O for the hand made end of a handshake case, each within 5 s
+static apr_time_t in5() { return apr_time_now() + apr_time_make(5, 0); }
+static int wr(tbx_ns_t *ns, void *p, int n) { tbx_tbuf_t tb; tbx_tbuf_single(&tb, n, p); return(tbx_ns_write_block(ns, in5(), &tb, 0, n) == NS_OK); }
+static int rd(tbx_ns_t *ns, void *p, int n) { tbx_tbuf_t tb; tbx_tbuf_single(&tb, n, p); return(tbx_ns_read_block(ns, in5(), &tb, 0, n) == NS_OK); }
+static int wr_pieces(tbx_ns_t *ns, unsigned char *p, int n, int first) { if (!wr(ns, p, first)) return(0); usleep(PAUSE); return(wr(ns, p + first, n - first)); }
+
+//** A packet of len c's sent or read by hand, laid out the way the toolbox does
+static int send_packet(tbx_ns_t *ns, crypto_secretstream_xchacha20poly1305_state *st, char c, int len)
+{
+    unsigned char d[2000], out[2100];
+    memset(d, c, len);
+    out[0] = len % 256; out[1] = (len / 256) % 256; out[2] = len / 65536;
+    crypto_secretstream_xchacha20poly1305_push(st, out + 3, NULL, d, len, NULL, 0, 0);
+    return(wr(ns, out, 3 + AB + len));
+}
+
+static int recv_packet(tbx_ns_t *ns, crypto_secretstream_xchacha20poly1305_state *st, char c, int len)
+{
+    unsigned char sz[3], cbuf[2100], d[2000], tag; int n, i;
+    if (!rd(ns, sz, 3)) return(0);
+    n = sz[0] + 256*sz[1] + 65536*sz[2];
+    if ((n != len) || !rd(ns, cbuf, AB + n)) return(0);
+    if (crypto_secretstream_xchacha20poly1305_pull(st, d, NULL, &tag, cbuf, AB + n, NULL, 0) != 0) return(0);
+    for (i=0; i<n; i++) if (d[i] != c) return(0);
+    return(1);
+}
+
+//** The toolbox end's side of the packets: 1000 of out, then 500 of in
+static int tb_trade(tbx_ns_t *ns, char out, char in)
+{
+    char b[1000]; tbx_tbuf_t tb; int i;
+    memset(b, out, 1000); tbx_tbuf_single(&tb, 1000, b);
+    if (tbx_ns_write_block(ns, in5(), &tb, 0, 1000) != NS_OK) return(0);
+    memset(b, 0, 1000);
+    if (tbx_ns_read_block(ns, in5(), &tb, 0, 500) != NS_OK) return(0);
+    for (i=0; i<500; i++) if (b[i] != in) return(0);
+    return(1);
+}
+
+//** Fails a socket write of exactly a public key while fail_key is set.  Only the server's key send is that size
+static volatile int fail_key = 0, key_fails = 0;
+static ssize_t (*real_writev)(int fd, const struct iovec *iov, int iovcnt);
+static ssize_t fake_writev(int fd, const struct iovec *iov, int iovcnt)
+{
+    if (fail_key && (iovcnt == 1) && (iov[0].iov_len == PK)) { key_fails++; errno = EPIPE; return(-1); }
+    return(real_writev(fd, iov, iovcnt));
+}
+
 //** The other end
 static void raw_send(tbx_ns_t *ns, unsigned char *p, int len)
 {
@@ -107,6 +176,84 @@ static tbx_ns_t *srv_accept()
 }
 
 static void srv_done(tbx_ns_t *ns) { pthread_barrier_wait(&bar); tbx_ns_close(ns); tbx_ns_destroy(ns); }
+
+//** A connection with no handshake, for the handshake cases
+static tbx_ns_t *plain_accept()
+{
+    tbx_ns_t *ns = tbx_ns_new();
+    if (tbx_network_wait_for_connection(net, 10) <= 0) die("no connection came");
+    if (tbx_network_accept_pending_connection(net, 0, ns) != 0) die("the accept failed");
+    return(ns);
+}
+
+//** The toolbox's server handshake, timed
+static int srv_handshake(tbx_ns_t *ns, int want_encrypted)
+{
+    double t0 = now();
+    int err = tbx_ns_encrypt_server_handshake(ns);
+    hs_dt = now() - t0;
+    return((err == 0) && (tbx_ns_encrypt_status(ns) == want_encrypted));
+}
+
+//** The other end's half of the handshake cases
+static void other_end_handshakes(unsigned char *p)
+{
+    tbx_ns_t *ns; tbx_tbuf_t tb; tbx_ns_timeout_t dt; double t0; int ok, k, st, n, err;
+    unsigned char pk[PK], sk[PK], rpk[PK], rx[crypto_kx_SESSIONKEYBYTES], tx[crypto_kx_SESSIONKEYBYTES];
+    unsigned char first[8+PK], h_in[HDR], h_out[HDR];
+    crypto_secretstream_xchacha20poly1305_state sr, sw;
+
+    //** The client's messages in pieces: this is the toolbox's server side
+    ns = plain_accept();
+    hs_ok = srv_handshake(ns, 1);
+    if (hs_ok) hs_ok = tb_trade(ns, 'S', 'c');
+    pthread_barrier_wait(&bar); tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** The server's messages in pieces: this is a server made by hand
+    ns = plain_accept();
+    ok = rd(ns, first, 8 + PK) && (memcmp(first, "ENCYRPT:", 8) == 0);
+    if (ok) { memcpy(rpk, first + 8, PK); crypto_kx_keypair(pk, sk); ok = wr_pieces(ns, pk, PK, 10); }
+    if (ok) ok = (crypto_kx_server_session_keys(rx, tx, pk, sk, rpk) == 0);
+    if (ok) ok = rd(ns, h_in, HDR);
+    if (ok) {
+        crypto_secretstream_xchacha20poly1305_init_pull(&sr, h_in, rx);
+        crypto_secretstream_xchacha20poly1305_init_push(&sw, h_out, tx);
+        ok = wr_pieces(ns, h_out, HDR, 8);
+    }
+    if (ok) ok = recv_packet(ns, &sr, 'S', 1000) && send_packet(ns, &sw, 'c', 500);
+    hs_ok = ok;
+    pthread_barrier_wait(&bar); tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** A plain client's command: this is the toolbox's server side, the same from here on
+    ns = plain_accept();
+    hs_ok = srv_handshake(ns, 0);
+    memset(hs_line, 0, sizeof(hs_line)); tbx_tbuf_single(&tb, sizeof(hs_line), hs_line); tbx_ns_timeout_set(&dt, 1, 0);
+    for (k=0, st=0; (k<5) && (st == 0); k++) tbx_ns_readline_raw(ns, &tb, 0, sizeof(hs_line), dt, &st);
+    if (st != 1) hs_line[0] = 0;
+    pthread_barrier_wait(&bar); tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** A plain client that sends nothing, then a read with a 1 s timeout
+    ns = plain_accept();
+    hs_ok = srv_handshake(ns, 0);
+    tbx_tbuf_single(&tb, sizeof(hs_line), hs_line); tbx_ns_timeout_set(&dt, 1, 0);
+    t0 = now(); hs_rn = tbx_ns_read(ns, &tb, 0, 10, dt); hs_rdt = now() - t0;
+    pthread_barrier_wait(&bar); tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** The key send fails.  The handshake has to return an error and leave the connection plain
+    ns = plain_accept();
+    key_fails = 0; fail_key = 1;
+    t0 = now(); err = tbx_ns_encrypt_server_handshake(ns); hs_dt = now() - t0;
+    fail_key = 0;
+    hs_ok = (err != 0) && (key_fails > 0) && (tbx_ns_encrypt_status(ns) == 0);
+    pthread_barrier_wait(&bar); tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** Reconnect: 100 bytes on each of 2 connections
+    for (k=0; k<2; k++) {
+        ns = srv_accept();
+        n = make_packet(ns, 0, 100, p); raw_send(ns, p, n);
+        srv_done(ns);
+    }
+}
 
 static void *other_end(void *arg)
 {
@@ -144,6 +291,8 @@ static void *other_end(void *arg)
     n = make_packet(ns, 0, 100, p); n += make_packet(ns, 100, 200, p + n); raw_send(ns, p, n);
     srv_done(ns);
 
+    other_end_handshakes(p);
+
     free(p); free(buf);
     return(NULL);
 }
@@ -173,6 +322,96 @@ static void read_stall(const char *what)
     cli_done(ns);
 }
 
+//** A connection, encrypted or not, that doesn't die if the connect or handshake fails
+static tbx_ns_t *try_connect(int encrypt, int *ok)
+{
+    tbx_ns_t *ns = tbx_ns_new(); tbx_ns_timeout_t dt;
+    tbx_ns_sock_config(ns, 0); if (encrypt) tbx_ns_encrypt_enable(ns); tbx_ns_timeout_set(&dt, 5, 0);
+    *ok = ((tbx_ns_connect(ns, "127.0.0.1", port, dt) == 0) && (tbx_ns_encrypt_status(ns) == encrypt));
+    return(ns);
+}
+
+//** This end's half of the handshake cases
+static void handshakes(char *buf)
+{
+    tbx_ns_t *ns; tbx_ns_timeout_t dt; double maxdt; int ok, k, nz, got, enc_left;
+    unsigned char pk[PK], sk[PK], rpk[PK], rx[crypto_kx_SESSIONKEYBYTES], tx[crypto_kx_SESSIONKEYBYTES];
+    unsigned char first[8+PK], h_in[HDR], h_out[HDR];
+    crypto_secretstream_xchacha20poly1305_state sr, sw;
+
+    //** The client's messages in pieces: this is a client made by hand
+    nchecks++;
+    ns = try_connect(0, &ok);
+    crypto_kx_keypair(pk, sk);
+    memcpy(first, "ENCYRPT:", 8); memcpy(first + 8, pk, PK);   //** The encrypt command, then the key
+    if (ok) ok = wr_pieces(ns, first, 8 + PK, 3);
+    if (ok) ok = rd(ns, rpk, PK);
+    if (ok) ok = (crypto_kx_client_session_keys(rx, tx, pk, sk, rpk) == 0);
+    if (ok) { crypto_secretstream_xchacha20poly1305_init_push(&sw, h_out, tx); ok = wr_pieces(ns, h_out, HDR, 10); }
+    if (ok) ok = rd(ns, h_in, HDR);
+    if (ok) { crypto_secretstream_xchacha20poly1305_init_pull(&sr, h_in, rx); ok = recv_packet(ns, &sr, 'S', 1000) && send_packet(ns, &sw, 'c', 500); }
+    pthread_barrier_wait(&bar);
+    printf("  handshake, client in pieces   the handshake and packets: %s at the client, %s at the server\n", ok ? "ok" : "FAILED", hs_ok ? "ok" : "FAILED");
+    if (!ok || !hs_ok) WRONG("handshake, client in pieces: the handshake or the packets after it failed");
+    tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** The server's messages in pieces: this is the toolbox's client side
+    nchecks++;
+    ns = try_connect(1, &ok);
+    if (ok) ok = tb_trade(ns, 'S', 'c');
+    pthread_barrier_wait(&bar);
+    printf("  handshake, server in pieces   the handshake and packets: %s at the client, %s at the server\n", ok ? "ok" : "FAILED", hs_ok ? "ok" : "FAILED");
+    if (!ok || !hs_ok) WRONG("handshake, server in pieces: the handshake or the packets after it failed");
+    tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** A plain client's command
+    nchecks++;
+    ns = try_connect(0, &ok);
+    if (ok) ok = wr(ns, "1 2 hello\n", 10);
+    pthread_barrier_wait(&bar);
+    printf("  plain, a command first        the handshake took %.2f s, %s; the server read \"%s\"\n", hs_dt, hs_ok ? "not encrypted" : "WRONG STATE", hs_line);
+    if (!ok || !hs_ok || (hs_dt > 0.5) || (strcmp(hs_line, "1 2 hello") != 0)) WRONG("plain, a command first: it was held up or lost");
+    tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** A plain client that sends nothing
+    nchecks++;
+    ns = try_connect(0, &ok);
+    pthread_barrier_wait(&bar);
+    printf("  plain, nothing sent           the handshake took %.2f s, %s; then a 1 s read got %d bytes in %.2f s\n", hs_dt, hs_ok ? "not encrypted" : "WRONG STATE", hs_rn, hs_rdt);
+    if (!ok || !hs_ok || (hs_dt > HS_NOTHING)) WRONG("plain, nothing sent: the handshake took %.2f s, past its 100 ms", hs_dt);
+    if ((hs_rn != 0) || (hs_rdt > READ_1S)) WRONG("plain, nothing sent: the server's 1 s read took %.2f s", hs_rdt);
+    tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** The server's key send fails.  This end sends its packet, then nothing
+    nchecks++;
+    ns = try_connect(0, &ok);
+    crypto_kx_keypair(pk, sk);
+    memcpy(first, "ENCYRPT:", 8); memcpy(first + 8, pk, PK);
+    if (ok) ok = wr(ns, first, 8 + PK);
+    pthread_barrier_wait(&bar);
+    printf("  key send fails                the handshake gave up after %.2f s, %s (key sends failed: %d)\n", hs_dt, hs_ok ? "with an error" : "WRONG STATE", key_fails);
+    if (!ok || !hs_ok || (hs_dt > 0.5)) WRONG("key send fails: the handshake didn't stop at once with an error");
+    tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** Reconnect: one stream closed and connected again, the way hportal does
+    nchecks++;
+    ns = tbx_ns_new(); tbx_ns_timeout_set(&dt, 5, 0); ok = 1; enc_left = 0;
+    for (k=0; k<2; k++) {
+        tbx_ns_sock_config(ns, 0); tbx_ns_encrypt_enable(ns);
+        if ((tbx_ns_connect(ns, "127.0.0.1", port, dt) != 0) || (tbx_ns_encrypt_status(ns) != 1)) ok = 0;
+        pthread_barrier_wait(&bar);
+        got = read_all(ns, buf, 100, 0, &maxdt, &nz);
+        if ((got != 100) || (count_bad(buf, 0, 100) != 0)) ok = 0;
+        pthread_barrier_wait(&bar);
+        tbx_ns_close(ns);
+        if (ns->enc != NULL) enc_left++;
+    }
+    tbx_ns_destroy(ns);
+    printf("  reconnect                     2 encrypted connections on 1 stream: %s; encryption state left after a close: %d of 2\n", ok ? "ok" : "FAILED", enc_left);
+    if (!ok) WRONG("reconnect: a connection or its packet failed");
+    if (enc_left) WRONG("reconnect: the close left the encryption state, so the next connect drops it and it leaks");
+}
+
 static int bind_port(int want)
 {
     tbx_ns_t *bns;
@@ -192,6 +431,7 @@ int main(int argc, char **argv)
 
     apr_initialize(); tbx_dnsc_startup_sized(10);
     if (sodium_init() < 0) die("sodium_init failed");
+    real_writev = tbx_io_writev; tbx_io_writev = fake_writev;   //** For the key send fails case
     net = tbx_network_new();
     port = bind_port((argc > 1) ? atoi(argv[1]) : 0);
     if (port < 0) die("no port to listen on");
@@ -229,6 +469,8 @@ int main(int argc, char **argv)
     printf("  2 packets, 50 bytes a read    got %d bytes, %d wrong\n", got, nbad);
     if ((got != 300) || (nbad != 0)) WRONG("2 packets: the data didn't come through");
     cli_done(ns);
+
+    handshakes(buf);
 
     pthread_join(th, NULL);
     printf("RESULT: %s (%d wrong of %d)\n", (nwrong == 0) ? "PASS" : "FAIL", nwrong, nchecks);
