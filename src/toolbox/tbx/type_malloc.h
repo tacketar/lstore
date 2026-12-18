@@ -56,8 +56,8 @@ TBX_API void tbx_type_malloc_stats_printf(FILE *fd);
 #define tbx_type_malloc(var, type, count) \
             do { \
                 var = (type *)_tm_wrap_malloc((count) * sizeof(type)); \
-                memset(var, 0, (count)*sizeof(type)); \
                 FATAL_UNLESS(var != NULL); \
+                memset(var, 0, (count)*sizeof(type)); \
             } while(0) \
 
 #define tbx_type_realloc(var, type, count) \
