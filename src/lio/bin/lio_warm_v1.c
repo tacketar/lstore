@@ -607,7 +607,7 @@ int main(int argc, char **argv)
         line_end = (mrid->bad == 0) ? "\n" : "  RID_ERR\n";
         rkey = tbx_inip_get_string(ifd, mrid->rid_key, "ds_key", mrid->rid_key);
         info_printf(lio_ifd, 0, "%-40s  %s  %s   %10" PXOT "  %10" PXOT "  %10" PXOT "%s", rkey,
-                    tbx_stk_pretty_print_double_with_scale_full(1024, (double)mrid->nbytes, ppbuf, 1),  tbx_stk_pretty_print_double_with_scale_full(1024, dtime, ppbuf, 12),
+                    tbx_stk_pretty_print_double_with_scale_full(1024, (double)mrid->nbytes, ppbuf, 1),  tbx_stk_pretty_print_double_with_scale_full(1024, dtime, ppbuf2, 1),
                     total, mrid->good, mrid->bad, line_end);
         tbx_free(rkey);
     }
