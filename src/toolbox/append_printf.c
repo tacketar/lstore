@@ -63,29 +63,37 @@ int tbx_append_printf(char *buffer, int *used, int nbytes, const char *fmt, ...)
 
 //***************************************************************************
 // tbx_alloc_append_printf - Appends data to the end of a string and automatically grows
-//     the the buffer and updates the length
+//     the buffer and updates the length.  If *nbytes is 0 the buffer is allocated.
+//     The buffer at least doubles when it grows.  Returns the number of characters
+//     appended, or a negative value if the format is bad.
 //***************************************************************************
 
 int tbx_alloc_append_printf(char **buffer, int *used, int *nbytes, const char *fmt, ...)
 {
-    va_list args;
-    int n;
-    int len = *used;
+    va_list args, acopy;
+    int n, need;
 
-    if (*nbytes == 0) {
-        *nbytes = 256;
-        tbx_type_malloc(*buffer, char, *nbytes);
-    }
-
+    //** See how much room it takes.  vsnprintf() uses up its va_list so it gets a copy
     va_start(args, fmt);
-again:
-    n = append_printf_valist(*buffer, used, *nbytes, fmt, args);
+    va_copy(acopy, args);
+    n = vsnprintf(NULL, 0, fmt, acopy);
+    va_end(acopy);
     if (n < 0) {
-        *used = len;
-        *nbytes = 2 * (*nbytes) + n;
-        tbx_type_realloc(*buffer, char, *nbytes);
-        goto again;
+        va_end(args);
+        return(n);
     }
+
+    //** Make room for it and the NULL terminator
+    need = *used + n + 1;
+    if (*nbytes == 0) {
+        *nbytes = (need > 256) ? need : 256;
+        tbx_type_malloc(*buffer, char, *nbytes);
+    } else if (need > *nbytes) {
+        *nbytes = (need > 2*(*nbytes)) ? need : 2*(*nbytes);
+        tbx_type_realloc(*buffer, char, *nbytes);
+    }
+
+    n = append_printf_valist(*buffer, used, *nbytes, fmt, args);
     va_end(args);
 
     return(n);
