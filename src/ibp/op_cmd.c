@@ -123,13 +123,13 @@ gop_op_status_t gop_readline_with_timeout(tbx_ns_t *ns, char *buffer, int size, 
     tbx_tbuf_single(&tbuf, size, buffer);
     pos = 0;
     end_time = gop_get_end_time(gop, &state);
-    while ((err == 0) && (apr_time_now() <= end_time) && (nleft > 0)) {
+    while ((err == 0) && (apr_time_now() <= end_time) && (nleft > 1)) {  //** The last byte is for the NUL
         n = tbx_ns_readline_raw(ns, &tbuf, pos, nleft, dt, &err);
         nleft = nleft - n;
         nbytes = nbytes + n;
-        pos = pos + nbytes;
+        pos = pos + n;
         log_printf(15, "readline_with_timeout: nbytes=%d nleft=%d err=%d time=" TT " end_time=" TT " ns=%d buffer=%s\n", nbytes, nleft, err, apr_time_now(), end_time, tbx_ns_getid(ns), buffer);
-        if (nleft > 0) end_time = gop_get_end_time(gop, &state);
+        if (nleft > 1) end_time = gop_get_end_time(gop, &state);
     }
 
     if (err > 0) {
@@ -138,7 +138,7 @@ gop_op_status_t gop_readline_with_timeout(tbx_ns_t *ns, char *buffer, int size, 
         log_printf(15, "readline_with_timeout: END nbytes=%d command=%s\n", nbytes, buffer);
     } else {
         if (err == 0) {
-            if (nbytes < size) {
+            if (nbytes < size-1) {
                 log_printf(15, "readline_with_timeout: END Client timeout time=" TT " end_time=" TT "ns=%d\n", apr_time_now(), end_time, tbx_ns_getid(ns));
             } else {
                 log_printf(0, "readline_with_timeout:  END Out of sync issue!! nbytes=%d size=%d ns=%d\n", nbytes, size, tbx_ns_getid(ns));
