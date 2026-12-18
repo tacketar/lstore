@@ -95,7 +95,7 @@ int check_ends(tbx_stack_t *stack)
 }
 
 //**************************************
-// stack_size - Returns the number of elements in the stack
+// tbx_stack_count - Returns the number of elements in the stack
 //**************************************
 
 int tbx_stack_count(tbx_stack_t *stack)
@@ -114,7 +114,7 @@ void *tbx_stack_ele_get_data(tbx_stack_ele_t *ele)
 }
 
 //**************************************
-// get_stack_ele_data - Modifies the data associated with a tbx_stack_ele_t structure
+// set_stack_ele_data - Sets the data associated with a tbx_stack_ele_t structure
 //**************************************
 
 void set_stack_ele_data(tbx_stack_ele_t *ele, void *data)
@@ -198,7 +198,8 @@ void tbx_stack_push(tbx_stack_t *stack, void *data)
 }
 
 //***************************************************
-// pop - push an element on top of the stack
+// pop_link - Unlinks the top element and returns it, or NULL if the stack
+//     is empty.  The new top becomes the current element.
 //***************************************************
 
 tbx_stack_ele_t *pop_link(tbx_stack_t *stack)
@@ -209,7 +210,9 @@ tbx_stack_ele_t *pop_link(tbx_stack_t *stack)
 }
 
 //***************************************************
-// tbx_stack_pop - Pop an element off the TOP of the stack
+// tbx_stack_pop - Pop an element off the TOP of the stack and return its
+//     data, or NULL if the stack is empty.  The new top becomes the current
+//     element.
 //***************************************************
 
 void *tbx_stack_pop(tbx_stack_t *stack)
@@ -228,7 +231,9 @@ void *tbx_stack_pop(tbx_stack_t *stack)
 }
 
 //***************************************************
-// tbx_stack_pop_bottom - Pop an element of the BOTTOM of the stack
+// tbx_stack_pop_bottom - Pop an element off the BOTTOM of the stack and return
+//     its data, or NULL if the stack is empty.  The new bottom becomes the
+//     current element.
 //***************************************************
 
 void *tbx_stack_pop_bottom(tbx_stack_t *stack)
@@ -462,6 +467,7 @@ int tbx_stack_link_insert_above(tbx_stack_t *stack, tbx_stack_ele_t *ele)
         stack->curr = ele;
         return(1);
     } else if (stack->top) {
+        log_printf(0, "ERROR: Can't determine position since there's no current element! move_ends=%d\n", move_ends);
         return(0);         // Can't determine position since curr=NULL
     } else {
         tbx_stack_link_push(stack, ele);
