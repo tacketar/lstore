@@ -161,7 +161,7 @@ gop_op_status_t rcc_response_get_config(void *task_arg, int tid)
     f = gop_mq_msg_next(task->response);
     gop_mq_get_frame(f, (void **)&config, &n_config);
     if (n_config > 0) {
-        log_printf(5, "n_config=%d config=%s\n", n_config, config);
+        log_printf(5, "n_config=%d config=%.*s\n", n_config, n_config, config);  //** The frame may not be terminated
     } else {
         log_printf(5, "n_config=%d config=NULL\n", n_config);
     }
