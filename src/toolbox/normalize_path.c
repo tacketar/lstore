@@ -14,7 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -23,10 +22,10 @@ limitations under the License.
 #include <tbx/type_malloc.h>
 
 //*****************************************************************************************
-// tbx_normalize_check_make -Makes a normalized check regex for use
+// tbx_normalize_check_make - Makes the regex tbx_path_is_normalized() uses.  Returns NULL if it can't be compiled
 //*****************************************************************************************
 
-regex_t *tbx_normalize_check_make()
+regex_t *tbx_normalize_check_make(void)
 {
     int err;
     regex_t *r;
@@ -43,7 +42,7 @@ regex_t *tbx_normalize_check_make()
 }
 
 //*****************************************************************************************
-// tbx_normalize_check_destroy - Destroys a normalized check regex for use
+// tbx_normalize_check_destroy - Destroys a regex from tbx_normalize_check_make()
 //*****************************************************************************************
 
 void tbx_normalize_check_destroy(regex_t *r)
@@ -56,7 +55,8 @@ void tbx_normalize_check_destroy(regex_t *r)
 
 //*****************************************************************************************
 // tbx_path_is_normalized - Quickly determines if the given path is in normalized form.
-//    Since this is just a check the path can be relative or absolute
+//    Since this is just a check the path can be relative or absolute.  Returns 1 if it is and 0 if it
+//    isn't or the check fails
 //*****************************************************************************************
 
 int tbx_path_is_normalized(regex_t *r, const char *path)
@@ -69,10 +69,10 @@ int tbx_path_is_normalized(regex_t *r, const char *path)
 }
 
 //*****************************************************************************************
-// tbx_normalize_path - Normalizes an absolute path into buffer, which has to hold strlen(path)+1 bytes.
-//     Repeated '/'s, "." and a trailing '/' are dropped, and each ".." removes the name before it.  This is
-//     by name only: nothing is looked up, so a symlink isn't followed.  Returns buffer, or NULL if the path
-//     isn't absolute or a ".." goes above the root.
+// tbx_normalize_path - Normalizes an absolute path into buffer, which has to hold strlen(path)+1 bytes and
+//     can't be path itself.  Repeated '/'s, "." and a trailing '/' are dropped, and each ".." removes the
+//     name before it.  This is by name only: nothing is looked up, so a symlink isn't followed.  Returns
+//     buffer, or NULL if the path isn't absolute or a ".." goes above the root.
 //*****************************************************************************************
 
 char *tbx_normalize_path(const char *path, char *buffer)
@@ -81,7 +81,6 @@ char *tbx_normalize_path(const char *path, char *buffer)
 
     if (path[0] != '/') return(NULL);
 
-    spos = 0;
     dpos = 0;  //** buffer[0:dpos-1] has the names so far, each with its leading '/'
     i = 0;
     while (path[i] != '\0') {

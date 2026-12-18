@@ -25,7 +25,7 @@ limitations under the License.
 extern "C" {
 #endif
 
-TBX_API regex_t *tbx_normalize_check_make();
+TBX_API regex_t *tbx_normalize_check_make(void);
 TBX_API void tbx_normalize_check_destroy(regex_t *r);
 TBX_API int tbx_path_is_normalized(regex_t *r, const char *path);
 TBX_API char *tbx_normalize_path(const char *path, char *buffer);
