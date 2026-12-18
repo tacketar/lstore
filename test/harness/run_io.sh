@@ -2,7 +2,8 @@
 #** Regression run for reads, writes, truncates, appends, copies, the cache and its counters, and the wrapper.
 #** Needs a server.
 #** usage: run_io.sh [section ...]      Default: all of them, in this order
-#**   symlinks  sym_test in both areas with five setups, sym_test lock with lock modes 1 and 2, psym.sh
+#**   symlinks  sym_test in both areas with five setups (rel is relative links in the middle of a path), sym_test lock
+#**             with lock modes 1 and 2, psym.sh
 #**   race      race_test: closes racing the write queue, truncate hangs, reads past the end (lio_read_ex() stops there
 #**             like pread(), and reads that lost a race with a truncate), failed writes and appends,
 #**             the stream buffer on and off, flushes, the write queue with read only handles, after the handle that
@@ -65,7 +66,7 @@ a() { timeout 290 "$HT_BIN/append_test" -c "$HT_CFG" -log "$HT_OUT/append_test.l
 symlinks() {
     echo "=== symlinks"
     declare -A S=([default]="" [stream]="$ON" [nocache]="$DIRECT" [timecache]="$TC" [wq]="--ini-hint-add lfs/n_merge=64")
-    for d in normal encrypted; do for s in default stream nocache timecache wq; do for m in "share 0" "fs 0" "stress 8"; do
+    for d in normal encrypted; do for s in default stream nocache timecache wq; do for m in "share 0" "fs 0" "stress 8" "rel 0"; do
         echo "$d $s ${m% *}: $("$H/sym_test.sh" $d $m ${S[$s]} | grep -aE 'WRONG|RESULT|SUMM|Failed|rc=1|sym_test_' | grep -v 'rc=0' | head -4 | tr '\n' '|')"
     done; done; done
     echo "=== symlinks with internal locks"

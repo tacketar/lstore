@@ -1,6 +1,6 @@
 #!/bin/bash
 #** Runs one sym_test mode in its own LStore directory, <area>/sym_test_<tag>, which is removed afterwards.
-#** usage: sym_test.sh normal|encrypted MODE N [LIO options]     MODE is share, fs, stress or lock.  N is the stress run's seconds
+#** usage: sym_test.sh normal|encrypted MODE N [LIO options]     MODE is share, fs, stress, lock or rel.  N is the stress run's seconds
 #** LINES_MAX=n limits the lines shown.  The full output is in $HT_OUT/sym_test.out
 . "$(dirname "$0")/env.sh"
 
