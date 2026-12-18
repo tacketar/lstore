@@ -610,30 +610,21 @@ gop_op_status_t lio_mkpath_fn(void *arg, int id)
 {
     lio_mk_mv_rm_t *op = (lio_mk_mv_rm_t *)arg;
     gop_op_status_t status;
-    regex_t *np_regex;
     char fullpath[OS_PATH_MAX];
     char *curr, *next;
-    int exists, ftype, n;
+    int exists, ftype;
 
     //** See if we get lucky and all the intervening directories already exist
     status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, op->src_path, op->type, op->ex, op->id, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
     if (status.op_status == OP_STATE_SUCCESS) return(status);  //** Got lucky so kick out
 
-    //** Ok we have to normalize the path and recurse down making the intermediate directories
-    np_regex = tbx_normalize_check_make();  //** Make the regex for seeing if we need to simplify the path
-    if (tbx_path_is_normalized(np_regex, op->src_path) == 0) { //** Got to normalize it first
-        if (tbx_normalize_path(op->src_path, fullpath) == NULL) {
-            notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_mkpath_fn - tbx_normalize_path error! path=%s\n", op->src_path);
-            status = gop_failure_status;
-            goto finished;
-        }
-    } else {
-        strncpy(fullpath, op->src_path, sizeof(fullpath)-1); fullpath[sizeof(fullpath)-1] = 0;
+    //** Ok we have to normalize the path and recurse down making the intermediate directories.  This also
+    //** drops a trailing '/' so it isn't taken as another level
+    if (tbx_normalize_path(op->src_path, fullpath) == NULL) {
+        notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_mkpath_fn - tbx_normalize_path error! path=%s\n", op->src_path);
+        status = gop_failure_status;
+        goto finished;
     }
-
-    //** A trailing '/' isn't another level
-    n = strlen(fullpath);
-    while ((n > 1) && (fullpath[n-1] == '/')) { n--; fullpath[n] = '\0'; }
 
     //** Cycle through the intermediate directories making the ones that are missing
     curr = fullpath;
@@ -666,7 +657,6 @@ gop_op_status_t lio_mkpath_fn(void *arg, int id)
     status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, fullpath, op->type, op->ex, op->id, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
 
 finished:
-    tbx_normalize_check_destroy(np_regex);
     return(status);
 }
 
