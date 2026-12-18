@@ -34,7 +34,10 @@ regex_t *tbx_normalize_check_make()
     tbx_type_malloc(r, regex_t, 1);
 
     err = regcomp(r, "(^\\./)|(^\\.\\./)|(/\\.\\./)|(/\\./)|(//)|(/$)|(/\\.$)|(/\\.\\.$)", REG_NOSUB|REG_EXTENDED);
-    if (err) return(NULL);
+    if (err) {
+        tbx_free(r);
+        return(NULL);
+    }
 
     return(r);
 }
@@ -52,7 +55,7 @@ void tbx_normalize_check_destroy(regex_t *r)
 }
 
 //*****************************************************************************************
-// tbx_path_is_normalized - Quickly dtermines if the given path is in normalized form.
+// tbx_path_is_normalized - Quickly determines if the given path is in normalized form.
 //    Since this is just a check the path can be relative or absolute
 //*****************************************************************************************
 
@@ -66,22 +69,20 @@ int tbx_path_is_normalized(regex_t *r, const char *path)
 }
 
 //*****************************************************************************************
-// tbx_normalize_path - Normalizes a path.  The path must be an absolute path.
-//     buffer should be as large as path and is used to store the updated path
+// tbx_normalize_path - Normalizes an absolute path into buffer, which has to hold strlen(path)+1 bytes.
+//     Repeated '/'s, "." and a trailing '/' are dropped, and each ".." removes the name before it.  This is
+//     by name only: nothing is looked up, so a symlink isn't followed.  Returns buffer, or NULL if the path
+//     isn't absolute or a ".." goes above the root.
 //*****************************************************************************************
 
 char *tbx_normalize_path(const char *path, char *buffer)
 {
     int i, dpos, spos, n;
-    int dirpos[100], ndir;
 
     if (path[0] != '/') return(NULL);
 
-    ndir = 0;
-    dirpos[ndir] = 0;
-
     spos = 0;
-    dpos = 0;
+    dpos = 0;  //** buffer[0:dpos-1] has the names so far, each with its leading '/'
     i = 0;
     while (path[i] != '\0') {
         //** We start on a '/' so see if there are any more
@@ -100,27 +101,20 @@ char *tbx_normalize_path(const char *path, char *buffer)
         if ((n == 1) && (path[spos] == '.')) { //** Match: /./
             continue;  //** Just drop the token
         } else if ((n == 2) && (path[spos] == '.') && (path[spos+1] == '.')) { //** Match: /../
-            //** Need to roll baack an entry
-            if (ndir == 0) return(NULL);
-            ndir--;
-            dpos = dirpos[ndir];
-            buffer[dpos] = '\0';
+            //** Drop the last name by backing up to its '/'.  buffer starts with one if it has anything
+            if (dpos == 0) return(NULL);  //** Above the root
+            do {
+                dpos--;
+            } while (buffer[dpos] != '/');
         } else { //** Just a normal token to store
             memcpy(buffer + dpos, path + spos - 1, n+1);  //** Copy over the initial '/'
-
-            //** Update the dir table
-            dirpos[ndir] = dpos;
-            ndir++;
-
             dpos += n+1;  //** And the destination pos
         }
     }
 
-    if (dpos == 0) {
+    if (dpos == 0) {  //** It's the root
         buffer[0] = '/';
         buffer[1] = '\0';
-    } else if (buffer[dpos] == '/') {
-        buffer[dpos] = '\0';
     } else {
         buffer[dpos] = '\0';
     }
