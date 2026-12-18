@@ -3027,6 +3027,7 @@ int _alog_transfer_data(char *fname)
     if (err != 0) {
         log_printf(0, "_alog_transfer_Data: Can't connect to %s:%d!\n",
                    global_config->server.alog_host, global_config->server.alog_port);
+        tbx_ns_destroy(ns);
         return (1);
     }
 
