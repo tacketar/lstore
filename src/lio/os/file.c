@@ -1265,8 +1265,13 @@ int rename_object(lio_object_service_fn_t *os, const char *sobj, const char *dob
 //      "realpath" in LStore
 //      include_basename = 1 means to realpath the provided path
 //      include_basename = 0 means drop the basename and realpath the parent
-//                           and add the basename back.
-//      if NO path can be resolved NULL is returned and rpath is an empty string
+//                           and add the basename back.  A basename of . or ..
+//                           isn't a name in the parent, so then all of it is
+//                           resolved.
+//      if NO path can be resolved NULL is returned and rpath is an empty string.
+//      The same goes for a path that resolves outside the namespace, like
+//      a .. above the root or a symlink that leads out of it.  The root is
+//      always "/".
 //*************************************************************
 
 char *_osf_realpath(lio_object_service_fn_t *os, const char *path, char *rpath, int include_basename)
@@ -1285,6 +1290,17 @@ retry:
         dir = (char *)path;
     } else {
         lio_os_path_split(path, &dir, &file);
+        if (file && ((strcmp(file, ".") == 0) || (strcmp(file, "..") == 0))) {  //** Not a name, so resolve all of it
+            tbx_free(dir);
+            tbx_free(file);
+            file = NULL;
+            if (include_basename == -1) {  //** All of it already failed
+                rpath[0] = '\0';
+                return(NULL);
+            }
+            include_basename = 1;
+            dir = (char *)path;
+        }
     }
 
     snprintf(fname, OS_PATH_MAX, "%s%s", osf->file_path, dir);
@@ -1300,20 +1316,27 @@ retry:
         goto retry;
     }
 
-    strncpy(rpath, rp+osf->file_path_len, OS_PATH_MAX);
     if (file) {
         if (strcmp("/", file) != 0) {  //** Need to now add the file name after resolving the parent
-            n = strlen(rpath);
-            snprintf(rpath + n, OS_PATH_MAX-n, "/%s", file);
+            n = strlen(rp);
+            snprintf(rp + n, OS_PATH_MAX-n, "/%s", file);
         }
         tbx_free(file);
     }
+
+    //** It has to be file_path itself or something under it.  Anything else isn't in the namespace, and its name
+    //** past file_path_len isn't a path in it.
+    if ((strncmp(rp, osf->file_path, osf->file_path_len) != 0) || ((rp[osf->file_path_len] != '/') && (rp[osf->file_path_len] != '\0'))) {
+        log_printf(1, "Outside the namespace: path=%s rp=%s\n", path, rp);
+        rpath[0] = '\0';
+        return(NULL);
+    }
+
+    strncpy(rpath, rp+osf->file_path_len, OS_PATH_MAX);
     log_printf(15, "fname=%s  realpath=%s rp=%s strlen(realpath)=" ST "\n", path, rpath, rp, strlen(rpath));
 
-    if (rpath[0] == '\0') {
-        if ((strlen(path) == 1) && (path[0] == '/')) {
-            rpath[0] = '/'; rpath[1] = 0;
-        }
+    if (rpath[0] == '\0') {  //** It's file_path itself, the root
+        rpath[0] = '/'; rpath[1] = 0;
     }
 
     return(rpath);
@@ -1366,7 +1389,22 @@ void osf_make_attr_symlink(lio_object_service_fn_t *os, char *link_path, char *d
 }
 
 //*************************************************************
-//  osf_resolve_attr_symlink - Resolves an attribute symlink
+// osf_attr_key_ok - An attribute is a file in the object's attribute
+//     directory, so its name can't be empty, . or .., or have a / in it.
+//     Returns 1 if it's OK and 0 otherwise.
+//*************************************************************
+
+int osf_attr_key_ok(const char *key)
+{
+    return(((key[0] != '\0') && (strcmp(key, ".") != 0) && (strcmp(key, "..") != 0) && (strchr(key, '/') == NULL)) ? 1 : 0);
+}
+
+//*************************************************************
+//  osf_resolve_attr_path - Stores the file holding the attribute in
+//     real_path, following attribute symlinks.  Returns 0 on success and
+//     1 if it can't be resolved.  That includes an attribute name that isn't
+//     one (see osf_attr_key_ok) and a link to an object outside the
+//     namespace.
 //*************************************************************
 
 int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *real_path, char *path, char *key, int ftype, int *atype, int max_recurse)
@@ -1376,6 +1414,13 @@ int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *rea
     char *pdir, *pfile;
     int n, dtype, err;
     char fullname[OS_PATH_MAX];
+
+    if (!osf_attr_key_ok(key)) {
+        log_printf(1, "Bad attribute name: path=%s key=%s\n", path, key);
+        *atype = 0;
+        real_path[0] = '\0';
+        return(1);
+    }
 
     //** Get the key path
     attr = (attr_dir) ? attr_dir : object_attr_dir(os, osf->file_path, path, ftype);
@@ -1404,6 +1449,12 @@ int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *rea
     lio_os_path_split(fullname, &dfile, &dkey);
 
     log_printf(15, "fullname=%s dfile=%s dkey=%s\n", fullname, dfile, dkey);
+    if (!osf_attr_key_ok(dkey)) {
+        log_printf(1, "Bad attribute name in link: path=%s key=%s link=%s\n", path, key, fullname);
+        tbx_free(dfile);
+        tbx_free(dkey);
+        return(1);
+    }
 
     //** Find out what ftype the target is
     if (dfile[0] == '/') {
@@ -1420,6 +1471,15 @@ int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *rea
         }
     }
     log_printf(15, "fullattrpath=%s ftype=%d\n", fullname, ftype);
+
+    //** The object it's on has to be in the namespace.  A .. or a symlink can lead out of it.  real_path isn't needed
+    //** again until it's set below, so it holds the realpath.
+    if (_osf_realpath(os, fullname + osf->file_path_len, real_path, 1) == NULL) {
+        log_printf(1, "Attribute link outside the namespace: path=%s key=%s object=%s\n", path, key, fullname);
+        tbx_free(dfile);
+        tbx_free(dkey);
+        return(1);
+    }
 
     dtype = lio_os_local_filetype(fullname);
     if (dtype == 0) {
@@ -7139,7 +7199,12 @@ gop_op_status_t osfile_open_object_fn(void *arg, int id)
     }
 
     rp = (op->realpath) ? op->realpath : _osf_realpath(op->os, op->path, rpath, 1);
-    if (rp == NULL) {  //** It just got moved or removed
+    if ((rp != NULL) && (op->realpath) && (ftype & OS_OBJECT_SYMLINK_FLAG)) {
+        //** The realpath we were given is the link's own, but the object opened is where it leads, so that has to
+        //** be in the namespace too
+        if (_osf_realpath(op->os, op->path, rpath, 1) == NULL) rp = NULL;
+    }
+    if (rp == NULL) {  //** It just got moved or removed, or leads out of the namespace
         _op_set_status(status, OP_STATE_FAILURE, ENOENT);
         tbx_free(op->path);
         op->path = NULL;  //** Make sure it's not accidentally freed twice
