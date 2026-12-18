@@ -13,13 +13,28 @@
 //**   key fails     The server's send of its key fails.  The handshake has to give up at once, not wait for the header.
 //**   reconnect     One stream closed and connected again, encrypted both times.  The close has to free the
 //**                 encryption state, or the next connect drops it and it leaks.
+//** Then lines, on a plain connection, read into a 16 byte buffer followed by a canary that has to be untouched:
+//**   readline      tbx_ns_readline_raw() with a line that just fits, one too long, one that follows another line in
+//**                 the same read, and one whose newline comes 300 ms after the rest.  The string always ends with a
+//**                 NUL inside the buffer, so a line can have at most 15 characters.
+//**   IBP loop      gop_readline_with_timeout()'s loop (ibp_loop.inc, copied from src/ibp/op_cmd.c by build.sh), with
+//**                 the line in 2 or 3 pieces 1.5 s apart, and too long, which has to stop at once.
+//**   depot loop    read_command()'s loop (depot_loop.inc, from src/ibp-server/server_lib.c), the same way.
+//** And the stream itself:
+//**   failed handshake  An encrypted connect to a server that closes at once has to fail, closed, with
+//**                 encryption still enabled so connecting again tries it again.
+//**   sock_config   tbx_ns_sock_config() on a connected stream has to close its socket.
+//**   negative timeout  A read with one has to come back at once, not wait forever.
 //** The other end builds the packets it sends in pieces itself, so this uses the toolbox's private network.h.
 //** usage: ns_test [port]      Default: the 1st free port from 47000 + (pid % 1000)*2
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
+#include <signal.h>
+#include <dirent.h>
 #include <apr_general.h>
 #include <apr_time.h>
 #include <sodium.h>
@@ -28,6 +43,8 @@
 #include <tbx/transfer_buffer.h>
 #include <tbx/dns_cache.h>
 #include <tbx/io.h>
+#include <tbx/fmttypes.h>
+#include <tbx/log.h>
 #include <errno.h>
 #include <sys/uio.h>
 #include "network.h"
@@ -137,8 +154,9 @@ static int tb_trade(tbx_ns_t *ns, char out, char in)
     return(1);
 }
 
-//** Fails a socket write of exactly a public key while fail_key is set.  Only the server's key send is that size
-static volatile int fail_key = 0, key_fails = 0;
+//** Fails a socket write of exactly a public key while fail_key is set.  Only the server's key send is that size.
+//** Both are atomic since every thread's writes come through here while the other end sets them.
+static atomic_int fail_key = 0, key_fails = 0;
 static ssize_t (*real_writev)(int fd, const struct iovec *iov, int iovcnt);
 static ssize_t fake_writev(int fd, const struct iovec *iov, int iovcnt)
 {
@@ -255,6 +273,114 @@ static void other_end_handshakes(unsigned char *p)
     }
 }
 
+//** The line cases.  The other end sends each one's pieces with a gap between them.  This end reads them into a
+//** 16 byte buffer followed by a canary, and has to end up with want, NUL terminated inside the buffer, after
+//** reading want_n characters with a final status (or the IBP loop's err) of want_st, within max_dt if that's set.
+#define LSZ 16
+#define LGAP 1500000
+#define CANARY 'Z'
+typedef enum { RL, RL_AFTER, RL_SPLIT, IBP, DEPOT } line_kind_t;
+typedef struct { line_kind_t kind; const char *label; const char *piece[3]; int gap; const char *want; int want_n, want_st; double max_dt; } line_case_t;
+typedef struct { char buf[LSZ]; char canary[16]; } guarded_t;
+
+static char rep_buf[12][64];
+static char *rep(int k, char c, int n, const char *tail) { memset(rep_buf[k], c, n); strcpy(rep_buf[k] + n, tail); return(rep_buf[k]); }
+
+static line_case_t line_case[9];
+#define N_LINE_CASES ((int)(sizeof(line_case)/sizeof(line_case[0])))
+static void make_line_cases()
+{
+    line_case_t *c = line_case;
+    char *after = rep(4, 's', 44, "\n");   //** "abc\n", then a line too long
+
+    memcpy(after, "abc\n", 4);
+    *c++ = (line_case_t){ RL,       "readline, exact fit",     { rep(0, 'e', 15, "\n") },      0,      rep(1, 'e', 15, ""), 15, 1, 0 };
+    *c++ = (line_case_t){ RL,       "readline, too long",      { rep(2, 'l', 40, "\n") },      0,      rep(3, 'l', 15, ""), 15, 0, 0 };
+    *c++ = (line_case_t){ RL_AFTER, "readline, after a line",  { after },                      0,      rep(5, 's', 15, ""), 15, 0, 0 };
+    *c++ = (line_case_t){ RL_SPLIT, "readline, newline later", { rep(6, 'f', 15, ""), "\n" },  300000, rep(7, 'f', 15, ""), 15, 1, 0 };
+    *c++ = (line_case_t){ IBP,      "IBP loop, 2 pieces",      { "12345", "67890\n" },         LGAP,   "1234567890", 10, 1, 0 };
+    *c++ = (line_case_t){ IBP,      "IBP loop, 3 pieces",      { "1234", "5678", "9ABC\n" },   LGAP,   "123456789ABC", 12, 1, 0 };
+    *c++ = (line_case_t){ IBP,      "IBP loop, too long",      { rep(8, 'x', 40, "\n") },      0,      rep(9, 'x', 15, ""), 15, 0, 2 };
+    *c++ = (line_case_t){ DEPOT,    "depot loop, 2 pieces",    { "12345", "67890\n" },         LGAP,   "1234567890", 10, 1, 0 };
+    *c++ = (line_case_t){ DEPOT,    "depot loop, too long",    { rep(10, 'y', 40, "\n") },     0,      rep(11, 'y', 15, ""), 15, 0, 0 };
+}
+
+//** gop_readline_with_timeout()'s loop.  Its end time is fixed here, so a loop that spins runs to it and gets caught
+static apr_time_t fixed_end;
+#define gop_get_end_time(gop, state) (fixed_end)
+static int ibp_loop(tbx_ns_t *ns, char *buffer, int size, int *nbytes_out)
+{
+    int nbytes, n, nleft, pos;
+    int err, state;
+    apr_time_t dt = apr_time_from_sec(1);
+    apr_time_t end_time;
+    tbx_tbuf_t tbuf;
+    void *gop = NULL;
+
+    state = 0;
+    nbytes = 0;
+    err = 0;
+    nleft = size;
+    tbx_tbuf_single(&tbuf, size, buffer);
+    pos = 0;
+    fixed_end = apr_time_now() + apr_time_make(10, 0);
+    end_time = gop_get_end_time(gop, &state);
+#include "ibp_loop.inc"
+    *nbytes_out = nbytes;
+    return(err);
+}
+
+//** read_command()'s loop, and the helpers it calls
+static int request_task_close() { return(0); }
+static int server_ns_readline_raw(tbx_ns_t *ns, char *buffer, int bsize, tbx_ns_timeout_t dt, int *status)
+{
+    tbx_tbuf_t tbuf;
+
+    tbx_tbuf_single(&tbuf, bsize, buffer);
+    return (tbx_ns_readline_raw(ns, &tbuf, 0, bsize, dt, status));
+}
+static int depot_loop(tbx_ns_t *ns, guarded_t *g, int *status_out)
+{
+    int nbytes, status, offset, count, close_request;
+    apr_time_t endtime;
+    tbx_ns_timeout_t dt;
+#define buffer (g->buf)
+    tbx_ns_timeout_set(&dt, 1, 0);
+    offset = 0;
+    count = sizeof(buffer);
+    endtime = apr_time_now() + apr_time_make(10, 0);
+    close_request = 0;
+#include "depot_loop.inc"
+#undef buffer
+    *status_out = status;
+    return(offset);
+}
+
+//** The other end's half of the line cases, the failed handshake and sock_config
+static void other_end_lines()
+{
+    tbx_ns_t *ns; int i, k;
+
+    ns = plain_accept();
+    pthread_barrier_wait(&bar);
+    for (i=0; i<N_LINE_CASES; i++) {   //** Each case: start, the writes, the writes are done, this end drained
+        pthread_barrier_wait(&bar);
+        for (k=0; (k<3) && line_case[i].piece[k]; k++) {
+            if (k > 0) usleep(line_case[i].gap);
+            if (!wr(ns, (void *)line_case[i].piece[k], strlen(line_case[i].piece[k]))) die("the other end's line write failed");
+        }
+        pthread_barrier_wait(&bar);
+        pthread_barrier_wait(&bar);
+    }
+    pthread_barrier_wait(&bar);   //** This end's sock_config closed its side
+    tbx_ns_close(ns); tbx_ns_destroy(ns);
+
+    //** The failed handshake: close it at once
+    ns = plain_accept();
+    tbx_ns_close(ns); tbx_ns_destroy(ns);
+    pthread_barrier_wait(&bar);
+}
+
 static void *other_end(void *arg)
 {
     unsigned char *p = malloc(2*N_ENCRYPT_PACKET_SIZE);
@@ -292,6 +418,7 @@ static void *other_end(void *arg)
     srv_done(ns);
 
     other_end_handshakes(p);
+    other_end_lines();
 
     free(p); free(buf);
     return(NULL);
@@ -412,6 +539,126 @@ static void handshakes(char *buf)
     if (enc_left) WRONG("reconnect: the close left the encryption state, so the next connect drops it and it leaks");
 }
 
+//** A readline, tried a few times while nothing comes
+static int rl(tbx_ns_t *ns, char *buf, unsigned int boff, int size, int *st)
+{
+    tbx_tbuf_t tb; tbx_ns_timeout_t dt; int n = 0, k;
+    tbx_tbuf_single(&tb, boff + size, buf); tbx_ns_timeout_set(&dt, 1, 0);
+    *st = 0;
+    for (k=0; (k<5) && (n == 0) && (*st == 0); k++) n = tbx_ns_readline_raw(ns, &tb, boff, size, dt, st);
+    return(n);
+}
+
+//** Reads what's left of a case's lines, until nothing comes for 200 ms
+static void drain(tbx_ns_t *ns)
+{
+    char junk[200]; tbx_tbuf_t tb; tbx_ns_timeout_t dt; int st, k;
+    tbx_tbuf_single(&tb, sizeof(junk), junk); tbx_ns_timeout_set(&dt, 0, 200000);
+    for (k=0; k<10; k++) { st = 0; if ((tbx_ns_readline_raw(ns, &tb, 0, sizeof(junk), dt, &st) == 0) && (st == 0)) break; }
+}
+
+static int count_fds() { DIR *d = opendir("/proc/self/fd"); int n = 0; while (readdir(d)) n++; closedir(d); return(n); }
+
+static void line_check(tbx_ns_t *ns, line_case_t *lc)
+{
+    guarded_t g; char first[64], shown[LSZ+1]; int n = 0, st = 0, hits, k; double t0, dt;
+
+    nchecks++;
+    memset(g.buf, '.', LSZ); memset(g.canary, CANARY, sizeof(g.canary));
+    t0 = now();
+    switch (lc->kind) {
+    case RL_AFTER:
+        usleep(200000);   //** Both lines in before the 1st read
+        if ((rl(ns, first, 0, sizeof(first), &st) != 3) || (st != 1) || (strcmp(first, "abc") != 0)) WRONG("%s: the line before wasn't \"abc\"", lc->label);
+        /* fall through */
+    case RL:
+        n = rl(ns, g.buf, 0, LSZ, &st);
+        break;
+    case RL_SPLIT:   //** The newline then goes in the byte left for the NUL
+        n = rl(ns, g.buf, 0, LSZ, &st);
+        if ((n == LSZ-1) && (st == 0)) n += rl(ns, g.buf, LSZ-1, 1, &st);
+        break;
+    case IBP:
+        st = ibp_loop(ns, g.buf, LSZ, &n);
+        break;
+    case DEPOT:
+        n = depot_loop(ns, &g, &st);
+        break;
+    }
+    dt = now() - t0;
+
+    for (k=0, hits=0; k<(int)sizeof(g.canary); k++) if (g.canary[k] != CANARY) hits++;
+    memcpy(shown, g.buf, LSZ); shown[LSZ] = 0;
+    printf("  %-29s got \"%s\", %d chars, status %d, in %.1f s; bytes past the buffer changed: %d\n", lc->label, shown, n, st, dt, hits);
+    if (hits) WRONG("%s: it wrote %d byte(s) past the %d byte buffer", lc->label, hits, LSZ);
+    if ((n != lc->want_n) || (st != lc->want_st) || (memchr(g.buf, 0, LSZ) == NULL) || (strcmp(g.buf, lc->want) != 0))
+        WRONG("%s: wanted \"%s\", %d chars, status %d", lc->label, lc->want, lc->want_n, lc->want_st);
+    if ((lc->max_dt > 0) && (dt > lc->max_dt)) WRONG("%s: it took %.1f s", lc->label, dt);
+}
+
+//** This end's half of the line cases, the failed handshake and sock_config
+static void lines()
+{
+    tbx_ns_t *ns; tbx_ns_timeout_t dt; int ok, i, fd0, fd1, err, enc, open;
+
+    ns = try_connect(0, &ok);
+    if (!ok) die("the plain connect failed");
+    pthread_barrier_wait(&bar);
+    for (i=0; i<N_LINE_CASES; i++) {
+        pthread_barrier_wait(&bar);
+        line_check(ns, &line_case[i]);
+        pthread_barrier_wait(&bar);
+        drain(ns);
+        pthread_barrier_wait(&bar);
+    }
+
+    //** sock_config on the connected stream has to close its socket
+    nchecks++;
+    fd0 = count_fds(); tbx_ns_sock_config(ns, 0); fd1 = count_fds();
+    printf("  %-29s open fds before %d, after %d\n", "sock_config, connected", fd0, fd1);
+    if (fd1 != fd0 - 1) WRONG("sock_config, connected: it didn't close the socket the stream had");
+    pthread_barrier_wait(&bar);
+    tbx_ns_destroy(ns);
+
+    //** The other end closes this one at once, so the handshake fails
+    nchecks++;
+    ns = tbx_ns_new(); tbx_ns_sock_config(ns, 0); tbx_ns_encrypt_enable(ns); tbx_ns_timeout_set(&dt, 5, 0);
+    err = tbx_ns_connect(ns, "127.0.0.1", port, dt);
+    enc = tbx_ns_encrypt_status(ns); open = (ns->sock != NULL);
+    pthread_barrier_wait(&bar);
+    printf("  %-29s the connect returned %d; encryption %s; %s\n", "failed handshake", err, enc ? "still enabled" : "OFF", open ? "STILL CONNECTED" : "closed");
+    if (err == 0) WRONG("failed handshake: the connect worked");
+    if ((enc != 1) || open) WRONG("failed handshake: it has to close the connection and leave encryption enabled");
+    tbx_ns_destroy(ns);
+}
+
+//** A read with a negative timeout, on a connection nobody writes to, has to come back at once.  Unfixed it waited
+//** forever, so an alarm ends the test after 5 s
+static void on_alarm(int sig)
+{
+    printf("  %-29s the read was still waiting after 5 s\n", "negative timeout");
+    printf("    WRONG  negative timeout: the read waits forever\n");
+    printf("RESULT: FAIL (%d wrong of %d)\n", nwrong + 1, nchecks);
+    fflush(stdout);
+    _exit(1);
+}
+
+static void negative_timeout()
+{
+    tbx_ns_t *ns; tbx_tbuf_t tb; char b[10]; double t0, dt; int ok, n;
+
+    nchecks++;
+    ns = try_connect(0, &ok);
+    if (!ok) die("the plain connect failed");
+    tbx_tbuf_single(&tb, sizeof(b), b);
+    signal(SIGALRM, on_alarm); alarm(5);
+    t0 = now(); n = tbx_ns_read(ns, &tb, 0, sizeof(b), -apr_time_from_sec(1)); dt = now() - t0;
+    alarm(0);
+    printf("  %-29s a read with a -1 s timeout got %d bytes in %.3f s\n", "negative timeout", n, dt);
+    if ((n != 0) || (dt > 0.5)) WRONG("negative timeout: the read didn't come back at once with nothing");
+    tbx_ns_close(ns); tbx_ns_destroy(ns);
+}
+
 static int bind_port(int want)
 {
     tbx_ns_t *bns;
@@ -432,6 +679,7 @@ int main(int argc, char **argv)
     apr_initialize(); tbx_dnsc_startup_sized(10);
     if (sodium_init() < 0) die("sodium_init failed");
     real_writev = tbx_io_writev; tbx_io_writev = fake_writev;   //** For the key send fails case
+    make_line_cases();
     net = tbx_network_new();
     port = bind_port((argc > 1) ? atoi(argv[1]) : 0);
     if (port < 0) die("no port to listen on");
@@ -471,8 +719,10 @@ int main(int argc, char **argv)
     cli_done(ns);
 
     handshakes(buf);
+    lines();
 
     pthread_join(th, NULL);
+    negative_timeout();   //** Last, since unfixed it ends the test
     printf("RESULT: %s (%d wrong of %d)\n", (nwrong == 0) ? "PASS" : "FAIL", nwrong, nchecks);
     fflush(stdout);
     _exit(nwrong ? 1 : 0);   //** Skips tearing down the listener and APR, which isn't what's checked

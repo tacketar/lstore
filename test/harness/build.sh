@@ -33,6 +33,22 @@ crypt_code() {
     done
 }
 
+#** ns_test runs the 2 loops that call tbx_ns_readline_raw(): gop_readline_with_timeout()'s in src/ibp/op_cmd.c (the
+#** IBP client reading a reply) and read_command()'s in src/ibp-server/server_lib.c (the depot reading a command).
+#** Each is copied to $HT_BIN, as ibp_loop.inc and depot_loop.inc, for ns_test.c to include.
+readline_loops() {
+    local o=$HT_ROOT/src/ibp/op_cmd.c s=$HT_ROOT/src/ibp-server/server_lib.c
+    sed -n '/^    while ((err == 0) && (apr_time_now() <= end_time)/,/^    }$/p' "$o" > "$HT_BIN/ibp_loop.inc"
+    awk '$0 == "    do {" {blk = $0 "\n"; inb = 1; next}
+         inb {blk = blk $0 "\n"
+              if (index($0, "close_request == 0));")) {
+                  if (index(blk, "server_ns_readline_raw(ns, &(buffer[offset])")) printf "%s", blk
+                  inb = 0
+              }}' "$s" > "$HT_BIN/depot_loop.inc"
+    grep -qF 'tbx_ns_readline_raw(ns, &tbuf, pos, nleft' "$HT_BIN/ibp_loop.inc" || { echo "Can't find gop_readline_with_timeout()'s loop in $o" > "$HT_OUT/build_ns_test.out"; return 1; }
+    grep -qF 'server_ns_readline_raw(ns, &(buffer[offset])' "$HT_BIN/depot_loop.inc" || { echo "Can't find read_command()'s loop in $s" > "$HT_OUT/build_ns_test.out"; return 1; }
+}
+
 names=("$@"); [ ${#names[@]} -eq 0 ] && names=($(cd "$HT_HOME/c" && ls *.c | sed 's/\.c$//'))
 nbad=0
 for n in "${names[@]}"; do
@@ -46,8 +62,12 @@ for n in "${names[@]}"; do
         xlib="-lsodium -lzmq"
     fi
     #** ns_test plays the other end of an encrypted connection, so it makes packets with libsodium.  It includes the
-    #** toolbox's private network.h, found through -I$HT_ROOT/src/toolbox
-    [ "$n" = ns_test ] && xlib="-lsodium"
+    #** toolbox's private network.h, found through -I$HT_ROOT/src/toolbox, and the readline loops
+    if [ "$n" = ns_test ]; then
+        readline_loops || { nbad=$((nbad+1)); echo "FAILED $n:"; cat "$HT_OUT/build_$n.out"; continue; }
+        xinc="-I$HT_BIN"
+        xlib="-lsodium"
+    fi
     if gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 && \
        gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
         rm -f "$HT_BIN/$n.o"; echo "built $n"
