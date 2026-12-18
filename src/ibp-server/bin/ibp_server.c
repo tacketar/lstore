@@ -23,6 +23,8 @@
 #include <apr_signal.h>
 #include <malloc.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <errno.h>
 #include <unistd.h>
 #include "ibp_server.h"
 #include "debug.h"
@@ -165,7 +167,37 @@ int resource_check(Resource_t *r)
 }
 
 //*****************************************************************************
-// resource_health_check - Does periodic health checks on the RIDs
+// reap_eject_scripts - Reaps the rid_eject_script runs in pids that have finished and logs how they ended.  It
+//     doesn't wait for the rest.  pids holds malloc'ed pid_t's, and the reaped ones are removed and freed.
+//*****************************************************************************
+
+static void reap_eject_scripts(tbx_stack_t *pids)
+{
+    pid_t *pid, r;
+    int status;
+
+    tbx_stack_move_to_top(pids);
+    while ((pid = tbx_stack_get_current_data(pids)) != NULL) {
+        r = waitpid(*pid, &status, WNOHANG);
+        if ((r == 0) || ((r == -1) && (errno == EINTR))) {  //** Still running
+            tbx_stack_move_down(pids);
+            continue;
+        }
+
+        if (r == -1) {
+            log_printf(0, "ERROR: waitpid failed for rid_eject_script pid=%d errno=%d\n", *pid, errno);
+        } else if (WIFEXITED(status)) {
+            log_printf(((WEXITSTATUS(status) == 0) ? 5 : 0), "rid_eject_script pid=%d exited with status %d\n", *pid, WEXITSTATUS(status));
+        } else {
+            log_printf(0, "ERROR: rid_eject_script pid=%d was killed by signal %d\n", *pid, WTERMSIG(status));
+        }
+        tbx_stack_delete_current(pids, 0, 1);  //** Moves down to the next one
+    }
+}
+
+//*****************************************************************************
+// resource_health_check - Does periodic health checks on the RIDs.  When it ejects any, it runs rid_eject_script in
+//     the background, and the finished runs are reaped at each wakeup.
 //*****************************************************************************
 
 void *resource_health_check(apr_thread_t *th, void *data)
@@ -176,14 +208,15 @@ void *resource_health_check(apr_thread_t *th, void *data)
     ibp_task_t task;
     apr_time_t dt, dt_wait;
     Cmd_internal_mount_t *cmd;
-    tbx_stack_t *eject;
+    tbx_stack_t *eject, *eject_pids;
     FILE *fd;
     char *rname, *rid_name, *data_dir, *data_device;
     int i, j;
-    pid_t pid;
+    pid_t pid, *pp;
     int err;
 
     eject = tbx_stack_new();
+    eject_pids = tbx_stack_new();
 
     memset(&task, 0, sizeof(task));
     cmd = &(task.cmd.cargs.mount);
@@ -193,6 +226,8 @@ void *resource_health_check(apr_thread_t *th, void *data)
 
     apr_thread_mutex_lock(shutdown_lock);
     while (shutdown_now == 0) {
+        reap_eject_scripts(eject_pids);
+
         if (apr_time_now() > next_check) {
             log_printf(5, "Running RID check\n");
             it = resource_list_iterator(global_config->rl);
@@ -264,9 +299,13 @@ void *resource_health_check(apr_thread_t *th, void *data)
                 if (pid == 0) { //** Child process
                     execl(global_config->server.rid_eject_script,
                           global_config->server.rid_eject_script, rname, NULL);
-                    exit(0);    //** Should never get here
+                    _exit(127);  //** execl() failed.  _exit() so the copy of the depot doesn't run its exit handlers
                 } else if (pid == -1) { //** Fork error
                     log_printf(0, "FORK error!!!! rname=%s\n", rname);
+                } else {  //** reap_eject_scripts() waits for it
+                    tbx_type_malloc(pp, pid_t, 1);
+                    *pp = pid;
+                    tbx_stack_push(eject_pids, pp);
                 }
 bail:
                 tbx_free(rname);
@@ -280,6 +319,8 @@ bail:
     }
     apr_thread_mutex_unlock(shutdown_lock);
 
+    reap_eject_scripts(eject_pids);  //** Any still running are reaped by init once we exit
+    tbx_stack_free(eject_pids, 1);
     tbx_stack_free(eject, 1);
 
     //apr_thread_exit(th, 0);   //** Calling this causes ASAN to throw an error
