@@ -30,7 +30,8 @@
 #include "tbx/type_malloc.h"
 
 //***************************************************************************
-// pigeon_coop_hole_data - Returns a pointer to the data
+// tbx_pch_data - Returns the item's data, or NULL for a handle that isn't
+//     reserved: a released one or the one tbx_pc_next() returns at the end
 //***************************************************************************
 
 void *tbx_pch_data(tbx_pch_t *pch)
@@ -39,7 +40,7 @@ void *tbx_pch_data(tbx_pch_t *pch)
 }
 
 //***************************************************************************
-// tbx_pc_iter_init - Initializes an iterator
+// tbx_pc_iter_init - Starts an iteration over the items in use
 //***************************************************************************
 
 tbx_pc_iter_t tbx_pc_iter_init(tbx_pc_t *pc)
@@ -58,7 +59,11 @@ tbx_pc_iter_t tbx_pc_iter_init(tbx_pc_t *pc)
 }
 
 //***************************************************************************
-// tbx_pc_next - Returns the next used hole
+// tbx_pc_next - Returns the next item in use, or a handle with shelf and hole
+//     -1 and data NULL when there are no more.  It isn't a snapshot: items
+//     reserved or released while it runs may or may not be returned.  If the
+//     shelf it's on was freed and made again since the last call it goes on
+//     with the new shelf from its start.
 //***************************************************************************
 
 tbx_pch_t tbx_pc_next(tbx_pc_iter_t *pci)
@@ -86,6 +91,9 @@ tbx_pch_t tbx_pc_next(tbx_pc_iter_t *pci)
         pch.data = NULL;
         return(pch);
     }
+
+    //** If the shelf was freed and made again its pigeon holes are new, so start over on them
+    if (pci->pi.ph != pc->ph_shelf[pci->shelf]) pci->pi = tbx_ph_iter_init(pc->ph_shelf[pci->shelf]);
 
     //** Check if the current shelf has anything used
     slot = tbx_ph_next(&(pci->pi));
@@ -130,27 +138,37 @@ tbx_pch_t tbx_pc_next(tbx_pc_iter_t *pci)
 
 
 //***************************************************************************
-//  tbx_ph_release - releases a pigeon hole for use
-//
+//  tbx_pch_release - Releases the item for reuse and clears the handle.
+//     Returns 0, or -1 if the handle's shelf or hole isn't valid or the hole
+//     isn't in use.  That's a caller bug, so it's logged and nothing changes.
+//     Top shelves left empty are freed along with their data, so an item's
+//     data can't be used after it's released.  Shelf 0 is always kept.
 //***************************************************************************
 
 int tbx_pch_release(tbx_pc_t *pc, tbx_pch_t *pch)
 {
-    int i, n;
+    int i, n, n_before;
 
     apr_thread_mutex_lock(pc->lock);
 
-    log_printf(10, "release_pigeon_coop_hole: pc=%s nused=%d nshelves=%d shelf=%d slot=%d\n", pc->name, pc->nused, pc->nshelves, pch->shelf, pch->hole);
+    log_printf(10, "tbx_pch_release: pc=%s nused=%d nshelves=%d shelf=%d slot=%d\n", pc->name, pc->nused, pc->nshelves, pch->shelf, pch->hole);
 
     //** Check for valid range
     if ((pch->shelf<0) || (pch->shelf>=pc->nshelves)) {
-        log_printf(15, "release_pigeon_coop_hole: ERROR pc=%s shelf=%d is invalid\n", pc->name, pch->shelf);
+        log_printf(0, "tbx_pch_release: ERROR pc=%s shelf=%d is invalid\n", pc->name, pch->shelf);
         apr_thread_mutex_unlock(pc->lock);
         return(-1);
     }
 
+    //** The shelf logs and ignores a hole that's out of range or not in use, so only count it if it's released.
+    //** Shelves only change with the coop locked so nothing else can change the count.
+    n_before = tbx_ph_used(pc->ph_shelf[pch->shelf]);
     tbx_ph_release(pc->ph_shelf[pch->shelf], pch->hole);
     n = tbx_ph_used(pc->ph_shelf[pch->shelf]);
+    if (n == n_before) {
+        apr_thread_mutex_unlock(pc->lock);
+        return(-1);
+    }
 
     pc->check_shelf = pch->shelf;  //** Look here for the next free slot
     pc->nused--;
@@ -168,7 +186,7 @@ int tbx_pch_release(tbx_pc_t *pc, tbx_pch_t *pch)
             i--;
         }
 
-        log_printf(10, "release_pigeon_coop_hole: pc=%s Attempting to free shelves.  nshelves=%d last_used=%d nused=%d\n", pc->name, pc->nshelves, n, pc->nused);
+        log_printf(10, "tbx_pch_release: pc=%s Attempting to free shelves.  nshelves=%d last_used=%d nused=%d\n", pc->name, pc->nshelves, i, pc->nused);
         tbx_log_flush();
         n = i+1;
 
@@ -183,11 +201,9 @@ int tbx_pch_release(tbx_pc_t *pc, tbx_pch_t *pch)
             //** Adjust the array sizes
             pc->nshelves = n;
             tbx_type_realloc(pc->ph_shelf, tbx_ph_t *, pc->nshelves);
-            FATAL_UNLESS(pc->ph_shelf != NULL);
             tbx_type_realloc(pc->data_shelf, char *, pc->nshelves);
-            FATAL_UNLESS(pc->data_shelf != NULL);
 
-            log_printf(10, "release_pigeon_coop_hole: pc=%s after free shelves.  nshelves=%d nused=%d\n", pc->name, pc->nshelves, pc->nused);
+            log_printf(10, "tbx_pch_release: pc=%s after free shelves.  nshelves=%d nused=%d\n", pc->name, pc->nshelves, pc->nused);
             tbx_log_flush();
 
         }
@@ -199,7 +215,8 @@ int tbx_pch_release(tbx_pc_t *pc, tbx_pch_t *pch)
 }
 
 //***************************************************************************
-//  reserve_pigeon_coop_hole - Allocates a pigeon hole from the coop
+//  tbx_pch_reserve - Reserves a free item and returns its handle.  If every
+//     shelf is full a new one is added.
 //***************************************************************************
 
 tbx_pch_t tbx_pch_reserve(tbx_pc_t *pc)
@@ -221,7 +238,7 @@ tbx_pch_t tbx_pch_reserve(tbx_pc_t *pc)
             pch.hole = slot;
             pc->check_shelf = i;
             pch.data = (void *)&(pc->data_shelf[i][slot*pc->item_size]);
-            log_printf(15, "reserve_pigeon_coop_hole: shelf=%d slot=%d\n", i, slot);
+            log_printf(15, "tbx_pch_reserve: shelf=%d slot=%d\n", i, slot);
             apr_thread_mutex_unlock(pc->lock);
             return(pch);
         }
@@ -230,9 +247,7 @@ tbx_pch_t tbx_pch_reserve(tbx_pc_t *pc)
     //** No free slots so have to grow the coop by adding a shelf **
     pc->nshelves++;
     tbx_type_realloc(pc->ph_shelf, tbx_ph_t *, pc->nshelves);
-    FATAL_UNLESS(pc->ph_shelf != NULL);
     tbx_type_realloc(pc->data_shelf, char *, pc->nshelves);
-    FATAL_UNLESS(pc->data_shelf != NULL);
 
     i = pc->nshelves-1;
     pc->ph_shelf[i] = tbx_ph_new(pc->name, pc->shelf_size);
@@ -244,8 +259,8 @@ tbx_pch_t tbx_pch_reserve(tbx_pc_t *pc)
     pc->nused++;
     pch.shelf = i;
     pch.hole = slot;
-    pch.data = &(pc->data_shelf[i][slot]);
-    log_printf(15, "reserve_pigeon_coop_hole: shelf=%d slot=%d\n", i, slot);
+    pch.data = (void *)&(pc->data_shelf[i][slot*pc->item_size]);
+    log_printf(15, "tbx_pch_reserve: shelf=%d slot=%d\n", i, slot);
 
 
     apr_thread_mutex_unlock(pc->lock);
@@ -255,7 +270,8 @@ tbx_pch_t tbx_pch_reserve(tbx_pc_t *pc)
 
 
 //***************************************************************************
-// destroy_pigeon_coop - Destroys a pigeon coop structure
+// tbx_pc_destroy - Destroys the coop and every shelf's data.  Nobody can be
+//     using it.
 //***************************************************************************
 
 void tbx_pc_destroy(tbx_pc_t *pc)
@@ -275,11 +291,16 @@ void tbx_pc_destroy(tbx_pc_t *pc)
 }
 
 //***************************************************************************
-// new_pigeon_coop - Creates a new pigeon coop structure
+// tbx_pc_new - Creates a pigeon coop with one shelf.  Shelves are added as
+//     they fill up and freed from the top when they empty.
 //
-//   name - Tag to use when printing log messages
+//   name - Tag to use when printing log messages.  It isn't copied, so it has
+//          to last as long as the coop.
 //   size - Number of items to store in each shelf
 //   item_size - Size of each item.
+//   new_fn - new_fn(new_arg, size) returns the data for a shelf of size
+//          items, item_size bytes each
+//   free - free(new_arg, size, data) frees a shelf's data
 //***************************************************************************
 tbx_pc_t *tbx_pc_new(const char *name, int size, int item_size,
                                 void *new_arg,
@@ -291,7 +312,6 @@ tbx_pc_t *tbx_pc_new(const char *name, int size, int item_size,
     tbx_pc_t *pc;
 
     tbx_type_malloc(pc, tbx_pc_t, 1);
-    FATAL_UNLESS(pc != NULL);
 
     pc->name = name;
     pc->new = new_fn;
@@ -303,9 +323,7 @@ tbx_pc_t *tbx_pc_new(const char *name, int size, int item_size,
     pc->nused = 0;
     pc->nshelves = default_shelves;
     tbx_type_malloc(pc->ph_shelf, tbx_ph_t *, default_shelves);
-    FATAL_UNLESS(pc->ph_shelf != NULL);
     tbx_type_malloc(pc->data_shelf, char *, default_shelves);
-    FATAL_UNLESS(pc->data_shelf != NULL);
 
     for (i=0; i<default_shelves; i++) {
         pc->ph_shelf[i] = tbx_ph_new(pc->name, size);
