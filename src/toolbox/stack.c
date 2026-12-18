@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "stack.h"
+#include "tbx/log.h"
 #include "tbx/tbx_decl.h"
 #include "tbx/type_malloc.h"
 
@@ -122,20 +123,17 @@ void set_stack_ele_data(tbx_stack_ele_t *ele, void *data)
 }
 
 //***************************************************
-//tbx_stack_empty - REmoves all stack entries.
+//tbx_stack_empty - Removes all stack entries, including any whose data is NULL.
 //   If data_also == 1 then the data is also freed.
 //***************************************************
 
 void tbx_stack_empty(tbx_stack_t *stack, int data_also)
 {
-    void *ptr;
+    tbx_stack_ele_t *ele;
 
-    if (data_also == 1) {
-        while ((ptr = tbx_stack_pop(stack)) != NULL) {
-            tbx_free(ptr);
-        }
-    } else {
-        while ((ptr = tbx_stack_pop(stack)) != NULL) { };
+    while ((ele = pop_link(stack)) != NULL) {  //** By element, since NULL data isn't the end
+        if (data_also == 1) tbx_free(ele->data);
+        tbx_free(ele);
     }
 }
 
@@ -151,17 +149,16 @@ void tbx_stack_free(tbx_stack_t *stack, int data_also)
 }
 
 //***************************************************
-//  dup_stack - Duplicates a stack
+//  tbx_stack_dup - Pushes all of old's entries onto new in the same order, including any whose data is NULL.  The
+//     data is shared, not copied.  old's current element doesn't change.
 //***************************************************
 
 void tbx_stack_dup(tbx_stack_t *new, tbx_stack_t *old)
 {
-    void *ptr;
+    tbx_stack_ele_t *ele;
 
-    tbx_stack_move_to_bottom(old);
-    while ((ptr = tbx_stack_get_current_data(old)) != NULL) {
-        tbx_stack_push(new, ptr);
-        tbx_stack_move_up(old);
+    for (ele = old->bottom; ele != NULL; ele = ele->up) {
+        tbx_stack_push(new, ele->data);
     }
 }
 
@@ -412,7 +409,7 @@ int tbx_stack_link_insert_below(tbx_stack_t *stack, tbx_stack_ele_t *ele)
         stack->curr = ele;
         return(1);
     } else if (stack->top) {
-        printf("insert_link_below: Can't determine position!!!!!!!! move_ends = %d\n",move_ends);
+        log_printf(0, "ERROR: Can't determine position since there's no current element! move_ends=%d\n", move_ends);
         return(0);         // Can't determine position since curr=NULL
     } else {
         tbx_stack_link_push(stack, ele);
