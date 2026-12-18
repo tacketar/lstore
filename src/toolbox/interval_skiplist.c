@@ -17,186 +17,237 @@
 #define _log_module_index 105
 
 #include <string.h>
-#include <stdbool.h>
 #include <stdlib.h>
 
 #include "interval_skiplist.h"
 #include "skiplist.h"
-#include "tbx/assert_result.h"
 #include "tbx/log.h"
 #include "tbx/type_malloc.h"
 
+//*********************************************************************************
+//  How the intervals are kept: each end point is a skiplist node whose data is a
+//  tbx_isl_node_t.  A point (lo == hi) is on its node's point list.  Any other
+//  interval is on its lo node's start list and its hi node's end list, and is
+//  marked on a chain of edges (a node to its next[i]) covering lo to hi, so just
+//  one of the edges crossing any position inside it has it.  A node is only kept
+//  while it's an end point of some interval.  When one stops being, the intervals
+//  marked across it are taken off, the node is dropped and they're marked again.
+//  Every list entry points to its interval's tbx_isl_interval_t, which keeps the
+//  interval's end nodes and its bounds as they were inserted.  With no dup a node
+//  is keyed on those bounds, so when the interval it's keyed on is removed and
+//  the node stays, it's keyed on another interval's.
+//*********************************************************************************
 
 //*********************************************************************************
-//  append_isl_data - Appends an interval to the ISL node
+// _isl_cmp - Compares the 2 keys with the list's compare routine
 //*********************************************************************************
 
-void append_isl_data(tbx_isl_data_t **list, tbx_sl_data_t *data)
+static int _isl_cmp(tbx_isl_t *isl, tbx_sl_key_t *a, tbx_sl_key_t *b)
+{
+    return(isl->sl->compare->fn(isl->sl->compare->arg, a, b));
+}
+
+//*********************************************************************************
+// _isl_list_add - Adds an entry for the interval to the list
+//*********************************************************************************
+
+static void _isl_list_add(tbx_isl_data_t **list, tbx_isl_interval_t *iv)
 {
     tbx_isl_data_t *d;
 
     tbx_type_malloc(d, tbx_isl_data_t, 1);
-    FATAL_UNLESS(d != NULL);
-
-    d->data = data;
+    d->iv = iv;
     d->next = *list;
     *list = d;
 }
 
 //*********************************************************************************
-// copy_isl_data - Copies the ISL data chain between lists
+// _isl_list_remove - Removes the interval's entry from the list.  Returns 0, or 1
+//     if it's not there.
 //*********************************************************************************
 
-void copy_isl_data(tbx_isl_data_t *src, tbx_isl_data_t **dest)
+static int _isl_list_remove(tbx_isl_data_t **list, tbx_isl_interval_t *iv)
 {
-    tbx_isl_data_t *d;
+    tbx_isl_data_t *curr, **prev;
 
-    if (src == NULL) return;
-
-    for (d = src; d != NULL; d = d->next) {
-        append_isl_data(dest, d->data);
+    for (prev = list; (curr = *prev) != NULL; prev = &(curr->next)) {
+        if (curr->iv == iv) {
+            *prev = curr->next;
+            tbx_free(curr);
+            return(0);
+        }
     }
-
-}
-
-//*********************************************************************************
-//  copy_isl_node_data - Copies the ISL node data lists
-//*********************************************************************************
-
-void copy_isl_node_data(int src_level, tbx_isl_node_t *src, int dest_level, tbx_isl_node_t *dest)
-{
-    int level, i;
-
-    level = (src_level > dest_level) ? src_level : dest_level;
-
-    copy_isl_data(src->point, &(dest->point));
-
-    for (i=0; i<=level; i++) copy_isl_data(src->edge[i], &(dest->edge[i]));
-}
-
-//*********************************************************************************
-// free_isl_data - Frees the memory associated with an isl_data list
-//*********************************************************************************
-
-void free_isl_data(tbx_isl_data_t *data)
-{
-    tbx_isl_data_t *curr, *prev;
-
-    curr = data;
-    while (curr != NULL) {
-        prev = curr;
-        curr = curr->next;
-        tbx_free(prev);
-    }
-
-}
-
-//*********************************************************************************
-// remove_isl_node - Free's all the memory associsated with the ISL node
-//*********************************************************************************
-
-void remove_isl_node(int level, tbx_isl_node_t *node)
-{
-    int i;
-
-    free_isl_data(node->start);
-    free_isl_data(node->point);
-
-    for (i=0; i<=level; i++) free_isl_data(node->edge[i]);
-    tbx_free(node->edge);
-    tbx_free(node);
-}
-
-//*********************************************************************************
-//  remove_isl_data - Removes an interval from the ISL node
-//*********************************************************************************
-
-int remove_isl_data(tbx_isl_t *isl, tbx_isl_data_t **list, tbx_sl_data_t *data)
-{
-    tbx_isl_data_t *curr, *prev;
-
-    prev = NULL;
-    curr = *list;
-    while (curr != NULL) {
-        if (curr->data == data) break;
-        prev = curr;
-        curr = curr->next;
-    }
-
-    if (curr == NULL) return(1);  //** Didn't find it
-
-    if (curr == *list) {  //** Head node
-        *list = curr->next;
-    } else if (prev) {
-        prev->next = curr->next;
-    }
-
-    tbx_free(curr);
-
-    return(0);
-}
-
-//*********************************************************************************
-//  isl_node_is_epmty - Returns 1 is the node contains no data
-//*********************************************************************************
-
-int isl_node_is_empty(tbx_isl_node_t *isln, int level)
-{
-    if (isln->point != NULL) return(0);
-    if (isln->start != NULL) return(0);
-    if (isln->n_end > 0) return(0);
-
-//  for(i=0; i<=level; i++) {
-//    if (isln->edge[i] != NULL) return(0);
-//  }
 
     return(1);
 }
 
-
 //*********************************************************************************
-//  add_isl_node_level - Adds the level pointers to the node
+// _isl_list_free - Frees the list's entries
 //*********************************************************************************
 
-int add_isl_node_level(tbx_isl_node_t *isln, int level)
+static void _isl_list_free(tbx_isl_data_t *list)
 {
-    tbx_type_malloc(isln->edge, tbx_isl_data_t *, level + 1);
-   FATAL_UNLESS(isln->edge != NULL);
-    memset(isln->edge, 0, sizeof(tbx_isl_data_t *)*(level+1));
+    tbx_isl_data_t *d;
 
-    return(0);
+    while (list != NULL) {
+        d = list;
+        list = list->next;
+        tbx_free(d);
+    }
 }
 
 //*********************************************************************************
-//  create_isl_node - Creates a new interval skiplist node
+// _isl_node_free - Frees a node's lists and the node
 //*********************************************************************************
 
-tbx_isl_node_t *create_isl_node()
+static void _isl_node_free(int level, tbx_isl_node_t *isln)
 {
-    tbx_isl_node_t *isln;
+    int i;
 
-    tbx_type_malloc(isln, tbx_isl_node_t, 1);
-    FATAL_UNLESS(isln != NULL);
-
-    memset(isln, 0, sizeof(tbx_isl_node_t));
-
-    return(isln);
-}
-
-//*********************************************************************************
-// destroy_skiplist_node - Destroys a skiplist node
-//*********************************************************************************
-
-void destroy_isl_node(tbx_isl_node_t *isln)
-{
-    if (isln->edge != NULL) tbx_free(isln->edge);
+    _isl_list_free(isln->point);
+    _isl_list_free(isln->start);
+    _isl_list_free(isln->end);
+    for (i=0; i<=level; i++) _isl_list_free(isln->edge[i]);
+    tbx_free(isln->edge);
     tbx_free(isln);
-
-    return;
 }
 
 //*********************************************************************************
-// interval_skiplist_first_key - Returns the 1st key
+// _isl_mark - Marks the interval on a chain of edges from its lo node to its hi
+//     node, taking the highest edge that doesn't pass hi from each node
+//*********************************************************************************
+
+static void _isl_mark(tbx_isl_t *isl, tbx_isl_interval_t *iv)
+{
+    tbx_sl_node_t *sn;
+    unsigned int i;
+
+    sn = iv->lo_sn;
+    while (sn != iv->hi_sn) {
+        for (i=sn->level; i>0; i--) {
+            if ((sn->next[i] != NULL) && (_isl_cmp(isl, sn->next[i]->key, iv->hi_sn->key) <= 0)) break;
+        }
+        _isl_list_add(&(((tbx_isl_node_t *)sn->ele.data)->edge[i]), iv);
+        sn = sn->next[i];
+    }
+}
+
+//*********************************************************************************
+// _isl_unmark - Takes the interval's marks off, following its chain of edges
+//*********************************************************************************
+
+static void _isl_unmark(tbx_isl_interval_t *iv)
+{
+    tbx_sl_node_t *sn;
+    tbx_isl_node_t *isln;
+    unsigned int i;
+
+    sn = iv->lo_sn;
+    while (sn != iv->hi_sn) {
+        isln = (tbx_isl_node_t *)sn->ele.data;
+        for (i=0; i<=sn->level; i++) {
+            if (_isl_list_remove(&(isln->edge[i]), iv) == 0) break;
+        }
+        if (i > sn->level) {  //** Its chain is broken, which shouldn't happen
+            log_printf(0, "ERROR: an interval isn't marked on any edge from a node it has to pass\n");
+            return;
+        }
+        sn = sn->next[i];
+    }
+}
+
+//*********************************************************************************
+// _isl_node_get - Returns the node for the key, adding it if it isn't there
+//*********************************************************************************
+
+static tbx_sl_node_t *_isl_node_get(tbx_isl_t *isl, tbx_sl_key_t *key)
+{
+    tbx_sl_t *sl = isl->sl;
+    tbx_sl_node_t *ptr[SKIPLIST_MAX_LEVEL];
+    tbx_sl_node_t *sn;
+    tbx_isl_node_t *isln;
+    tbx_isl_data_t *d;
+    unsigned int i;
+
+    memset(ptr, 0, sizeof(ptr));
+    if (find_key(sl, ptr, key, 0) == 0) return(ptr[0]->next[0]);
+
+    tbx_type_malloc_clear(isln, tbx_isl_node_t, 1);
+    sn = pos_tbx_sl_insert(sl, ptr, key, isln);  //** It dups the key
+    sl->n_keys++;
+    sl->n_ele++;
+    tbx_type_malloc_clear(isln->edge, tbx_isl_data_t *, sn->level+1);
+
+    //** The edges it splits were covered by the intervals marked on them, so its new ones are too
+    for (i=0; i<=sn->level; i++) {
+        if (ptr[i] == sl->head) continue;
+        for (d = ((tbx_isl_node_t *)ptr[i]->ele.data)->edge[i]; d != NULL; d = d->next) {
+            _isl_list_add(&(isln->edge[i]), d->iv);
+        }
+    }
+
+    return(sn);
+}
+
+//*********************************************************************************
+// _isl_node_drop - Drops a node that's no longer an end point.  The intervals
+//     marked across it are taken off first and marked again after.
+//*********************************************************************************
+
+static void _isl_node_drop(tbx_isl_t *isl, tbx_sl_node_t *sn)
+{
+    tbx_isl_node_t *isln = (tbx_isl_node_t *)sn->ele.data;
+    tbx_isl_data_t *spans, *d;
+    tbx_isl_interval_t *iv;
+    unsigned int i;
+
+    //** Any interval marked on an edge into the node has to go on from it, so these are all of them
+    spans = NULL;
+    for (i=0; i<=sn->level; i++) {
+        while (isln->edge[i] != NULL) {
+            iv = isln->edge[i]->iv;
+            _isl_list_add(&spans, iv);
+            _isl_unmark(iv);
+            _isl_list_remove(&(isln->edge[i]), iv);  //** In case its chain didn't reach here
+        }
+    }
+
+    _isl_node_free(sn->level, isln);
+    tbx_sl_remove(isl->sl, sn->key, NULL);
+
+    for (d = spans; d != NULL; d = d->next) _isl_mark(isl, d->iv);
+    _isl_list_free(spans);
+}
+
+//*********************************************************************************
+// _isl_node_release - Called after the interval gone's entries at the node are
+//     removed.  The node is dropped if it's no longer an end point, and otherwise
+//     keyed on another interval's bounds if it's keyed on gone's.
+//*********************************************************************************
+
+static void _isl_node_release(tbx_isl_t *isl, tbx_sl_node_t *sn, tbx_isl_interval_t *gone)
+{
+    tbx_isl_node_t *isln = (tbx_isl_node_t *)sn->ele.data;
+
+    if ((isln->point == NULL) && (isln->start == NULL) && (isln->end == NULL)) {
+        _isl_node_drop(isl, sn);
+        return;
+    }
+
+    //** With a dup the key is the list's own copy
+    if ((isl->sl->dup == sl_passthru_dup) && ((sn->key == gone->lo) || (sn->key == gone->hi))) {
+        if (isln->start != NULL) {
+            sn->key = isln->start->iv->lo;
+        } else if (isln->end != NULL) {
+            sn->key = isln->end->iv->hi;
+        } else {
+            sn->key = isln->point->iv->lo;
+        }
+    }
+}
+
+//*********************************************************************************
+// tbx_isl_key_first - Returns the 1st key, or NULL if it's empty
 //*********************************************************************************
 
 tbx_sl_key_t *tbx_isl_key_first(tbx_isl_t *isl)
@@ -205,7 +256,7 @@ tbx_sl_key_t *tbx_isl_key_first(tbx_isl_t *isl)
 }
 
 //*********************************************************************************
-// interval_skiplist_last_key - Returns the last key
+// tbx_isl_key_last - Returns the last key, or NULL if it's empty
 //*********************************************************************************
 
 tbx_sl_key_t *tbx_isl_key_last(tbx_isl_t *isl)
@@ -214,7 +265,9 @@ tbx_sl_key_t *tbx_isl_key_last(tbx_isl_t *isl)
 }
 
 //*********************************************************************************
-//  create_interval_skiplist_full - Creates a new interval skip list
+// tbx_isl_new_full - Creates a new interval skip list.  With no dup the nodes are
+//     keyed on the bounds the intervals are inserted with, so they have to stay
+//     valid until the interval's removed.
 //*********************************************************************************
 
 tbx_isl_t *tbx_isl_new_full(int maxlevels, double p,
@@ -226,7 +279,6 @@ tbx_isl_t *tbx_isl_new_full(int maxlevels, double p,
     tbx_isl_t *isl;
 
     tbx_type_malloc(isl, tbx_isl_t, 1);
-    FATAL_UNLESS(isl != NULL);
 
     isl->n_intervals = 0;
     isl->data_free = (data_free == NULL) ? tbx_sl_free_no_data : data_free;
@@ -236,7 +288,7 @@ tbx_isl_t *tbx_isl_new_full(int maxlevels, double p,
 }
 
 //*********************************************************************************
-// create_interval_skiplist - Shortcut to create a new interval skiplist using default values
+// tbx_isl_new - Shortcut to create a new interval skiplist using default values
 //*********************************************************************************
 
 tbx_isl_t *tbx_isl_new(tbx_sl_compare_t *compare,
@@ -248,24 +300,23 @@ tbx_isl_t *tbx_isl_new(tbx_sl_compare_t *compare,
 }
 
 //*********************************************************************************
-// destroy_interval_skiplist - Destroys a skiplist
+// tbx_isl_del - Destroys the interval skiplist.  The intervals' data isn't freed.
 //*********************************************************************************
 
 void tbx_isl_del(tbx_isl_t *isl)
 {
     tbx_sl_node_t *sn;
     tbx_isl_node_t *isln;
-    tbx_sl_t *sl = isl->sl;
+    tbx_isl_data_t *d;
 
-
-    sn = sl->head->next[0];
-    while (sn != NULL) {
-        isln = sn->ele.data;
-        remove_isl_node(sn->level, isln);
-        sn = sn->next[0];
+    for (sn = isl->sl->head->next[0]; sn != NULL; sn = sn->next[0]) {
+        isln = (tbx_isl_node_t *)sn->ele.data;
+        for (d = isln->point; d != NULL; d = d->next) tbx_free(d->iv);  //** Each interval is on 1 point or start list
+        for (d = isln->start; d != NULL; d = d->next) tbx_free(d->iv);
+        _isl_node_free(sn->level, isln);
     }
 
-    tbx_sl_del(sl);
+    tbx_sl_del(isl->sl);
     tbx_free(isl);
 
     return;
@@ -273,197 +324,90 @@ void tbx_isl_del(tbx_isl_t *isl)
 
 
 //*********************************************************************************
-// insert_interval_skiplist - Inserts the interval into the skiplist
+// tbx_isl_insert - Inserts the interval [lo, hi] with its data.  Returns 0, or -1
+//     if lo is past hi, in which case it isn't inserted.
 //*********************************************************************************
 
 int tbx_isl_insert(tbx_isl_t *isl, tbx_sl_key_t *lo, tbx_sl_key_t *hi, tbx_sl_data_t *data)
 {
-    tbx_isl_node_t *isl_node;
-    tbx_sl_node_t *ptr[SKIPLIST_MAX_LEVEL];
-    tbx_sl_node_t *sn, *sn2, *sn_hi;
-    int cmp, j;
-    unsigned int i;
+    tbx_isl_interval_t *iv;
+    int cmp;
 
-    tbx_sl_t *sl = isl->sl;
+    cmp = _isl_cmp(isl, lo, hi);
+    if (cmp > 0) {
+        log_printf(0, "ERROR: the interval's lo is past its hi so it isn't inserted\n");
+        return(-1);
+    }
 
-    //** Inc the number of intervals
+    tbx_type_malloc(iv, tbx_isl_interval_t, 1);
+    iv->data = data;
+    iv->lo = lo;
+    iv->hi = hi;
+    iv->hi_sn = _isl_node_get(isl, hi);
+    iv->lo_sn = (cmp == 0) ? iv->hi_sn : _isl_node_get(isl, lo);
     isl->n_intervals++;
 
-    //** Add the hi point first since we walk the edges from lo->hi;
-    memset(ptr, 0, sizeof(ptr));
-    cmp = find_key(sl, ptr, hi, 0);
-
-    sn = NULL;
-    if (cmp != 0) {  //** End point doesn't exist so need to create it.
-        isl_node = create_isl_node();
-        sn = pos_tbx_sl_insert(sl, ptr, isl->sl->dup(hi), isl_node);
-        add_isl_node_level(isl_node, sn->level);
-        for (i=0; i<=sn->level; i++) {
-            if ((ptr[i] != NULL) && (ptr[i] != isl->sl->head)) copy_isl_data(((tbx_isl_node_t *)(ptr[i]->ele.data))->edge[i], &(isl_node->edge[i]));
-        }
-        sn_hi = sn;
-    } else {
-        sn_hi = ptr[0]->next[0];
-    }
-
-
-    //** Now start at the beginning and walk to the end
-    memset(ptr, 0, sizeof(ptr));
-    cmp = find_key(sl, ptr, lo, 0);
-    sn = ptr[0]->next[0];
-
-    if (cmp != 0) {  //** Starting point doesn't exist so need to create it.
-        isl_node = create_isl_node();
-        sn = pos_tbx_sl_insert(sl, ptr, isl->sl->dup(lo), isl_node);
-        add_isl_node_level(isl_node, sn->level);
-        for (i=0; i<=sn->level; i++) {
-            if ((ptr[i] != NULL) && (ptr[i] != isl->sl->head)) copy_isl_data(((tbx_isl_node_t *)(ptr[i]->ele.data))->edge[i], &(isl_node->edge[i]));
-        }
-
-    }
-
-    isl_node = (tbx_isl_node_t *)(sn->ele.data);
-    if (sl->compare->fn(sl->compare->arg, lo,hi) == 0) { //** If a point just add it.  No need for a walk
-        append_isl_data(&(isl_node->point), data);
+    if (cmp == 0) {  //** A point just goes on its node's point list
+        _isl_list_add(&(((tbx_isl_node_t *)iv->lo_sn->ele.data)->point), iv);
         return(0);
     }
 
-    //** start/end lists don't include points
-    append_isl_data(&(isl_node->start), data);
-    ((tbx_isl_node_t *)(sn_hi->ele.data))->n_end++;
-
-//log_printf(15, "insert_interval_skiplist: starting walk to hi\n");
-
-    //** Now do the walk
-    while ((sn != sn_hi) && (sn != NULL)) {
-
-        //** Find the highest edge and tag it
-        i = sn->level+1;
-        j = -1;
-        // The level has to be >=, so i has to be >=1
-        while ((i>= 1) && (j == -1)) {
-            i--;
-            sn2 = sn->next[i];
-            if (sn2 != NULL) {
-                cmp = isl->sl->compare->fn(isl->sl->compare->arg, sn2->key, hi);
-                if (cmp < 1) {
-                    j = i;
-                    append_isl_data(&(((tbx_isl_node_t *)(sn->ele.data))->edge[j]), data);
-                }
-            }
-        }
-
-        sn = sn->next[i];  //** Jump to the next element
-    }
+    _isl_list_add(&(((tbx_isl_node_t *)iv->lo_sn->ele.data)->start), iv);
+    _isl_list_add(&(((tbx_isl_node_t *)iv->hi_sn->ele.data)->end), iv);
+    _isl_mark(isl, iv);
 
     return(0);
 }
 
 
 //*********************************************************************************
-// remove_interval_skiplist - Removes the interval from the skiplist
-//     If the element(data) can't be located 1 is returned. Success returns 0.
+// tbx_isl_remove - Removes the interval [lo, hi] with the data and frees the data.
+//     Returns 0, or 1 if there's no such interval, in which case nothing changes.
 //*********************************************************************************
 
 int tbx_isl_remove(tbx_isl_t *isl, tbx_sl_key_t *lo, tbx_sl_key_t *hi, tbx_sl_data_t *data)
 {
     tbx_sl_node_t *ptr[SKIPLIST_MAX_LEVEL];
-    tbx_sl_node_t *sn, *sn2, *sn_lo;
     tbx_isl_node_t *isln;
-    unsigned int i, j;
-    int cmp, err;
-    bool found = false;
-//log_printf(15, "remove_interval_skiplist: START\n");
+    tbx_isl_data_t *d;
+    tbx_isl_interval_t *iv;
+    int cmp;
+
+    cmp = _isl_cmp(isl, lo, hi);
+    if (cmp > 0) return(1);  //** It couldn't have been inserted
+
     memset(ptr, 0, sizeof(ptr));
-    cmp = find_key(isl->sl, ptr, lo, 0);
-    sn_lo = ptr[0]->next[0];
+    if (find_key(isl->sl, ptr, lo, 0) != 0) return(1);  //** No node for lo
 
-//i=isl->sl->compare->fn(isl->sl->compare->arg, sn_lo->key, lo);
-//log_printf(15, "remove_interval_skiplist: find_key=%d cmp(sn,lo)=%d\n", cmp, i);
-
-    if (cmp != 0) {
-        return(1);    //** No match so return
+    //** Find the interval on lo's point or start list
+    isln = (tbx_isl_node_t *)ptr[0]->next[0]->ele.data;
+    for (d = (cmp == 0) ? isln->point : isln->start; d != NULL; d = d->next) {
+        if ((d->iv->data == data) && ((cmp == 0) || (_isl_cmp(isl, d->iv->hi_sn->key, hi) == 0))) break;
     }
+    if (d == NULL) return(1);
+    iv = d->iv;
 
-    //** Dec the number of intervals
+    if (cmp == 0) {
+        _isl_list_remove(&(isln->point), iv);
+    } else {
+        _isl_unmark(iv);
+        _isl_list_remove(&(isln->start), iv);
+        _isl_list_remove(&(((tbx_isl_node_t *)iv->hi_sn->ele.data)->end), iv);
+        _isl_node_release(isl, iv->hi_sn, iv);
+    }
+    _isl_node_release(isl, iv->lo_sn, iv);
+
     isl->n_intervals--;
-
-    sn = sn_lo;
-    isln = (tbx_isl_node_t *)(sn->ele.data);
-    if (isl->sl->compare->fn(isl->sl->compare->arg, lo,hi) == 0) { //** This is a point
-        err = remove_isl_data(isl, &(isln->point), data);
-        if (isl_node_is_empty(isln, sn->level) == 1) {
-            remove_isl_node(sn->level, isln);
-            tbx_sl_remove(isl->sl, lo, NULL);
-        }
-        isl->data_free(data);
-        return(err);
-    }
-
-    //** Points aren't listed on the start/end lists
-    err = remove_isl_data(isl, &(isln->start), data);
-
-//log_printf(15, "remove_interval_skiplist: starting walk to hi err=%d\n", err);
-
-    //** Now walk to the end point removing the edge data links as we go
-    while (isl->sl->compare->fn(isl->sl->compare->arg, sn->key, hi) < 0) {
-        //** Find the highest edge and untag it
-        i = sn->level+1;
-        while ((i> 0) && (!found)) {
-            i--;
-            sn2 = sn->next[i];
-            if (sn2 != NULL) {
-                cmp = isl->sl->compare->fn(isl->sl->compare->arg, sn2->key, hi);
-//log_printf(15, "remove_interval_skiplist: level=%d cmp=%d\n", i, cmp);  tbx_log_flush();
-                if (cmp < 1) {
-                    j = i;
-                    remove_isl_data(isl, &(((tbx_isl_node_t *)(sn->ele.data))->edge[j]), data);
-                }
-            }
-        }
-        if (sn->next[i] == NULL) {
-            // Out of elements
-            break;
-        }
-        sn = sn->next[i];  //** Jump to the next element
-    }
-
-//log_printf(15, "remove_interval_skiplist: AFTER LOOP\n");  tbx_log_flush();
-
-    //** Now check if we remove the end points
-    isln = (tbx_isl_node_t *)(sn->ele.data);
-    isln->n_end--;
-
-//log_printf(15, "remove_interval_skiplist: aaaaaaa err=%d\n", err);  tbx_log_flush();
-
-    if (isl_node_is_empty(isln, sn->level) == 1) {
-        remove_isl_node(sn->level, isln);
-        tbx_sl_remove(isl->sl, hi, NULL);
-    }
-
-//log_printf(15, "remove_interval_skiplist: bbbbbbbbb\n");  tbx_log_flush();
-
-    if (sn != sn_lo) {     //** Remove the beginning if needed
-       isln = (tbx_isl_node_t *)(sn_lo->ele.data);
-       if (isl_node_is_empty(isln, sn_lo->level) == 1) {
-           remove_isl_node(sn_lo->level, isln);
-           tbx_sl_remove(isl->sl, lo, NULL);
-       }
-    }
-//log_printf(15, "remove_interval_skiplist: before data free\n");  tbx_log_flush();
-
-    //** Lastly free the data
+    tbx_free(iv);
     isl->data_free(data);
 
-//log_printf(15, "remove_interval_skiplist: after data free\n");  tbx_log_flush();
-
-    return(err);
+    return(0);
 }
 
 //*********************************************************************************
-//  iter_search_interval_skiplist - Returns an iterator for retreiving the list
-//      of overlapping intervals.  If lo == NULL then the iterator starts with the
-//      1st interval.  Likewise if hi == NULL the iterator runs to the end.
+//  tbx_isl_iter_search - Returns an iterator for retrieving the intervals that
+//      overlap [lo, hi].  If lo == NULL then the iterator starts with the 1st
+//      interval.  Likewise if hi == NULL the iterator runs to the end.
 //*********************************************************************************
 
 tbx_isl_iter_t tbx_isl_iter_search(tbx_isl_t *isl, tbx_sl_key_t *lo, tbx_sl_key_t *hi)
@@ -482,14 +426,8 @@ tbx_isl_iter_t tbx_isl_iter_search(tbx_isl_t *isl, tbx_sl_key_t *lo, tbx_sl_key_
     memset(it.ptr, 0, sizeof(it.ptr));
     find_key(isl->sl, it.ptr, lo, 1);
 
-    if (it.ptr[0] != NULL) {
-        log_printf(15, "iter_search_interval_skiplist: it.sn=%p\n", it.ptr[0]->next[0]);
-        it.sn = it.ptr[0]->next[0];
-        it.ele = NULL;
-    } else {
-        log_printf(15, "iter_search_interval_skiplist: it.sn=NULL\n");
-        it.finished = 1;
-    }
+    log_printf(15, "it.sn=%p\n", it.ptr[0]->next[0]);
+    it.sn = it.ptr[0]->next[0];
 
     return(it);
 }
@@ -526,119 +464,105 @@ void tbx_isl_iter_del(tbx_isl_iter_t *it)
 }
 
 //*********************************************************************************
-// next_interval_skiplist - Returns the next overlapping interval
+// _isl_iter_take - Returns the data of the iterator's current entry and moves to
+//     the next one on its list
+//*********************************************************************************
+
+static tbx_sl_data_t *_isl_iter_take(tbx_isl_iter_t *it)
+{
+    tbx_sl_data_t *data;
+
+    data = it->ele->iv->data;
+    it->ele = it->ele->next;
+    return(data);
+}
+
+//*********************************************************************************
+// tbx_isl_next - Returns the next overlapping interval, or NULL at the end
 //
 //  Here's the scanning sequence:
-//     1. Scan lo node "start" list.  This has all the "new" intervals but excludes points.
-//--     2. If lo node == lo key then also scan lo node points
-//     2. Process all ptr[i]->edge[i] lists only.  This gets all the intervals that
-//        start before the lo point.
-//--     4. For each node from lo ... hi-1 add all edge[i] and point lists.
-//     3. For each node from lo ... hi-1 add all start and  point lists.
-//     4. Scan the hi nodes point and start list
+//     1. The edge lists on the search path to lo, ptr[i]->edge[i] from the top
+//        level down.  These are the intervals that start before lo and reach it.
+//     2. For each node from lo up to but not including hi, its point and start
+//        lists.  mode is 0 for the point list next, 1 for the start list and 2
+//        when both are done.
+//     3. The hi node's point (mode -2) and start (mode -3) lists.  mode -4 is
+//        the end.
 //*********************************************************************************
 
 tbx_sl_data_t *tbx_isl_next(tbx_isl_iter_t *it)
 {
     int i, cmp;
     tbx_isl_node_t *isln;
-    tbx_sl_data_t *data;
     tbx_sl_node_t *sn;
-
 
     if (it->finished == 1) return(NULL);
 
-//log_printf(15, "next_interval_skiplist: START ptr_level=%d mode=%d\n", it->ptr_level, it->mode); tbx_log_flush();
+    if (it->ele != NULL) return(_isl_iter_take(it));  //** More on the current list
 
-    if (it->ele != NULL) {  //** Got a match on the current chain
-        data = it->ele->data;
-        it->ele = it->ele->next;
-        return(data);
-    }
-
-    //** Have to switch to a different chain
-    if (it->ptr_level > -1) {  //** Need to scan down the ptr list
+    //** The edges on the search path
+    if (it->ptr_level > -1) {
         for (i=it->ptr_level; i>-1; i--) {
-            if (it->ptr[i] != NULL) {
-//log_printf(15, "next_interval_skiplist: ptr_level=%d i=%d\n", it->ptr_level, i); tbx_log_flush();
-                isln = (tbx_isl_node_t *)(it->ptr[i]->ele.data);
-                if (isln != NULL) {
-                    if (isln->edge[i] != NULL) {
-                        it->ptr_level = i-1;
-                        it->ele = isln->edge[i];
-                        data = it->ele->data;
-                        it->ele = it->ele->next;
-                        return(data);
-                    }
-                }
+            if (it->ptr[i] == NULL) continue;
+            isln = (tbx_isl_node_t *)(it->ptr[i]->ele.data);  //** The head's is NULL
+            if ((isln != NULL) && (isln->edge[i] != NULL)) {
+                it->ptr_level = i-1;
+                it->ele = isln->edge[i];
+                return(_isl_iter_take(it));
             }
         }
 
-        it->ptr_level = -1;  //** Need to switch to scanning the start
-//     it->sn = it->sn->next[0];
+        it->ptr_level = -1;
         it->mode = 0;
     }
 
-    cmp = -100;
+    //** The nodes up to hi
     if (it->mode >= 0) {
         for (sn=it->sn; sn != NULL; sn = sn->next[0]) {
-            cmp = (it->hi == NULL) ? -1 : it->isl->sl->compare->fn(it->isl->sl->compare->arg, sn->key, it->hi);
-            if (cmp > -1) {
-                it->mode = -2;    //** At the end of the interval
-                break;
+            if (it->hi != NULL) {
+                cmp = _isl_cmp(it->isl, sn->key, it->hi);
+                if (cmp >= 0) {  //** At or past hi
+                    it->sn = sn;
+                    it->mode = (cmp == 0) ? -2 : -4;
+                    break;
+                }
             }
 
             isln = (tbx_isl_node_t *)(sn->ele.data);
-            for (i=it->mode; i<2;  i++) {
-                if (i == 0) {  //** Check if we handle the point list next
-                    if (isln->point != NULL) {
-//log_printf(15, "next_interval_skiplist: POINT ptr_level=%d mode=%d i=%d\n", it->ptr_level, it->mode, i); tbx_log_flush();
-                        it->ele = isln->point;
-                        data = it->ele->data;
-                        it->ele = it->ele->next;
-                        it->mode = i+1;
-                        it->sn = sn;
-                        return(data);
-                    }
-                } else if (i == 1) {   //** or the start list
-                    if (isln->start != NULL) {
-//log_printf(15, "next_interval_skiplist: START ptr_level=%d mode=%d i=%d\n", it->ptr_level, it->mode, i); tbx_log_flush();
-                        it->ele = isln->start;
-                        data = it->ele->data;
-                        it->ele = it->ele->next;
-                        it->mode = i+1;
-                        it->sn = sn;
-                        return(data);
-                    }
-                }
+            if ((it->mode == 0) && (isln->point != NULL)) {
+                it->mode = 1;
+                it->sn = sn;
+                it->ele = isln->point;
+                return(_isl_iter_take(it));
+            }
+            if ((it->mode <= 1) && (isln->start != NULL)) {
+                it->mode = 2;
+                it->sn = sn;
+                it->ele = isln->start;
+                return(_isl_iter_take(it));
             }
             it->mode = 0;
         }
+        if (sn == NULL) it->mode = -4;
     }
 
-    //** If we made it here then we are either at the hi point or finished
-    if (cmp == 0) {
-        isln = (tbx_isl_node_t *)sn->ele.data;
-        if (it->mode == -2) { //** Scan the point
-            it->mode = -3;
-            if (isln->point != NULL) {
-                it->ele = isln->point;
-                data = it->ele->data;
-                it->ele = it->ele->next;
-                return(data);
-            }
+    //** and the hi node
+    if (it->mode == -2) {
+        it->mode = -3;
+        isln = (tbx_isl_node_t *)(it->sn->ele.data);
+        if (isln->point != NULL) {
+            it->ele = isln->point;
+            return(_isl_iter_take(it));
         }
+    }
 
-        if (it->mode == -3) {
-            it->mode = -4;
-            if (isln->start != NULL) {  //** Scan the start list
-                it->ele = isln->start;
-                data = it->ele->data;
-                it->ele = it->ele->next;
-                return(data);
-            }
+    if (it->mode == -3) {
+        it->mode = -4;
+        isln = (tbx_isl_node_t *)(it->sn->ele.data);
+        if (isln->start != NULL) {
+            it->ele = isln->start;
+            return(_isl_iter_take(it));
         }
-
     }
 
     it->finished = 1;
@@ -647,7 +571,7 @@ tbx_sl_data_t *tbx_isl_next(tbx_isl_iter_t *it)
 
 
 //*********************************************************************************
-// tbx_is_range_count - Returns the number of intervals overlapping the range
+// tbx_isl_range_count - Returns the number of intervals overlapping the range
 //*********************************************************************************
 
 int tbx_isl_range_count(tbx_isl_t *isl, tbx_sl_key_t *lo, tbx_sl_key_t *hi)
@@ -662,4 +586,3 @@ int tbx_isl_range_count(tbx_isl_t *isl, tbx_sl_key_t *lo, tbx_sl_key_t *hi)
 
     return(count);
 }
-

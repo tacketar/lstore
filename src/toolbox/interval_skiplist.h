@@ -28,16 +28,26 @@
 extern "C" {
 #endif
 
-struct tbx_isl_data_t {
-    tbx_isl_data_t *data;
+typedef struct tbx_isl_interval_t tbx_isl_interval_t;
+
+struct tbx_isl_interval_t {  //** An interval in the list
+    tbx_sl_data_t *data;
+    tbx_sl_key_t *lo;       //** Its bounds as they were inserted.  With no dup a node is keyed on one of them.
+    tbx_sl_key_t *hi;
+    tbx_sl_node_t *lo_sn;   //** and its end nodes
+    tbx_sl_node_t *hi_sn;
+};
+
+struct tbx_isl_data_t {      //** An entry on one of a node's lists
+    tbx_isl_interval_t *iv;
     tbx_isl_data_t *next;
 };
 
-struct tbx_isl_node_t {
-    tbx_isl_data_t **edge;
-    tbx_isl_data_t *point;
-    tbx_isl_data_t  *start;
-    int         n_end;
+struct tbx_isl_node_t {      //** The data of an end point's skiplist node
+    tbx_isl_data_t **edge;   //** The intervals marked on the edge to next[i], for each level i
+    tbx_isl_data_t *point;   //** The points here
+    tbx_isl_data_t *start;   //** The other intervals starting here
+    tbx_isl_data_t *end;     //** and ending here
 };
 
 struct tbx_isl_t {  //** Generic Interval Skip Lists container
