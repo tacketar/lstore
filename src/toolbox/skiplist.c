@@ -50,8 +50,6 @@ TBX_MALLOC tbx_sl_t *tbx_sl_malloc()
     tbx_sl_t *sl;
 
     tbx_type_malloc(sl, tbx_sl_t, 1);
-    if (!sl) // Do we log here?
-        goto error_1;
 
     apr_status_t ret = tbx_apr_pool_create(&(sl->pool), NULL);
     if (ret != APR_SUCCESS)
@@ -67,7 +65,6 @@ error_3:
     tbx_apr_pool_destroy(sl->pool);
 error_2:
     tbx_free(sl);
-error_1:
     return NULL;
 }
 
@@ -77,7 +74,7 @@ tbx_sl_t *tbx_sl_new()
 
     if (!sl)
         return NULL;
-    if (!tbx_sl_init(sl)) {
+    if (tbx_sl_init(sl)) {
         tbx_sl_del(sl);
         return NULL;
     } else {
@@ -134,7 +131,7 @@ int tbx_sl_init_full(tbx_sl_t * self,
                         void (*key_free)(tbx_sl_key_t *a),
                         void (*data_free)(tbx_sl_data_t *a))
 {
-   FATAL_UNLESS(maxlevels > 0);
+    FATAL_UNLESS((maxlevels > 0) && (maxlevels <= SKIPLIST_MAX_LEVEL));  //** Searches keep a node per level in SKIPLIST_MAX_LEVEL arrays
     self->n_keys = 0;
     self->n_ele = 0;
     self->current_max = 0;
@@ -146,13 +143,8 @@ int tbx_sl_init_full(tbx_sl_t * self,
     self->key_free = (key_free == NULL) ? tbx_sl_free_no_key : key_free;
     self->data_free = (data_free == NULL) ? tbx_sl_free_no_data : data_free;
     self->head = create_skiplist_node(maxlevels-1);
-    if (!self->head)
-        goto error_1;
 
     return 0;
-
-error_1:
-    return 1;
 }
 
 tbx_sl_t *create_skiplist(bool allow_dups,
@@ -183,12 +175,7 @@ tbx_sl_node_t *create_skiplist_node(unsigned int level)
     tbx_sl_node_t *sn;
 
     tbx_type_malloc(sn, tbx_sl_node_t, 1);
-    if (!sn)
-        goto error_1;
-
     tbx_type_malloc(sn->next, tbx_sl_node_t *, (level + 2));
-    if (!sn->next)
-        goto error_2;
 
     sn->key = NULL;
     sn->level = level;
@@ -197,11 +184,6 @@ tbx_sl_node_t *create_skiplist_node(unsigned int level)
     memset(sn->next, 0, sizeof(tbx_sl_node_t *)*(level+1));
 
     return sn;
-
-error_2:
-    tbx_free(sn);
-error_1:
-    return NULL;
 }
 
 void destroy_skiplist_node(tbx_sl_t *sl, tbx_sl_node_t *sn)
@@ -331,7 +313,7 @@ void tbx_sl_set_strncmp(tbx_sl_compare_t *compare, int n)
     compare->arg = (void *)l;    //****************HACKERY INVOLVED***********************
 }
 //*********************************************************************************
-// skiplist_key_count - Returns the number of keys in the skiplist
+// tbx_sl_key_count - Returns the number of keys in the skiplist
 //*********************************************************************************
 
 int tbx_sl_key_count(tbx_sl_t *sl)
@@ -349,7 +331,7 @@ int skiplist_element_count(tbx_sl_t *sl)
     return(sl->n_ele);
 }
 //*********************************************************************************
-// empty_skiplist - Empties the skiplist of keys but leaves the head node
+// tbx_sl_empty - Empties the skiplist of keys but leaves the head node
 //*********************************************************************************
 
 void tbx_sl_empty(tbx_sl_t *sl)
@@ -431,7 +413,7 @@ int find_key_compare(tbx_sl_t *sl, tbx_sl_node_t **ptr, tbx_sl_key_t *key, tbx_s
 
 
 //*********************************************************************************
-// skiplist_first_key - Returns the 1st key in the list
+// tbx_sl_first_key - Returns the 1st key in the list, or NULL if it's empty
 //*********************************************************************************
 
 tbx_sl_key_t *tbx_sl_first_key(tbx_sl_t *sl)
@@ -445,7 +427,7 @@ tbx_sl_key_t *tbx_sl_first_key(tbx_sl_t *sl)
 }
 
 //*********************************************************************************
-// skiplist_last_key - Returns the last key in the list
+// tbx_sl_key_last - Returns the last key in the list, or NULL if it's empty
 //*********************************************************************************
 
 tbx_sl_key_t *tbx_sl_key_last(tbx_sl_t *sl)
@@ -459,8 +441,8 @@ tbx_sl_key_t *tbx_sl_key_last(tbx_sl_t *sl)
 }
 
 //*********************************************************************************
-//  pos_insert_skiplist - Inserts a new node to the skiplist at the current position
-//    and returns the new node
+//  pos_tbx_sl_insert - Inserts a new node to the skiplist at the position ptr holds,
+//    the node before it at each level, and returns the new node
 //*********************************************************************************
 
 tbx_sl_node_t *pos_tbx_sl_insert(tbx_sl_t *sl, tbx_sl_node_t **ptr, tbx_sl_key_t *key, tbx_sl_data_t *data)
@@ -472,7 +454,7 @@ tbx_sl_node_t *pos_tbx_sl_insert(tbx_sl_t *sl, tbx_sl_node_t **ptr, tbx_sl_key_t
     level = get_random_level(sl->max_levels, sl->p, sl->current_max);
     sn2 = create_skiplist_node(level);
 
-    log_printf(15, "insert_skiplist: new node.  level=%d\n", level);
+    log_printf(15, "pos_tbx_sl_insert: new node.  level=%d\n", level);
     if (level > sl->current_max) {  //** Need to adjust the head to handle the higher levels
         for (i=sl->current_max+1; i<=level; i++) {
             ptr[i] = sl->head;
@@ -495,7 +477,10 @@ tbx_sl_node_t *pos_tbx_sl_insert(tbx_sl_t *sl, tbx_sl_node_t **ptr, tbx_sl_key_t
 
 
 //*********************************************************************************
-// insert_skiplist - Inserts the key into the skiplist
+// tbx_sl_insert - Inserts the key and data into the skiplist.  A new key is duped.
+//    If the key is there and dups aren't allowed its data and key are freed and
+//    replaced, the key with a dup of the new one.
+//    Returns 0.
 //*********************************************************************************
 
 int tbx_sl_insert(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_data_t *data)
@@ -509,9 +494,13 @@ int tbx_sl_insert(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_data_t *data)
     cmp = find_key(sl, ptr, key, 0);
     if (cmp == 0) {  //** Already a node with this value
         sn = ptr[0]->next[0];
-        if (sl->allow_dups == 0) {
-            sl->data_free(sn->ele.data);  //** So free the old data 1st
+        if (sl->allow_dups == 0) {  //** Replace the old data and its key, which may belong to the old data
+            if (sn->ele.data != data) sl->data_free(sn->ele.data);
             sn->ele.data = data;
+            if (sn->key != key) {
+                sl->key_free(sn->key);
+                sn->key = sl->dup(key);
+            }
         } else {
             se = create_skiplist_ele();
             se->data = data;
@@ -525,18 +514,17 @@ int tbx_sl_insert(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_data_t *data)
 
     sl->n_keys++;
     sl->n_ele++;
-    sn = pos_tbx_sl_insert(sl, ptr, key, data);
-    if (sn == NULL) return(-1);
+    pos_tbx_sl_insert(sl, ptr, key, data);
 
     return(0);
 }
 
 
 //*********************************************************************************
-// remove_skiplist - Removes an element from the skiplist
+// tbx_sl_remove - Removes an element from the skiplist and frees its data.
 //     If data == NULL then all elements for the matching key are removed.
 //     Otherwise only the element matching the data pointer is removed.
-//     If the element(key/data) can't be located 1 is returned. Success returns 0.
+//     Returns 0, 1 if the key isn't there, or 2 if the data isn't under it.
 //*********************************************************************************
 
 int tbx_sl_remove(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_data_t *data)
@@ -556,7 +544,7 @@ int tbx_sl_remove(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_data_t *data)
         return(1);    //** No match so return
     }
 
-    log_printf(15, "remove_skiplist: list=%p\n", sl);
+    log_printf(15, "tbx_sl_remove: list=%p\n", sl);
 
     se = &(ptr[0]->next[0]->ele);
     if (data == NULL) {  //** Free all the data blocks
@@ -635,9 +623,11 @@ int tbx_sl_remove(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_data_t *data)
 
 
 //*********************************************************************************
-//  iter_search_skiplist_compare - Returns an iterator starting at the requested key
-//     or the next smallest key.
-//    If key == NULL then it start at the 1st key
+//  tbx_sl_iter_search_compare - Returns an iterator starting at the requested key.
+//     If it's not there round_mode 0 starts at the next bigger key and -1 at the
+//     next smaller one.  Below -1 it always starts at the next smaller key.  With
+//     no key to start at the iterator is empty.  If key == NULL then it starts at
+//     the 1st key.
 //*********************************************************************************
 
 tbx_sl_iter_t tbx_sl_iter_search_compare(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_compare_t *compare, int round_mode)
@@ -656,12 +646,13 @@ tbx_sl_iter_t tbx_sl_iter_search_compare(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl
     log_printf(15, "it.ptr->next=%p\n", it.ptr[0]->next[0]);
 
     if ((round_mode < -1) || ((round_mode < 0) && (cmp != 0))) {
-        if (it.ptr[0] != NULL) {
+        if (it.ptr[0] != sl->head) {  //** The head isn't a key, so if it's all there is there's nothing smaller
             it.sn = it.ptr[0];
             it.ele = &(it.sn->ele);
-        } else if (it.ptr[0]->next[0] != NULL) {
-            it.sn = it.ptr[0]->next[0];
-            it.ele = &(it.sn->ele);
+
+            //** ptr has to hold the nodes before the one it starts at for tbx_sl_iter_remove().  Keys are unique
+            //** with the list's own compare so this finds them.
+            find_key_compare(sl, it.ptr, it.sn->key, sl->compare, 0);
         }
     } else {
         if (it.ptr[0]->next[0] != NULL) {
@@ -718,7 +709,7 @@ void tbx_sl_iter_del(tbx_sl_iter_t *it)
 }
 
 //*********************************************************************************
-// search_skiplist_compare - Just returns the 1st matching data element
+// tbx_sl_search_compare - Just returns the 1st matching data element
 //*********************************************************************************
 
 tbx_sl_data_t *tbx_sl_search_compare(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_compare_t *compare)
@@ -740,7 +731,7 @@ tbx_sl_data_t *tbx_sl_search_compare(tbx_sl_t *sl, tbx_sl_key_t *key, tbx_sl_com
 
 
 //*********************************************************************************
-// next_skiplist - Returns the next key/data pair
+// tbx_sl_next - Returns the next key/data pair.  Returns 0, or 1 at the end.
 //*********************************************************************************
 
 int tbx_sl_next(tbx_sl_iter_t *it, tbx_sl_key_t **nkey, tbx_sl_data_t **ndata)
@@ -753,22 +744,23 @@ int tbx_sl_next(tbx_sl_iter_t *it, tbx_sl_key_t **nkey, tbx_sl_data_t **ndata)
             it->curr = NULL;
             *nkey = NULL;
             *ndata = NULL;
-            log_printf(15, "next_skiplist: it->ele = NULL\n");
+            log_printf(15, "tbx_sl_next: it->ele = NULL\n");
             return(1);
         }
 
         sn2 = it->sn;
         it->sn = it->sn->next[0];
         if (it->sn != NULL) {
-            log_printf(15, "next_skiplist: next sn it->sn->level=%d\n", it->sn->level);
+            log_printf(15, "tbx_sl_next: next sn it->sn->level=%d\n", it->sn->level);
 
+            //** The node I left is the one before the new one at each of its levels
             it->ele = &(it->sn->ele);
-            if (sn2 != NULL) for (i=0; i<=sn2->level; i++) it->ptr[i] = sn2->next[i];
+            for (i=0; i<=sn2->level; i++) it->ptr[i] = sn2;
         } else {
             it->curr = NULL;
             *nkey = NULL;
             *ndata = NULL;
-            log_printf(15, "next_skiplist: it->sn = NULL\n");
+            log_printf(15, "tbx_sl_next: it->sn = NULL\n");
             return(1);
         }
     }
@@ -776,10 +768,10 @@ int tbx_sl_next(tbx_sl_iter_t *it, tbx_sl_key_t **nkey, tbx_sl_data_t **ndata)
     //** Get the next element
     *nkey = it->sn->key;
     *ndata = it->ele->data;
-    log_printf(15, "next_skiplist: OK level=%d ptr=%p\n", it->sn->level, it->sn);
+    log_printf(15, "tbx_sl_next: OK level=%d ptr=%p\n", it->sn->level, it->sn);
 
-    //** and inc the pointers
-    it->prev = it->curr;
+    //** and inc the pointers.  If the current element was removed the one before it is still prev.
+    if (it->curr != NULL) it->prev = it->curr;
     it->curr = it->ele;
     it->ele = it->ele->next;
 
@@ -788,7 +780,9 @@ int tbx_sl_next(tbx_sl_iter_t *it, tbx_sl_key_t **nkey, tbx_sl_data_t **ndata)
 
 
 //*********************************************************************************
-// iter_remove_skiplist - Removes the current skiplist element
+// tbx_sl_iter_remove - Removes the element tbx_sl_next() last returned and frees its
+//     data.  The iterator goes on with the element after it.  Returns 0, or 1 if
+//     there's no element to remove.
 //*********************************************************************************
 
 int tbx_sl_iter_remove(tbx_sl_iter_t *it)
@@ -802,18 +796,17 @@ int tbx_sl_iter_remove(tbx_sl_iter_t *it)
 
     empty_node = 0;
     if (it->curr == &(it->sn->ele)) { //** Deleting the initial node
-        it->sn->ele.data = NULL;
-        if (it->sn->ele.next != NULL) {
+        if (it->sn->ele.next != NULL) {  //** Free its data and move the 2nd element up in its place
             se = it->sn->ele.next;
+            if (it->sn->ele.data != NULL) it->sl->data_free(it->sn->ele.data);
             it->sn->ele.data = se->data;
             it->sn->ele.next = se->next;
             it->sl->n_ele--;
-            it->sl->data_free(se->data);
             tbx_free(se);
 
-            it->ele = &(it->sn->ele);
+            it->ele = &(it->sn->ele);  //** That's the next one
         } else {
-            empty_node = 1;
+            empty_node = 1;  //** The node goes, and its data is freed with it
         }
     } else {  //** Normal deletion
         it->prev->next = it->curr->next;
@@ -839,11 +832,12 @@ int tbx_sl_iter_remove(tbx_sl_iter_t *it)
         }
 
         it->sl->n_keys--;
+        it->sl->n_ele--;
         destroy_skiplist_node(it->sl, sn2);
 
-        //** Advance the iterator
+        //** Advance the iterator.  ptr still holds the nodes before the next one.
         it->sn = it->ptr[0]->next[0];
-        it->ele = &(it->sn->ele);
+        it->ele = (it->sn != NULL) ? &(it->sn->ele) : NULL;
         it->prev = NULL;
     }
 

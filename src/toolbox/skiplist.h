@@ -56,8 +56,8 @@ struct tbx_sl_t {  //** Generic Skip Lists container
     double p;               //** Negative Binomial distribution fraction
     tbx_sl_node_t *head;  //** Node list
     tbx_sl_key_t *(*dup)(tbx_sl_key_t *a);  //** Duplicate key function
-    void (*key_free)(tbx_sl_key_t *a);            //** Free'sa duped key
-    void (*data_free)(tbx_sl_data_t *a);            //** Free'sa duped key
+    void (*key_free)(tbx_sl_key_t *a);            //** Frees a duped key
+    void (*data_free)(tbx_sl_data_t *a);            //** Frees an element's data
     tbx_sl_compare_t *compare;
     apr_thread_mutex_t *lock;
     apr_pool_t         *pool;
