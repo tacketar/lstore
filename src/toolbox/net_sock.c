@@ -49,7 +49,8 @@
 
 //#define SOCK_DEFAULT_TIMEOUT 1000*1000
 #define SOCK_DEFAULT_TIMEOUT (100*1000)
-#define SOCK_ACCEPT_READ_TIMEOUT 1000   //** 1ms.  See sock_accept()
+#define SOCK_ACCEPT_TIMEOUT 1000   //** 1ms.  See sock_accept()
+#define SOCK_ACCEPT_BACKOFF (100*1000)  //** 100ms.  See sock_accept()
 #define SOCK_WAIT_READ  POLLIN
 #define SOCK_WAIT_WRITE POLLOUT
 
@@ -104,29 +105,38 @@ int sock_close(net_sock_t *nsock)
 }
 
 //*********************************************************************
-// sock_io_wait
+// sock_io_wait - Waits up to tm for the socket to be ready.  poll() takes ms, so the wait is at least 1ms and at
+//     most INT_MAX ms.  A negative one waits 1ms.
 //*********************************************************************
 
 int sock_io_wait(tbx_net_sock_t *sock, tbx_ns_timeout_t tm, int mode)
 {
     struct pollfd pfd;
-    int state, dt;
+    int state, dt, err;
+    apr_time_t ms;
 
     apr_time_t start = apr_time_now();
     double ddt;
 
-    dt = tm / 1000;
-    if (dt == 0) dt = 1;
+    ms = tm / 1000;
+    if (ms < 1) {          //** poll() would wait forever on a negative one
+        dt = 1;
+    } else if (ms > INT_MAX) {
+        dt = INT_MAX;
+    } else {
+        dt = ms;
+    }
     pfd.fd = sock->fd;
     pfd.events = mode;
 
     do {
         state = tbx_io_poll(&pfd, 1, dt);
     } while ((state == -1) && (errno == EINTR));
+    err = (state < 0) ? errno : 0;  //** Before the log call can change it
 
     ddt = apr_time_now() - start;
     ddt /= (1.0*APR_USEC_PER_SEC);
-    log_printf(10, "sock_io_wait: fd=%d tm=" TT " mode=%d state=%d errno=%d dt=%lf\n", pfd.fd, tm, mode, state, errno, ddt);
+    log_printf(10, "sock_io_wait: fd=%d tm=" TT " mode=%d state=%d errno=%d dt=%lf\n", pfd.fd, tm, mode, state, err, ddt);
 
     if (state > 0) {
         return(1);
@@ -134,14 +144,15 @@ int sock_io_wait(tbx_net_sock_t *sock, tbx_ns_timeout_t tm, int mode)
         return(0);
     }
 
-    return(errno);
+    return(err);
 }
 
 //*********************************************************************
-// my_read
+// my_read - One readv() into buf at pos.  count gets how many came.  Returns APR_SUCCESS, APR_TIMEUP if nothing
+//     came, APR_EINVAL if buf has nothing at pos to read into, or readv()'s errno.
 //*********************************************************************
 
-apr_size_t my_read(tbx_net_sock_t *sock, tbx_tbuf_t *buf, apr_size_t pos, apr_size_t len, apr_size_t *count)
+apr_status_t my_read(tbx_net_sock_t *sock, tbx_tbuf_t *buf, apr_size_t pos, apr_size_t len, apr_size_t *count)
 {
     ssize_t n;
     tbx_tbuf_var_t tbv;
@@ -181,10 +192,11 @@ apr_size_t my_read(tbx_net_sock_t *sock, tbx_tbuf_t *buf, apr_size_t pos, apr_si
 }
 
 //*********************************************************************
-// my_write
+// my_write - One writev() from buf at bpos.  count gets how many went.  Returns APR_SUCCESS, APR_TIMEUP if nothing
+//     went, APR_EINVAL if buf has nothing at bpos to write, or writev()'s errno.
 //*********************************************************************
 
-apr_size_t my_write(tbx_net_sock_t *sock, tbx_tbuf_t *buf, apr_size_t bpos, apr_size_t len, apr_size_t *count)
+apr_status_t my_write(tbx_net_sock_t *sock, tbx_tbuf_t *buf, apr_size_t bpos, apr_size_t len, apr_size_t *count)
 {
     ssize_t n;
     tbx_tbuf_var_t tbv;
@@ -294,7 +306,8 @@ int sock_timeout_set(tbx_net_sock_t *sock, tbx_ns_timeout_t timeout)
 }
 
 //*********************************************************************
-// sock_connect - Creates a connection to a remote host
+// sock_connect - Creates a connection to a remote host.  The socket is close-on-exec, so a program this one runs
+//     doesn't hold the connection open.
 //*********************************************************************
 
 int sock_connect(net_sock_t *nsock, const char *hostname, int port, tbx_ns_timeout_t timeout)
@@ -312,7 +325,7 @@ int sock_connect(net_sock_t *nsock, const char *hostname, int port, tbx_ns_timeo
 
     log_printf(20, "hostname=%s:%d to=" TT "\n", hostname, port, timeout);
 
-    if ((sock->fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) return(-1);
+    if ((sock->fd = socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0)) < 0) return(-1);
 
     log_printf(20, "hostname=%s:%d sock->fd=%d\n", hostname, port, sock->fd);
 
@@ -371,7 +384,10 @@ int sock_connection_request(net_sock_t *nsock, int timeout)
 }
 
 //*********************************************************************
-//  sock_accept - Accepts a socket request
+//  sock_accept - Accepts a socket request.  The new socket is close-on-exec, so a program this one runs doesn't hold
+//     the connection open.  Returns NULL if the accept fails.  If that's because there are no fds or memory free,
+//     the connection is still waiting, and the monitor thread would report it again at once, so it waits
+//     SOCK_ACCEPT_BACKOFF first.
 //*********************************************************************
 
 net_sock_t *sock_accept(net_sock_t *nsock)
@@ -379,29 +395,33 @@ net_sock_t *sock_accept(net_sock_t *nsock)
     tbx_ns_timeout_t tm;
     tbx_net_sock_t *psock = (tbx_net_sock_t *)nsock;
     tbx_net_sock_t *sock;
+    int err;
 
     tbx_type_malloc_clear(sock, tbx_net_sock_t, 1);
 
     sock->tcpsize = psock->tcpsize;
 
-    sock->fd = accept(psock->fd, NULL, NULL);
+    sock->fd = accept4(psock->fd, NULL, NULL, SOCK_CLOEXEC);
     if (sock->fd == -1) {
+        err = errno;
         tbx_free(sock);
-        sock = NULL;
-        log_printf(0, "ERROR with apr_socket_accept err=%d\n", errno);
+        log_printf(0, "ERROR with apr_socket_accept err=%d\n", err);
+        if ((err == EMFILE) || (err == ENFILE) || (err == ENOBUFS) || (err == ENOMEM)) apr_sleep(SOCK_ACCEPT_BACKOFF);
         return(NULL);
     }
 
-    //** The accepted socket blocks.  A read with nothing there waits this long in readv(), before and after
-    //** sock_io_wait() does the real waiting, so it's kept short.  Writes have no timeout and wait until sent.
-    tbx_ns_timeout_set(&tm, 0, SOCK_ACCEPT_READ_TIMEOUT);
+    //** The accepted socket blocks.  sock_timeout_set() sets SO_RCVTIMEO and SO_SNDTIMEO, so a read or write that
+    //** can't go waits this long in readv() or writev(), before and after sock_io_wait() does the real waiting.
+    //** So it's kept short.
+    tbx_ns_timeout_set(&tm, 0, SOCK_ACCEPT_TIMEOUT);
     sock_timeout_set(sock, tm);
 
     return(sock);
 }
 
 //*********************************************************************
-//  sock_bind - Binds a socket to the requested port
+//  sock_bind - Binds a socket to the requested port.  The socket is close-on-exec, so a program this one runs
+//     doesn't hold the port, which would keep a restarted server from binding it.
 //*********************************************************************
 
 int sock_bind(net_sock_t *nsock, char *address, int port)
@@ -412,13 +432,13 @@ int sock_bind(net_sock_t *nsock, char *address, int port)
 
     if (sock == NULL) return(-1);   //** If NULL exit
 
-    if (sock->fd != -1) close(sock->fd);
+    if (sock->fd != -1) tbx_io_close(sock->fd);
 
     sock->fd = -1;
 
     log_printf(10, "host=%s:%d\n", address, port);
 
-    if ((sock->fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) return(-1);
+    if ((sock->fd = socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0)) < 0) return(-1);
 
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
@@ -426,7 +446,7 @@ int sock_bind(net_sock_t *nsock, char *address, int port)
 
     if (tbx_dnsc_lookup(address, (char *)&sa.sin_addr, NULL) != 0) goto fail;
 
-    flags = fcntl(sock->fd, F_GETFL, 0);
+    flags = tbx_io_fcntl(sock->fd, F_GETFL, 0);
     if (flags < 0) goto fail;
     flags = flags|O_NONBLOCK;
     if (tbx_io_fcntl(sock->fd, F_SETFL, flags) == -1) goto fail;
@@ -467,19 +487,22 @@ int sock_listen(net_sock_t *nsock, int max_pending)
 }
 
 //*********************************************************************
-// ns_config_sock - Configure the connection to use standard sockets
+// sock_native_fd - Returns the socket's fd, or -1 if there isn't one
 //*********************************************************************
 
 int sock_native_fd(net_sock_t *nsock)
 {
     tbx_net_sock_t *sock = (tbx_net_sock_t *)nsock;
 
+    if (sock == NULL) return(-1);
+
     return(sock->fd);
 }
 
 
 //*********************************************************************
-// ns_config_sock - Configure the connection to use standard sockets
+// tbx_ns_sock_config - Configure the connection to use standard sockets.  A socket the stream already has is closed
+//     first.
 //*********************************************************************
 
 void tbx_ns_sock_config(tbx_ns_t *ns, int tcpsize)
@@ -487,6 +510,10 @@ void tbx_ns_sock_config(tbx_ns_t *ns, int tcpsize)
     tbx_net_sock_t *sock;
 
     log_printf(10, "ns_config_sock: ns=%d\n", ns->id);
+
+    //** _ns_init() drops the socket and the encryption state so free them first
+    if (ns->enc) tbx_free(ns->enc);
+    if ((ns->sock != NULL) && (ns->close != NULL)) ns->close(ns->sock);
 
     _ns_init(ns, 0);
 
