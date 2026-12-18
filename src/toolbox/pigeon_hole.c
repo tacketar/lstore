@@ -29,7 +29,9 @@
 #include "tbx/type_malloc.h"
 
 //***************************************************************************
-// tbx_ph_iter_init - Initializes an iterator
+// tbx_ph_iter_init - Starts an iteration over the used holes.  It isn't a
+//     snapshot: holes other threads reserve or release while it runs may or
+//     may not be returned.
 //***************************************************************************
 
 tbx_ph_iter_t tbx_ph_iter_init(tbx_ph_t *ph)
@@ -50,7 +52,8 @@ tbx_ph_iter_t tbx_ph_iter_init(tbx_ph_t *ph)
 }
 
 //***************************************************************************
-// tbx_ph_next - Returns the next used hole
+// tbx_ph_next - Returns the next used hole, or -1 when there are no more.
+//     Each hole is looked at once.
 //***************************************************************************
 
 int tbx_ph_next(tbx_ph_iter_t *pi)
@@ -66,7 +69,7 @@ int tbx_ph_next(tbx_ph_iter_t *pi)
         if (ph->hole[slot] == 1) {
             apr_thread_mutex_unlock(ph->lock);
 
-            pi->count = i+1;;
+            pi->count = i+1;
             pi->found++;
             return(slot);
         }
@@ -110,7 +113,8 @@ int tbx_ph_free(tbx_ph_t *ph)
 }
 
 //***************************************************************************
-//  tbx_ph_release - releases a pigeon hole for use
+//  tbx_ph_release - Releases a hole for reuse.  A slot that's out of range
+//     or isn't in use is a caller bug, so it's logged as an error and ignored.
 //***************************************************************************
 
 void tbx_ph_release(tbx_ph_t *ph, int slot)
@@ -120,7 +124,7 @@ void tbx_ph_release(tbx_ph_t *ph, int slot)
 
     //** Check for valid range
     if ((slot<0) || (slot>=ph->nholes)) {
-        log_printf(15, "tbx_ph_release: ERROR ph=%p slot=%d is invalid\n", ph, slot);
+        log_printf(0, "tbx_ph_release: ERROR ph=%s nholes=%d slot=%d is invalid\n", ph->name, ph->nholes, slot);
         apr_thread_mutex_unlock(ph->lock);
         return;
     }
@@ -129,14 +133,14 @@ void tbx_ph_release(tbx_ph_t *ph, int slot)
         ph->hole[slot] = 0;
         ph->nused--;
     } else {
-        log_printf(15, "tbx_ph_release: ERROR ph=%s nholes=%d nused=%d slot=%d is NOT USED!!!\n", ph->name, ph->nholes, ph->nused, slot);
-//abort();
+        log_printf(0, "tbx_ph_release: ERROR ph=%s nholes=%d nused=%d slot=%d is NOT USED!!!\n", ph->name, ph->nholes, ph->nused, slot);
     }
     apr_thread_mutex_unlock(ph->lock);
 }
 
 //***************************************************************************
-//  tbx_ph_reserve - Allocates a pigeon hole
+//  tbx_ph_reserve - Reserves a free hole and returns it, or -1 if they're all
+//     in use.  The search starts after the last hole reserved.
 //***************************************************************************
 
 int tbx_ph_reserve(tbx_ph_t *ph)
@@ -145,15 +149,13 @@ int tbx_ph_reserve(tbx_ph_t *ph)
 
     apr_thread_mutex_lock(ph->lock);
 
-//log_printf(15, "tbx_ph_reserve: ph=%s nholes=%d nused=%d\n", ph->name, ph->nholes, ph->nused);
-
     if (ph->nused == ph->nholes) { //** All holes used so return
         apr_thread_mutex_unlock(ph->lock);
         return(-1);
     }
 
     for (i=0; i < ph->nholes; i++) {
-        slot = (ph->next_slot + i) % ph->nholes; //** Start scanning at the last hole
+        slot = (ph->next_slot + i) % ph->nholes; //** Start scanning after the last hole reserved
         if (ph->hole[slot] == 0) {
             ph->hole[slot] = 1;
             ph->nused++;
@@ -164,16 +166,17 @@ int tbx_ph_reserve(tbx_ph_t *ph)
         }
     }
 
+    //** The count says a hole is free but none is, so the counts are corrupt
+    log_printf(0, "tbx_ph_reserve: ERROR ph=%s nholes=%d nused=%d but no hole is free\n", ph->name, ph->nholes, ph->nused);
+    FATAL_UNLESS(ph->nused == ph->nholes);
+
     apr_thread_mutex_unlock(ph->lock);
-
-    abort();
-
     return(-1);
 }
 
 
 //***************************************************************************
-// tbx_ph_destroy - Destroys a pigeon hole structure
+// tbx_ph_destroy - Destroys the pigeon holes.  Nobody can be using them.
 //***************************************************************************
 
 void tbx_ph_destroy(tbx_ph_t *ph)
@@ -186,7 +189,8 @@ void tbx_ph_destroy(tbx_ph_t *ph)
 }
 
 //***************************************************************************
-// tbx_ph_new - Creates a new pigeon hole structure
+// tbx_ph_new - Creates size pigeon holes, all free.  name is used in log
+//     messages and isn't copied, so it has to last as long as they do.
 //***************************************************************************
 
 tbx_ph_t *tbx_ph_new(const char *name, int size)
@@ -194,10 +198,7 @@ tbx_ph_t *tbx_ph_new(const char *name, int size)
     tbx_ph_t *ph;
 
     tbx_type_malloc_clear(ph, tbx_ph_t, 1);
-    FATAL_UNLESS(ph != NULL);
-
     tbx_type_malloc_clear(ph->hole, char, size);
-    FATAL_UNLESS(ph->hole != NULL);
 
     ph->name = name;
     tbx_apr_pool_create(&(ph->pool), NULL);
