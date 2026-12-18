@@ -499,7 +499,8 @@ static int path_dotdot(const char *path, char *out)
 //***********************************************************************
 // path_map - Works out if the path is in LStore.  If not NULL is returned and fullpath has the path to give
 //    libc.  If it is, the LStore path is returned + len.  If the path can't be resolved, for example a ".."
-//    after something that's missing or isn't a directory, PATH_MAP_ERR is returned with errno set.
+//    after something that's missing or isn't a directory, or it's PATH_MAX or longer (ENAMETOOLONG, like the
+//    kernel), PATH_MAP_ERR is returned with errno set.
 //    path_map_full() with resolve=0 handles ".." by name instead, which is what a symlink's target needs.
 //***********************************************************************
 
@@ -559,6 +560,10 @@ static const char *path_map_full(int dirfd, const char *path, int *index, int *l
         if (resolve) {
             if (path_dotdot(mypath, fbuffer) != 0) return(PATH_MAP_ERR);
         } else {
+            if (strlen(mypath) >= PATH_MAX) {  //** Too long for fbuffer, and the kernel would refuse it too
+                errno = ENAMETOOLONG;
+                return(PATH_MAP_ERR);
+            }
             npath = tbx_normalize_path(mypath, fbuffer);
             if (npath == NULL) return(NULL);
         }
@@ -1341,6 +1346,7 @@ int WRAPPER_PREFIX(symlinkat)(const char *target, int newdirfd, const char *link
     //** LStore namespace is stored as its LStore path, and anything else gets the out of bounds prefix.
     if (target[0] == '/') {
         tname = path_map_full(AT_FDCWD, target, &tindex, &tlen, tbuffer, tfbuffer, &tfullpath, &tfs, 0);  //** Not resolved.  It doesn't have to exist
+        if (tname == PATH_MAP_ERR) return(-1);  //** errno is set
         if ((tname) && ((tfs == fs) || (lio_fs_same_namespace(fs, tfs) == 1))) {
             target = tname + tlen;
         } else {
