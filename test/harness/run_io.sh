@@ -51,8 +51,10 @@
 #**             (pigeon holes and coops against a model, rejected releases, an iterator on a shelf that's made again),
 #**             sl_test (skiplist removals through an iterator, rounding down, replacing a key's data, lists against
 #**             a model), isl_test (interval skiplists: a query ending on a point, removes of data that isn't there,
-#**             shared and inverted end points, overlapping, disjoint and freed intervals against a brute force scan)
-#**             and test_que (producers and consumers through a small que) in 2 setups
+#**             shared and inverted end points, overlapping, disjoint and freed intervals against a brute force scan),
+#**             dnsc_test (the DNS cache with its own getaddrinfo and clock: expired entries while DNS fails, the retry
+#**             interval, slow lookups, long names, a full table, threads) and test_que (producers and consumers
+#**             through a small que) in 2 setups
 #**   counters  hit_test, ppage_test, user_test
 #**   rw        lio_rw_test with the write queue and with aio, if $HT_RW_PARAMS exists (default $HT_BUILD/rw_params.cfg)
 . "$(dirname "$0")/env.sh"
@@ -234,7 +236,7 @@ net() {
 toolbox() {
     echo "=== toolbox code on its own"
     local t p o x
-    for t in range_stack_test que_test pigeon_test sl_test isl_test; do
+    for t in range_stack_test que_test pigeon_test sl_test isl_test dnsc_test; do
         p=$HT_BUILD/$t; o=$HT_OUT/$t.out
         if [ -x "$p" ]; then
             echo "$t: $(timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
