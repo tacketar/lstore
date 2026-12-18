@@ -15,20 +15,21 @@
 */
 #include "task.h"
 #include <tbx/string_token.h>
+#include <tbx/type_malloc.h>
 #include <string.h>
 
 TEST_IMPL(tb_stk_escape_text) {
     char *ret;
     ASSERT(strlen(ret = tbx_stk_escape_text("a", '$', "1")) == 1);
-    free(ret);
+    tbx_free(ret);
     ASSERT(strlen(ret = tbx_stk_escape_text("a", '$', "a")) == 2);
-    free(ret);
+    tbx_free(ret);
     ASSERT(strlen(ret = tbx_stk_escape_text("a", '$', "$")) == 2);
-    free(ret);
+    tbx_free(ret);
     ASSERT(strlen(ret = tbx_stk_escape_text("a", '$', "$a")) == 4);
-    free(ret);
+    tbx_free(ret);
     ASSERT(strlen(ret = tbx_stk_escape_text("a", '$', "a$")) == 4);
-    free(ret);
+    tbx_free(ret);
 
     return 0;
 }
