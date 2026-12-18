@@ -14,11 +14,14 @@
    limitations under the License.
 */
 
+#include <string.h>
 #include <tbx/apr_pool_wrapper.h>
 #include <apr_hash.h>
 #include <apr_thread_mutex.h>
+#include <tbx/assert_result.h>
 #include <tbx/log.h>
 #include <tbx/lru.h>
+#include <tbx/stack.h>
 #include <tbx/type_malloc.h>
 
 typedef struct {
@@ -27,17 +30,17 @@ typedef struct {
 } _lru_entry_t;
 
 struct tbx_lru_s {
-    tbx_lru_key_fn_t key;       //** Routine to getthe key from a stored item
+    tbx_lru_key_fn_t key;       //** Routine to get the key from a stored item
     tbx_lru_clone_fn_t clone;   //** Routine to clone a user item and store it
-    tbx_lru_copy_fn_t copy;     //** Routine to update an exsiting object with new information
+    tbx_lru_copy_fn_t copy;     //** Routine to update an existing object with new information
     tbx_lru_free_fn_t free;     //** Routine to free an item
-    void *global_arg;           //** Global argument for destroying an item
-    tbx_stack_t *que;           //** LRU queue
-    tbx_stack_t *unused;        //** LRU queue of unused entries
-    apr_hash_t *hash;           //** Hash for direct key lookup
-    int max_items;              //** Max number of items to store before destruction
+    void *global_arg;           //** Global argument passed to the routines
+    tbx_stack_t *que;           //** LRU queue, most recently used on top
+    tbx_stack_t *unused;        //** Entries no longer in use, kept with their objects for reuse
+    apr_hash_t *hash;           //** Hash for direct key lookup.  Its keys are in the stored objects.
+    int max_items;              //** Max number of items to store before the LRU one is dropped
     apr_pool_t *pool;           //** Pool used for hash and lock
-    apr_thread_mutex_t *lock;   //** Thread-saftey lock
+    apr_thread_mutex_t *lock;   //** Thread-safety lock
 };
 
 //************************************************************************************
@@ -75,12 +78,19 @@ void tbx_lru_free_default(void *arg, void *ptr)
 
 int tbx_lru_count(tbx_lru_t *lru)
 {
-    return(tbx_stack_count(lru->que));
+    int n;
+
+    apr_thread_mutex_lock(lru->lock);
+    n = tbx_stack_count(lru->que);
+    apr_thread_mutex_unlock(lru->lock);
+
+    return(n);
 }
 
 //************************************************************************************
-// LRU iterator routines - NOTE: these routines are not thread safe!
-//     Calling non-iterator routines during use can cause issues!
+// LRU iterator routines - tbx_lru_first() returns the most recently used object and
+//     tbx_lru_next() the ones after it, or NULL at the end.  NOTE: these routines are
+//     not thread safe!  Calling non-iterator routines during use can cause issues!
 //************************************************************************************
 
 void *tbx_lru_first(tbx_lru_t *lru)
@@ -93,9 +103,6 @@ void *tbx_lru_first(tbx_lru_t *lru)
 }
 
 //************************************************************************************
-// LRU iterator routines - NOTE: these routines are not thread safe!
-//     Calling non-iterator routines during use can cause issues!
-//************************************************************************************
 
 void *tbx_lru_next(tbx_lru_t *lru)
 {
@@ -107,8 +114,9 @@ void *tbx_lru_next(tbx_lru_t *lru)
 }
 
 //************************************************************************************
-// tbx_lru_get - Retreives an object and copies the data into the provied buffer
-//   On success 0 is returned otherwise the object could not be found
+// tbx_lru_get - Retrieves an object and copies the data into the provided buffer
+//   with the copy routine.  On success 0 is returned otherwise the object could not
+//   be found.
 //************************************************************************************
 
 int tbx_lru_get(tbx_lru_t *lru, void *key, int klen, void *object)
@@ -121,11 +129,7 @@ int tbx_lru_get(tbx_lru_t *lru, void *key, int klen, void *object)
     if (entry == NULL) goto finished;  //** Not found;
 
     //** Got it so copy it
-    if (lru->copy) {
-        lru->copy(lru->global_arg, entry->object, object);
-    } else {
-        object = lru->clone(lru->global_arg, entry->object);
-    }
+    lru->copy(lru->global_arg, entry->object, object);
 
     //** Move it to the top
     tbx_stack_move_to_ptr(lru->que, entry->ele);
@@ -142,11 +146,11 @@ finished:
 }
 
 //************************************************************************************
-//  _lru_make_room - Deletes the LRU entry
+//  _lru_make_room - Moves the LRU entry to the unused que
 //    NOTE: Assumes lock is already held
 //************************************************************************************
 
-void _lru_make_room(tbx_lru_t *lru)
+static void _lru_make_room(tbx_lru_t *lru)
 {
     _lru_entry_t *entry;
     void *key;
@@ -167,10 +171,11 @@ void _lru_make_room(tbx_lru_t *lru)
 }
 
 //************************************************************************************
-// _lru_get_entry - Returns an unsed entry or makes a new one if needed
+// _lru_get_entry - Returns an unused entry or makes a new one if needed
+//    NOTE: Assumes lock is already held
 //************************************************************************************
 
-_lru_entry_t *_lru_get_entry(tbx_lru_t *lru)
+static _lru_entry_t *_lru_get_entry(tbx_lru_t *lru)
 {
    _lru_entry_t *entry;
 
@@ -186,8 +191,9 @@ _lru_entry_t *_lru_get_entry(tbx_lru_t *lru)
 }
 
 //************************************************************************************
-// tbx_lru_put - Stores an object in the LRU.  If it exists it's updated otherwise the
-//   object is cloned and stored.
+// tbx_lru_put - Stores an object in the LRU.  If its key exists the stored object is
+//   updated with the copy routine, otherwise the object is cloned and stored.  An
+//   unused entry's object is reused with the copy routine.
 //************************************************************************************
 
 void tbx_lru_put(tbx_lru_t *lru, void *object)
@@ -220,14 +226,11 @@ void tbx_lru_put(tbx_lru_t *lru, void *object)
         tbx_stack_link_insert_above(lru->que, entry->ele);
     }
 
-    //** Got it so copy it
+    //** Got it so copy it.  The stored object stays put since the hash's key is in it.
     if (entry->object == NULL) {
         entry->object = lru->clone(lru->global_arg, object);
-    } else if (lru->copy) {
-            lru->copy(lru->global_arg, object, entry->object);
     } else {
-        lru->free(lru->global_arg, entry->object);
-        entry->object = lru->clone(lru->global_arg, object);
+        lru->copy(lru->global_arg, object, entry->object);
     }
 
     lru->key(lru->global_arg, entry->object, &key, &klen);
@@ -293,7 +296,8 @@ void tbx_lru_destroy(tbx_lru_t *lru)
 }
 
 //************************************************************************************
-// tbx_lru_create - Create an LRU queue.
+// tbx_lru_create - Create an LRU queue holding up to n_objects.  All 4 routines are
+//   required.  Returns NULL if n_objects isn't positive or a routine is missing.
 //************************************************************************************
 
 tbx_lru_t *tbx_lru_create(int n_objects, tbx_lru_key_fn_t get_key, tbx_lru_clone_fn_t clone_item,
@@ -301,9 +305,9 @@ tbx_lru_t *tbx_lru_create(int n_objects, tbx_lru_key_fn_t get_key, tbx_lru_clone
 {
     tbx_lru_t *lru;
 
-    if (n_objects <= 0) {
-        fprintf(stderr, "ERROR: tbx_lru_create: n_objects=%d\n", n_objects);
-        fflush(stderr);
+    if ((n_objects <= 0) || (get_key == NULL) || (clone_item == NULL) || (copy_item == NULL) || (free_item == NULL)) {
+        log_printf(0, "ERROR: n_objects has to be positive and all 4 routines are required. n_objects=%d key=%d clone=%d copy=%d free=%d\n",
+            n_objects, (get_key != NULL), (clone_item != NULL), (copy_item != NULL), (free_item != NULL));
         return(NULL);
     }
 
