@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <assert.h>
 #include <tbx/assert_result.h>
 #include <tbx/log.h>
@@ -28,13 +29,7 @@
 
 
 //*************************************************
-
-void my_free(tbx_sl_data_t *data)
-{
-//    log_printf(15, "p=%p\n", data);
-    tbx_free(data);
-}
-
+// dup_int - The list's key copies.  It frees them with tbx_sl_free_simple().
 //*************************************************
 
 tbx_sl_key_t *dup_int(tbx_sl_key_t *a)
@@ -42,7 +37,7 @@ tbx_sl_key_t *dup_int(tbx_sl_key_t *a)
     int n = *(int *)a;
     int *p;
 
-    p = malloc(sizeof(int));
+    tbx_type_malloc(p, int, 1);
     *p = n;
 
     return(p);
@@ -91,7 +86,8 @@ int main(int argc, char **argv)
 
     check_slot = n_max / 2;
 
-    sl = tbx_sl_new_full(l_max, p, 1, &tbx_sl_compare_int, dup_int, tbx_sl_free_simple, my_free);
+    //** The data are elements of data_list, so the list mustn't free them
+    sl = tbx_sl_new_full(l_max, p, 1, &tbx_sl_compare_int, dup_int, tbx_sl_free_simple, tbx_sl_free_no_data);
 
     //** Make sure everything works fine with an empty list
     i = 12345;
@@ -433,9 +429,9 @@ int main(int argc, char **argv)
     fflush(stdout);
     tbx_log_flush();
 
-    free(key_list);
-    free(data_list);
-    free(found_list);
+    tbx_free(key_list);
+    tbx_free(data_list);
+    tbx_free(found_list);
 
     return(0);
 }
