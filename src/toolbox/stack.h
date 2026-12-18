@@ -25,8 +25,6 @@ extern "C" {
 
 void set_stack_ele_data(tbx_stack_ele_t *ele, void *data);
 tbx_stack_ele_t *pop_link(tbx_stack_t *stack);
-int move_to_link(tbx_stack_t *stack, tbx_stack_ele_t *ele);
-int insert_link_below(tbx_stack_t *stack, tbx_stack_ele_t *ele);
 
 #ifdef __cplusplus
 }
