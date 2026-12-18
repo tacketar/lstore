@@ -434,7 +434,15 @@ int osf_purge_dir(lio_object_service_fn_t *os, const char *path, int depth);
 int safe_remove(lio_object_service_fn_t *os, const char *path);
 gop_op_status_t osfile_abort_lock_user_object_fn(void *arg, int id);
 int osf_get_inode(lio_object_service_fn_t  *os, lio_creds_t *creds, const char *rpath, int ftype, char *inode, int *inode_len);
-int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *real_path, char *path, char *key, int ftype, int *atype, int max_recurse);
+//** Who's reading or writing through an attribute link, so osf_resolve_attr_path() can check their access to what it leads to
+typedef struct {
+    lio_creds_t *creds;
+    lio_os_authz_local_t *ug;
+    int mode;                    //** OS_MODE_READ_BLOCKING or OS_MODE_WRITE_BLOCKING
+    osaz_attr_filter_t filter;   //** The filter for the value, replaced by a link target's if it has one
+} osf_attr_access_t;
+
+int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *real_path, char *path, char *key, int ftype, int *atype, int max_recurse, osf_attr_access_t *acc);
 
 //*************************************************************
 // osf_inode_ctx_get - Fetches a record fro mthe inode CTX
@@ -593,6 +601,7 @@ failed:
 
 int va_inode_get_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, lio_creds_t *creds, os_fd_t *ofd, char *fullkey, void **val, int *v_size, int *atype)
 {
+    osf_attr_access_t acc;
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     osfile_fd_t *fd = (osfile_fd_t *)ofd;
     FILE *afd;
@@ -602,7 +611,8 @@ int va_inode_get_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
     int n, ilen;
 
     //** Store it
-    n = osf_resolve_attr_path(os, fd->attr_dir, fname, fd->object_name, "system.inode", fd->ftype, atype, 20);
+    acc.creds = creds; acc.ug = NULL; acc.mode = OS_MODE_READ_BLOCKING; acc.filter = NULL;
+    n = osf_resolve_attr_path(os, fd->attr_dir, fname, fd->object_name, "system.inode", fd->ftype, atype, 20, &acc);
     if (n != 0) {
         log_printf(15, "ERROR resolving path: fname=%s object_name=%s attr=%s\n", fname, fd->opath, "system.inode");
         notify_printf(osf->olog, 1, NULL, "ERROR: OSF_SET_ATTR Unable to resolve attr_path fname=%s attr=%s atype=%d\n", fd->opath, "system.inode", *atype);
@@ -637,6 +647,7 @@ int va_inode_get_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
 
 int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, lio_creds_t *creds, os_fd_t *ofd, char *fullkey, void *val, int v_size, int *atype)
 {
+    osf_attr_access_t acc;
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     osfile_fd_t *fd = (osfile_fd_t *)ofd;
     FILE *afd;
@@ -723,7 +734,8 @@ int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
 
     //** Store it
     err = 0;
-    n = osf_resolve_attr_path(os, fd->attr_dir, fname, fd->object_name, "system.inode", fd->ftype, atype, 20);
+    acc.creds = creds; acc.ug = NULL; acc.mode = OS_MODE_WRITE_BLOCKING; acc.filter = NULL;
+    n = osf_resolve_attr_path(os, fd->attr_dir, fname, fd->object_name, "system.inode", fd->ftype, atype, 20, &acc);
     if (n != 0) {
         log_printf(15, "ERROR resolving path: fname=%s object_name=%s attr=%s\n", fname, fd->opath, "system.inode");
         notify_printf(osf->olog, 1, NULL, "ERROR: OSF_SET_ATTR Unable to resolve attr_path fname=%s attr=%s atype=%d\n", fd->opath, "system.inode", *atype);
@@ -1405,9 +1417,13 @@ int osf_attr_key_ok(const char *key)
 //     1 if it can't be resolved.  That includes an attribute name that isn't
 //     one (see osf_attr_key_ok) and a link to an object outside the
 //     namespace.
+//     If acc isn't NULL, each link is only followed if acc->creds has
+//     acc->mode access to the attribute it leads to, on the object it's on,
+//     and a filter from that check replaces acc->filter.  Path ACLs only
+//     have the one filter, for a read-only system.exnode.
 //*************************************************************
 
-int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *real_path, char *path, char *key, int ftype, int *atype, int max_recurse)
+int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *real_path, char *path, char *key, int ftype, int *atype, int max_recurse, osf_attr_access_t *acc)
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     char *attr, *dkey, *dfile;
@@ -1481,6 +1497,19 @@ int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *rea
         return(1);
     }
 
+    //** Reading or writing through the link takes the same access to what it leads to as reading or writing that
+    //** directly.  real_path is the object's realpath here.
+    if (acc && acc->creds) {
+        osaz_attr_filter_t tfilter = NULL;
+        if (osaz_attr_access(osf->osaz, acc->creds, acc->ug, real_path, dkey, acc->mode, &tfilter) == 0) {
+            log_printf(5, "No access through the link: path=%s key=%s object=%s key=%s mode=%d\n", path, key, real_path, dkey, acc->mode);
+            tbx_free(dfile);
+            tbx_free(dkey);
+            return(1);
+        }
+        if (tfilter) acc->filter = tfilter;
+    }
+
     dtype = lio_os_local_filetype(fullname);
     if (dtype == 0) {
         log_printf(0, "Missing object:  path=%s key=%s ftype=%d fullname=%s\n", path, key, ftype, fullname);
@@ -1498,7 +1527,7 @@ int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *rea
     dtype = lio_os_local_filetype(real_path);
     if (dtype & OS_OBJECT_SYMLINK_FLAG) {  //** Need to recurseively resolve the link
         if (max_recurse > 0) {
-            err = osf_resolve_attr_path(os, NULL, real_path, &(fullname[osf->file_path_len]), dkey, dtype, &n, max_recurse-1);
+            err = osf_resolve_attr_path(os, NULL, real_path, &(fullname[osf->file_path_len]), dkey, dtype, &n, max_recurse-1, acc);
         } else {
             log_printf(0, "Oops! Hit max recurse depth! last path=%s\n", real_path);
         }
@@ -2011,7 +2040,7 @@ try_again:
     //** Now cycle through the attributes starting with the 1 that triggered the call
     linkname[sizeof(linkname)-1] = 0;
     for (i=first_link; i<n_keys; i++) {
-        err = osf_resolve_attr_path(os, fd->attr_dir, linkname, fd->object_name, key[i], fd->ftype, &atype, 20);
+        err = osf_resolve_attr_path(os, fd->attr_dir, linkname, fd->object_name, key[i], fd->ftype, &atype, 20, NULL);  //** Just for the locks.  The reads check access
         log_printf(15, "i=%d n=%d err=%d fname=%s key=%s linkname=%s\n", i, n, err, fd->opath, key[i], linkname);
         j = strlen(linkname)-1;
         if ((atype & OS_OBJECT_SYMLINK_FLAG) && (err == 0) && (j > 0)) {
@@ -6047,7 +6076,8 @@ int osf_get_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     lio_os_virtual_attr_t *va;
-    osaz_attr_filter_t filter;
+    osaz_attr_filter_t filter = NULL;  //** Not every attr_access sets it
+    osf_attr_access_t acc;
     tbx_list_iter_t it;
     char *ca;
     FILE *fd;
@@ -6089,7 +6119,9 @@ int osf_get_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
 
 
     //** Lastly look at the actual attributes
-    n = osf_resolve_attr_path(os, ofd->attr_dir, fname, ofd->object_name, attr, ofd->ftype, atype, 20);
+    acc.creds = creds; acc.ug = ug; acc.mode = OS_MODE_READ_BLOCKING; acc.filter = filter;
+    n = osf_resolve_attr_path(os, ofd->attr_dir, fname, ofd->object_name, attr, ofd->ftype, atype, 20, &acc);
+    filter = acc.filter;
     log_printf(15, "fname=%s *v_size=%d resolve=%d\n", fname, *v_size, n);
     if (n != 0) {
         if (*v_size < 0) *val = NULL;
@@ -6427,6 +6459,7 @@ int osf_set_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
     FILE *fd;
     lio_os_virtual_attr_t *va;
     osaz_attr_filter_t filter;
+    osf_attr_access_t acc;
     int n;
     char *ca;
     char fname[OS_PATH_MAX];
@@ -6463,7 +6496,8 @@ int osf_set_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
         return(0);
     }
 
-    n = osf_resolve_attr_path(os, ofd->attr_dir, fname, ofd->object_name, attr, ofd->ftype, atype, 20);
+    acc.creds = creds; acc.ug = NULL; acc.mode = OS_MODE_WRITE_BLOCKING; acc.filter = NULL;
+    n = osf_resolve_attr_path(os, ofd->attr_dir, fname, ofd->object_name, attr, ofd->ftype, atype, 20, &acc);
     if (n != 0) {
         log_printf(15, "ERROR resolving path: fname=%s object_name=%s attr=%s\n", fname, ofd->opath, attr);
         notify_printf(osf->olog, 1, NULL, "ERROR: OSF_SET_ATTR Unable to resolve attr_path fname=%s attr=%s atype=%d\n", ofd->opath, attr, *atype);
