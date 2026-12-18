@@ -15,9 +15,12 @@
 */
 
 //***********************************************************************
-//  Routines for managing an ordered non-overlapping list
+//  Routines for managing an ordered list of lo:hi ranges, kept as int64_t[2]s
 //***********************************************************************
 
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 #include <tbx/append_printf.h>
 #include <tbx/fmttypes.h>
 #include <tbx/range_stack.h>
@@ -25,13 +28,30 @@
 #include <tbx/stack.h>
 #include <tbx/type_malloc.h>
 
-void _range_stack_merge(tbx_stack_t **range_stack_ptr, int overlap_only, int64_t *new_rng);
+static void _range_stack_merge(tbx_stack_t **range_stack_ptr, int overlap_only, int64_t *new_rng);
 
 //*******************************************************************************
-// tbx_range_stack_string2range - Converts a string containing a range to a list
+// _range_value - Parses a whole token as one of a range's values.  Returns 1 if it's an int64_t, 0 otherwise
 //*******************************************************************************
 
-tbx_stack_t *tbx_range_stack_string2range(char *string, char *range_delimiter, int overlap_only)
+static int _range_value(const char *token, int64_t *value)
+{
+    char *end;
+
+    if (*token == '\0') return(0);
+    errno = 0;
+    *value = strtoll(token, &end, 10);
+    return(((*end == '\0') && (errno == 0)) ? 1 : 0);
+}
+
+//*******************************************************************************
+// tbx_range_stack_string2range - Converts a string of lo:hi ranges, each ending with range_delimiter (it's
+//    optional on the last one), to a range stack.  The ranges are added like tbx_range_stack_merge() does, or
+//    tbx_range_stack_overlap() if overlap_only is set.  Returns NULL if the string is NULL or empty, or any
+//    range isn't two integers with lo <= hi.
+//*******************************************************************************
+
+tbx_stack_t *tbx_range_stack_string2range(const char *string, const char *range_delimiter, int overlap_only)
 {
     tbx_stack_t *range_stack = NULL;
     char *token, *bstate;
@@ -44,22 +64,30 @@ tbx_stack_t *tbx_range_stack_string2range(char *string, char *range_delimiter, i
 
     do {
         tbx_type_malloc(rng, int64_t, 2);
+        good = 0;
+        if (_range_value(tbx_stk_escape_string_token((bstate==NULL) ? token : NULL, ":", '\\', 0, &bstate, &fin), &rng[0]) == 0) break;
+        if (_range_value(tbx_stk_escape_string_token(NULL, range_delimiter, '\\', 0, &bstate, &fin), &rng[1]) == 0) break;
+        if (rng[0] > rng[1]) break;
         good = 1;
-        if (sscanf(tbx_stk_escape_string_token((bstate==NULL) ? token : NULL, ":", '\\', 0, &bstate, &fin), I64T, &rng[0]) != 1) { good = 0; break; }
-        if (sscanf(tbx_stk_escape_string_token(NULL, range_delimiter, '\\', 0, &bstate, &fin), I64T, &rng[1]) != 1) { good = 0; break; }
         _range_stack_merge(&range_stack, overlap_only, rng);
     } while (fin == 0);
 
     tbx_free(token);
-    if (!good) tbx_free(rng);
+    if (!good) {  //** A bad range so throw it all away
+        tbx_free(rng);
+        if (range_stack) tbx_stack_free(range_stack, 1);
+        range_stack = NULL;
+    }
 
     return(range_stack);
 }
+
 //*******************************************************************************
-// tbx_range_stack_range2string - Prints the byte range list
+// tbx_range_stack_range2string - Returns the ranges as a string of lo:hi entries, each followed by
+//    range_delimiter.  The caller frees it with tbx_free().  A NULL stack gives NULL and an empty one "".
 //*******************************************************************************
 
-char *tbx_range_stack_range2string(tbx_stack_t *range_stack, char *range_delimiter)
+char *tbx_range_stack_range2string(tbx_stack_t *range_stack, const char *range_delimiter)
 {
     int64_t *rng;
     tbx_stack_ele_t *cptr;
@@ -68,7 +96,8 @@ char *tbx_range_stack_range2string(tbx_stack_t *range_stack, char *range_delimit
 
     if (range_stack == NULL) return(NULL);
 
-    bufsize = tbx_stack_count(range_stack)*(2*20+2);
+    //** An int64_t takes up to 20 characters, so each entry is at most 41 plus the delimiter.  And then the NULL
+    bufsize = tbx_stack_count(range_stack)*(2*20 + 1 + strlen(range_delimiter)) + 1;
     tbx_type_malloc(string, char, bufsize);
     string[0] = 0;
     used = 0;
@@ -89,7 +118,7 @@ char *tbx_range_stack_range2string(tbx_stack_t *range_stack, char *range_delimit
 //    from the current range and iterates if needed.
 //*******************************************************************************
 
-void _range_collapse(tbx_stack_t *range_stack)
+static void _range_collapse(tbx_stack_t *range_stack)
 {
     int64_t *rng, *trng, hi1;
     int more;
@@ -110,17 +139,15 @@ void _range_collapse(tbx_stack_t *range_stack)
             more = 0;
         }
     }
-
-//    log_printf(5, "n_ranges=%d\n", tbx_stack_count(range_stack));
 }
 
 //*******************************************************************************
 // _range_stack_merge_only - Adds and merges the range w/ existing ranges.
 //*******************************************************************************
 
-void _range_stack_merge_only(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
+static void _range_stack_merge_only(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
 {
-    int64_t *rng, *prng, trng[2];
+    int64_t *rng, *prng;
     int64_t lo, hi;
     tbx_stack_t *range_stack;
 
@@ -144,13 +171,7 @@ void _range_stack_merge_only(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
         tbx_stack_move_down(range_stack);
     }
 
-    if (prng == NULL) {  //** Fudge to get proper logic
-        trng[0] = 12345;
-        trng[1] = lo - 10;
-        prng = trng;
-    }
-
-    if (lo <= prng[1]+1) { //** Expand prev range
+    if ((prng != NULL) && (lo <= prng[1]+1)) { //** Expand prev range
         if (prng[1] < hi) {
             prng[1] = hi;  //** Extend the range
             if (rng != NULL) {  //** Move back before collapsing.  Otherwise we're at the end and we've already extended the range
@@ -179,14 +200,12 @@ void _range_stack_merge_only(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
 }
 
 //*******************************************************************************
-// _range_stack_overlap_only - Adds and merges fully overlapping ranges.
-//     Adjacent ranges are not merged together and are
-//     instead kept as separate entries. Entries are only merged if they fully
-//     overelap an existing entry. Partial overlaps are treated as separate ranges
-//     in this case.
+// _range_stack_overlap_only - Adds the range, sorted by lo, unless an existing range already covers all of
+//     it, in which case it's freed.  Nothing is merged: adjacent and partly overlapping ranges are kept as
+//     separate entries, and so is an existing range the new one covers.
 //*******************************************************************************
 
-void _range_stack_overlap_only(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
+static void _range_stack_overlap_only(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
 {
     int64_t *rng;
     int64_t lo, hi;
@@ -216,7 +235,8 @@ void _range_stack_overlap_only(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
         tbx_stack_move_down(range_stack);
     }
 
-    if (rng == NULL) tbx_stack_move_to_bottom(range_stack);
+    //** It goes after all the others
+    tbx_stack_move_to_bottom(range_stack);
     tbx_stack_insert_below(range_stack, new_rng);
 
     return;
@@ -226,7 +246,7 @@ void _range_stack_overlap_only(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
 // _range_stack_merge - Lightweight wrapper
 //*******************************************************************************
 
-void _range_stack_merge(tbx_stack_t **range_stack_ptr, int overlap_only, int64_t *new_rng)
+static void _range_stack_merge(tbx_stack_t **range_stack_ptr, int overlap_only, int64_t *new_rng)
 {
     if (overlap_only) {
         _range_stack_overlap_only(range_stack_ptr, new_rng);
@@ -236,7 +256,9 @@ void _range_stack_merge(tbx_stack_t **range_stack_ptr, int overlap_only, int64_t
 }
 
 //*******************************************************************************
-// tbx_range_stack_merge - Adds and merges the range w/ existing ranges
+// tbx_range_stack_merge - Adds and merges the range w/ existing ranges, so the stack is sorted and no two
+//    ranges overlap or touch.  new_rng is a tbx_type_malloc()ed int64_t[2] that the stack takes over: it's
+//    either kept or freed.  The stack is made if *range_stack_ptr is NULL.
 //*******************************************************************************
 
 void tbx_range_stack_merge(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
@@ -244,6 +266,9 @@ void tbx_range_stack_merge(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
     _range_stack_merge(range_stack_ptr, 0, new_rng);
 }
 
+//*******************************************************************************
+// tbx_range_stack_merge2 - Same as tbx_range_stack_merge() with the range given as lo and hi
+//*******************************************************************************
 
 void tbx_range_stack_merge2(tbx_stack_t **range_stack_ptr, int64_t lo, int64_t hi)
 {
@@ -256,15 +281,20 @@ void tbx_range_stack_merge2(tbx_stack_t **range_stack_ptr, int64_t lo, int64_t h
 }
 
 //*******************************************************************************
-// tbx__range_stack_overlap - Adds and possiblly merges the range w/ existing ranges
-//    if the the new range fully overlaps with an existing range. PArtial overlaps
-//    are treated as separate ranges.
+// tbx_range_stack_overlap - Adds the range to the stack, sorted by lo, unless an existing range already
+//    covers all of it.  Partial overlaps are kept as separate ranges.  new_rng is a tbx_type_malloc()ed
+//    int64_t[2] that the stack takes over: it's either kept or freed.  The stack is made if
+//    *range_stack_ptr is NULL.
 //*******************************************************************************
 
 void tbx_range_stack_overlap(tbx_stack_t **range_stack_ptr, int64_t *new_rng)
 {
     _range_stack_merge(range_stack_ptr, 1, new_rng);
 }
+
+//*******************************************************************************
+// tbx_range_stack_overlap2 - Same as tbx_range_stack_overlap() with the range given as lo and hi
+//*******************************************************************************
 
 void tbx_range_stack_overlap2(tbx_stack_t **range_stack_ptr, int64_t lo, int64_t hi)
 {
