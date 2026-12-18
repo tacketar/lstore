@@ -3618,6 +3618,24 @@ int osf_next_object(osf_object_iter_t *it, char **myfname, int *prefix_len, int 
 }
 
 //***********************************************************************
+// piter_fname_put - Puts a block of fnames on the que_fname.  If the que
+//    refuses it because the iterator is being destroyed the names in it
+//    are freed.
+//***********************************************************************
+
+static void piter_fname_put(piter_t *pi, piq_fname_t *pf)
+{
+    int i;
+
+    if (tbx_que_put(pi->que_fname, pf, TBX_QUE_BLOCK) == 0) return;
+
+    for (i=0; pf[i].fname; i++) {
+        tbx_free(pf[i].fname);
+        tbx_free(pf[i].realpath);
+    }
+}
+
+//***********************************************************************
 // piter_fname_thread - Thread that handles the parallel fname fetching.
 //    This thread serially walks the file system just fetching dentries
 //    and placing them on the que_fname iterator que. It does this in blocks
@@ -3640,7 +3658,7 @@ void *piter_fname_thread(apr_thread_t *th, void *arg)
     while ((ftype = osf_next_object(it, &fname, &prefix_len, &dir_change)) > 0) {
         if (((dir_change) && (slot>0)) || (slot >= osf->n_piter_fname_size)) {
             pf[slot].fname = NULL;
-            tbx_que_put(pi->que_fname, pf, TBX_QUE_BLOCK);
+            piter_fname_put(pi, pf);
             slot = 0;
             bzero(pf, n);  //** Make sure and blank the data
 
@@ -3661,10 +3679,10 @@ void *piter_fname_thread(apr_thread_t *th, void *arg)
 kickout:
     if (slot > 0) {  //** Flush the last entry
         pf[slot].fname = NULL;
-        tbx_que_put(pi->que_fname, pf, TBX_QUE_BLOCK);
+        piter_fname_put(pi, pf);
     }
 
-    //** Now dump the terminators for each of the worker threads
+    //** Now dump the terminators for each of the worker threads.  If the que refuses them the workers get TBX_QUE_FINISHED instead
     pf[0].fname = NULL;
     for (slot=0; slot < osf->n_piter_threads; slot++) {
         tbx_que_put(pi->que_fname, pf, TBX_QUE_BLOCK);
@@ -3942,7 +3960,7 @@ void *piter_attr_thread(apr_thread_t *th, void *arg)
     tbx_type_malloc_clear(pa, piq_attr_t, n);
 
     aslot = 0; finished = 0; nbytes = 0; used = 0;
-    while ((tbx_que_get(pi->que_fname, pf, TBX_QUE_BLOCK) == 0) && (finished == 0)) {
+    while ((finished == 0) && (tbx_que_get(pi->que_fname, pf, TBX_QUE_BLOCK) == 0)) {  //** Check finished first so an abort doesn't drop a block
         if (pf[0].fname == NULL) break;  //** Got the sentinel
 
         for (i = 0; pf[i].fname; i++) {
