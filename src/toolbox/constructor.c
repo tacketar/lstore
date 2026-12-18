@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <apr_errno.h>
 #include <apr_general.h>
+#include <sodium.h>
 #include <tbx/assert_result.h>
 #include <tbx/io.h>
 
@@ -46,6 +47,11 @@ static void tbx_construct_fn() {
     tbx_io_init(RTLD_DEFAULT, 0);  //** Init all the IO wrapper functions
     apr_status_t ret = apr_initialize();
     FATAL_UNLESS(ret == APR_SUCCESS);
+
+    //** libsodium only promises to be thread safe after sodium_init(), and without it, it never picks its faster code,
+    //** so the encrypted connections, encryption at rest and the PSK logins run at about half speed.  Calling it
+    //** again elsewhere does nothing.
+    FATAL_UNLESS(sodium_init() >= 0);
 
     _log_init();
 }
