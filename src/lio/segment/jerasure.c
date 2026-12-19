@@ -1380,6 +1380,30 @@ gop_op_generic_t *segjerase_clone(lio_segment_t *seg, data_attr_t *da, lio_segme
 }
 
 //***********************************************************************
+// je_retry - Returns 1 if an op that came up short should be tried again.  It's always
+//    retried at least once, or jerase_retry_max times if that's more, with blacklisting
+//    still enabled.  If that doesn't help and the last attempt skipped any blacklisted
+//    devices then use_blacklist is cleared for a final attempt using them.
+//***********************************************************************
+
+static int je_retry(segjerase_priv_t *s, int loop, int *use_blacklist, lio_segment_rw_hints_t *rw_hints, int n)
+{
+    int i;
+
+    if (*use_blacklist == 0) return(0);  //** That was the final attempt
+    if ((loop == 0) || (loop < s->retry_max)) return(1);
+
+    for (i=0; i<n; i++) {
+        if (rw_hints[i].number_blacklisted > 0) {
+            *use_blacklist = 0;
+            return(1);
+        }
+    }
+
+    return(0);
+}
+
+//***********************************************************************
 //  segjerase_read_func - Reads the stripes
 //    NOTE: 1) Assumes only 1 writer/stripe!  Otherwise you get a race condition.
 //          2) Assumes a single iov/stripe
@@ -1424,9 +1448,10 @@ gop_op_status_t segjerase_read_func(void *arg, int id)
     gop_opque_t *q;
     gop_op_generic_t *gop;
     tbx_tbuf_var_t tbv;
-    int loop;
+    int loop, use_blacklist;
 
     loop = 0;
+    use_blacklist = 1;
     memset(empty_magic, 0, JE_MAGIC_SIZE);
 
     JE_STACK_OR_MALLOC(on_stack, magic, magic_stack, char, (ex_off_t)JE_MAGIC_SIZE*s->n_devs*sw->nstripes);
@@ -1470,7 +1495,7 @@ gop_op_status_t segjerase_read_func(void *arg, int id)
         parity = parity_ptr;
     }
 
-tryagain:  //** We first try allowing blacklisting to proceed as normal and then start over if that fails
+tryagain:  //** We start over here on a retry.  See je_retry()
     q = gop_opque_new();
     tbx_tbuf_var_init(&tbv);
     magic_stripe = JE_MAGIC_SIZE*s->n_devs;
@@ -1487,18 +1512,21 @@ tryagain:  //** We first try allowing blacklisting to proceed as normal and then
 
     //** Set up the blacklist structure
     if (sw->rw_hints == NULL) {
-        match = (loop == 0) ? s->n_parity_devs : 0;
+        match = (use_blacklist) ? s->n_parity_devs : 0;
     } else {
         log_printf(5, "rw_hints->lun_max_blacklist=%d loop=%d\n", sw->rw_hints->lun_max_blacklist, loop);
 
-        if (loop == 0) {
+        if (use_blacklist) {
             match = (sw->rw_hints->lun_max_blacklist > s->n_parity_devs) ? s->n_parity_devs : sw->rw_hints->lun_max_blacklist;
         } else {
             match = 0;
         }
     }
 
-    for (i=0; i<sw->n_iov; i++) rw_hints[i].lun_max_blacklist = match;
+    for (i=0; i<sw->n_iov; i++) {
+        rw_hints[i].lun_max_blacklist = match;
+        rw_hints[i].number_blacklisted = 0;
+    }
 
     log_printf(5, "rw_hints=%p lun_max_blacklist=%d\n", sw->rw_hints, rw_hints[0].lun_max_blacklist);
 
@@ -1777,10 +1805,10 @@ tryagain:  //** We first try allowing blacklisting to proceed as normal and then
 
     gop_opque_free(q, OP_DESTROY);
 
-    //** See if we need to retry without blacklisting enabled
-    if ((hard_error > 0) && (s->blacklist) && (loop < s->retry_max)) {
-        log_printf(0, "sid=" XIDT " RETRY Looks like we failed to read with blacklisting enabled so trying again\n", segment_id(sw->seg));
-        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "HARD_ERROR: sid=" XIDT " RETRY Looks like we failed to read with blacklisting enabled so trying again\n", segment_id(sw->seg));
+    //** See if we need to retry a failed read.  See je_retry()
+    if ((hard_error > 0) && (je_retry(s, loop, &use_blacklist, rw_hints, sw->n_iov))) {
+        log_printf(0, "sid=" XIDT " RETRY Looks like we failed to read so trying again. use_blacklist=%d\n", segment_id(sw->seg), use_blacklist);
+        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "HARD_ERROR: sid=" XIDT " RETRY Looks like we failed to read so trying again. use_blacklist=%d\n", segment_id(sw->seg), use_blacklist);
         loop++;
         goto tryagain;
     }
@@ -1848,9 +1876,10 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
     gop_opque_t *q;
     gop_op_generic_t *gop;
     tbx_tbuf_var_t tbv;
-    int loop;
+    int loop, use_blacklist;
 
     loop = 0;
+    use_blacklist = 1;
 
     JE_STACK_OR_MALLOC(on_stack, magic, magic_stack, char, (ex_off_t)JE_MAGIC_SIZE*s->n_devs*sw->nstripes);
     JE_STACK_OR_MALLOC(on_stack, ptr, ptr_stack, char *, (ex_off_t)sw->nstripes*s->n_devs);
@@ -1892,7 +1921,7 @@ gop_op_status_t segjerase_write_func(void *arg, int id)
         parity = parity_ptr;
     }
 
-tryagain: //** In case blacklisting failed we'll retry with it disabled
+tryagain:  //** We start over here on a retry.  See je_retry()
 
     q = gop_opque_new();
     tbx_tbuf_var_init(&tbv);
@@ -1909,18 +1938,21 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
 
     //** Set up the blacklist structure
     if (sw->rw_hints == NULL) {
-        k = (loop == 0) ? s->n_parity_devs : 0;
+        k = (use_blacklist) ? s->n_parity_devs : 0;
     } else {
         log_printf(0, "rw_hints->lun_max_blacklist=%d loop=%d\n", sw->rw_hints->lun_max_blacklist, loop);
 
-        if (loop == 0) {
+        if (use_blacklist) {
             k = (sw->rw_hints->lun_max_blacklist > s->n_parity_devs) ? s->n_parity_devs : sw->rw_hints->lun_max_blacklist;
         } else {
             k = 0;
         }
     }
 
-    for (i=0; i<sw->n_iov; i++) rw_hints[i].lun_max_blacklist = k;
+    for (i=0; i<sw->n_iov; i++) {
+        rw_hints[i].lun_max_blacklist = k;
+        rw_hints[i].number_blacklisted = 0;
+    }
 
     //** Cycle through the tasks
     parity_used = 0;
@@ -1955,7 +1987,7 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
                         log_printf(5, "seg=" XIDT " recoverable write error off=" XOT " len= "XOT " n_parity=%d n_failed=%d\n",
                                    segment_id(sw->seg), sw->iov[j].offset, sw->iov[j].len, s->n_parity_devs, op_status.error_code);
                         status.error_code = op_status.error_code;
-                        if (op_status.error_code == s->n_parity_devs) {  //** If we are at the RS limit then let's try again
+                        if (op_status.error_code >= (s->n_parity_devs-1)) {  //** 0 or 1 good parity devices left so let's try again
                             soft_error = 2;
                         } else if (soft_error != 2) {
                             soft_error = 1;
@@ -2100,11 +2132,12 @@ tryagain: //** In case blacklisting failed we'll retry with it disabled
 
     gop_opque_free(q, OP_DESTROY);
 
-    //** See if we need to retry because of a hard error or an almost hard_error (soft_error=2)
+    //** See if we need to retry because of a hard error or an almost hard_error (soft_error=2), which means at most
+    //** 1 good parity device is left.  See je_retry()
     //** NOTE: null_error (error pages from the caller) doesn't trigger a retry since it would just fail again
-    if (((soft_error > 1) || (hard_error > 0)) && (loop < s->retry_max)) {
-        log_printf(5, "sid=" XIDT " RETRY Looks like we failed to write with blacklisting enabled so trying again wait=" TT "us\n", segment_id(sw->seg), s->retry_wait);
-        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "HARD_ERROR: sid=" XIDT " RETRY Looks like we failed to write with blacklisting enabled so trying again\n", segment_id(sw->seg));
+    if (((soft_error > 1) || (hard_error > 0)) && (je_retry(s, loop, &use_blacklist, rw_hints, sw->n_iov))) {
+        log_printf(5, "sid=" XIDT " RETRY Write is missing too many devices so trying again. use_blacklist=%d wait=" TT "us\n", segment_id(sw->seg), use_blacklist, s->retry_wait);
+        if (tbx_notify_handle) tbx_notify_printf(tbx_notify_handle, 1, NULL, "HARD_ERROR: sid=" XIDT " RETRY Write is missing too many devices so trying again. use_blacklist=%d\n", segment_id(sw->seg), use_blacklist);
         apr_sleep(s->retry_wait);
         loop++;
         goto tryagain;

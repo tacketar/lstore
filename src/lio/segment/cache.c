@@ -822,7 +822,7 @@ gop_op_status_t recovery_write_func(void *arg, int id)
 
     //** Try and write to the base, i.e. child segment
     status = gop_sync_exec_status(segment_write(s->child_seg, cop->da, &h, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
-    if ((status.op_status == OP_STATE_FAILURE) || (status.error_code > 2)) {
+    if (status.op_status == OP_STATE_FAILURE) {
         h.log_write_update = 0;
     } else {
         h.log_write_update = 1;
@@ -897,7 +897,7 @@ gop_op_status_t normal_write_func(void *arg, int id)
 
     //** Try and write to the base, i.e. child segment
     status = gop_sync_exec_status(segment_write(s->child_seg, cop->da, cop->rw_hints, cop->n_iov, cop->iov, cop->buf, cop->boff, cop->timeout));
-    if ((status.op_status == OP_STATE_FAILURE) || (status.error_code > 2)) {  //** On a failure make a recovery log
+    if (status.op_status == OP_STATE_FAILURE) {  //** On a failure make a recovery log
         status = rlog_create(cop);
         if (status.op_status == OP_STATE_SUCCESS) status = recovery_write_func(arg, id);
     }
