@@ -200,6 +200,7 @@ set(LSTORE_PROJECT_EXECUTABLES
 		ex_put
 		ldiff
 		lio_cp
+		lio_depot_health
 		lio_du
 		lio_find
 		lio_fsck
