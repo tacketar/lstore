@@ -1602,7 +1602,7 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
     seglun_block_t *block;
     tbx_isl_iter_t it;
     ex_off_t lo, hi, start, end, blen, bpos;
-    int i, j, maxerr, nerr, slot, n_bslots, bl_count, dev, bl_rid;
+    int i, j, maxerr, nerr, slot, n_bslots, bl_count, bl_max, dev, bl_rid;
     tbx_stack_t *stack;
     lun_rw_row_t *rw_buf;
     double dt;
@@ -1707,6 +1707,7 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
     if (bl) apr_thread_mutex_lock(bl->lock);
 
     //** Assemble the sub tasks and start executing them
+    bl_max = 0;
     for (slot=0; slot < n_bslots; slot++) {
         b = bused[slot];
         bl_count = 0;
@@ -1776,9 +1777,13 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
                 gop_set_private(gop, b->block[i].data->rid_key);
             }
         }
+        if (bl_count > bl_max) bl_max = bl_count;
     }
 
-    if (bl) apr_thread_mutex_unlock(bl->lock);
+    if (bl) {
+        apr_thread_mutex_unlock(bl->lock);
+        if (bl_max > 0) rw_hints->number_blacklisted = bl_max;  //** Let the caller know in case it wants to retry without it
+    }
 
     segment_unlock(seg);
 
@@ -1803,8 +1808,8 @@ gop_op_status_t seglun_rw_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw
                 exec_time = gop_time_exec(gop);
                 log_printf(5, "exec_time=" TT " min_time=" TT "\n", exec_time, bl->min_io_time);
                 if (exec_time > bl->min_io_time) { //** Make sure the exec time was long enough
-                    dt = rwb_table[gop_get_myid(gop)].len;
-                    dt /= exec_time;
+                    dt = gop_time_bytes(gop);  //** If it was coalesced the time is for all the ops so use their total size
+                    dt = dt * APR_USEC_PER_SEC / exec_time;  //** bytes/sec
                     log_printf(5, "dt=%lf min_bw=" XOT "\n", dt, bl->min_bandwidth);
                     if (dt < bl->min_bandwidth) { // ** Blacklist it
                         blacklist_add(bl, rwb_table[gop_get_myid(gop)].block->data->rid_key, 0, 1);
