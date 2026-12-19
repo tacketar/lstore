@@ -68,6 +68,12 @@ for n in "${names[@]}"; do
         xinc="-I$HT_BIN"
         xlib="-lsodium"
     fi
+    #** pacl_test includes src/lio/path_acl.c and src/lio/osaz/path_acl.c.  They free strings the toolbox made, so it needs
+    #** liblio's memory tracking define, if it has it
+    if [ "$n" = pacl_test ]; then
+        xinc="$(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
+        xlib="-lacl"
+    fi
     if gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 && \
        gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
         rm -f "$HT_BIN/$n.o"; echo "built $n"

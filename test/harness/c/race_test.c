@@ -3239,7 +3239,7 @@ static void open_acl()
         }
     }
     oa_stop = 1; pthread_join(th, NULL);
-    lio_fs_destroy_os_authz_local(fs, oa_ug);
+    lio_fs_hint_release(fs, oa_ug); lio_fs_destroy_os_authz_local(fs, oa_ug);
     printf("  race: denied=%d made=%d theirs opened=%d ENOENT or EEXIST=%d other errors=%d last errno=%d\n", denied, made, viol, spurious, other, last_other);
     check("O_RDWR|O_CREAT while it's being removed and made", (viol == 0) && (spurious == 0) && (denied > 0) && (made > 0), "theirs opened=%d ENOENT or EEXIST=%d", viol, spurious);
 
@@ -3481,6 +3481,232 @@ static void acl_bad()
     RESULT();
 }
 
+//** --- Attributes that override the ACLs path ACLs make.  With posix_override and nfs4_override in a path's rule, the
+//** <acl_namespace>.posix_acl_access and .nfs4_acl attributes are returned for system.posix_acl_access and
+//** system.nfs4_acl.  They were never fetched, so the ACL made from the rule always came back.  Run with an ACL made from
+//** the rules (lfs_temp set) and without.  The attributes are just text since nothing here parses them
+static void acl_attr()
+{
+    char d[1100], p[3][1200], acl[4200], ini[4200], b[1024], msg[128]; const char *sect[2] = { "rt_aclattr_lfs", "rt_aclattr_lfs2" }; FILE *fp; lio_fs_t *fs0, *fs; lio_fd_t *f; tbx_inip_hint_t *h; int i, k, n, made;
+    const char *px = "system.posix_acl_access", *nx = "system.nfs4_acl", *pv = "my posix ACL", *nv = "my NFSv4 ACL";
+
+    snprintf(d, sizeof(d), "%s.aclattr", t.path);
+    for (i=0; i<3; i++) snprintf(p[i], sizeof(p[i]), "%s/%s", d, (i == 0) ? "over" : (i == 1) ? "over.unset" : "plain");
+    snprintf(acl, sizeof(acl), "%s/aclattr_%d.acl", ht_env("HT_WORK", "."), getpid()); snprintf(ini, sizeof(ini), "%s/aclattr_%d.ini", ht_env("HT_WORK", "."), getpid());
+    fp = fopen(acl, "w"); fprintf(fp, "[path_acl_default]\nother = rw\naccount = rt_aclattr_nobody\n\n");
+    for (i=0; i<3; i++) fprintf(fp, "[path_acl]\nprefix = %s\naccount = rt_aclattr_nobody\nuid(rw) = %d\n%s\n", p[i], (int)getuid(), (i < 2) ? "posix_override = 1\nnfs4_override = 1\n" : "");
+    fclose(fp);
+    fp = fopen(ini, "w");
+    for (k=0; k<2; k++) fprintf(fp, "[%s]\nauthz = rt_aclattr_az%d\nenable_osaz_acl_mappings = 1\nenable_nfs4 = 1\n\n[rt_aclattr_az%d]\ntype = path_acl\nfile = %s\ncheck_interval = 600\nacl_namespace = user.rt\n%s%s\n\n",
+        sect[k], k, k, acl, (k == 0) ? "lfs_temp = " : "", (k == 0) ? "/tmp/rt_aclattr" : "");
+    fclose(fp);
+    h = tbx_inip_hint_new(TBX_INIP_HINT_MERGE, ini, 0, NULL, 0, NULL); tbx_inip_hint_apply(t.lc->ifd, h); tbx_inip_hint_destroy(h);
+
+    fs0 = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid());   //** Doesn't check anything
+    lio_fs_mkdir(fs0, NULL, d, 0700);
+    for (i=0; i<3; i++) {
+        f = lio_fs_open(fs0, NULL, p[i], LIO_WRITE_MODE|LIO_CREATE_MODE); if (f) lio_fs_close(fs0, f);
+        if (i == 1) continue;
+        lio_setattr(t.lc, t.creds, p[i], NULL, "user.rt.posix_acl_access", (void *)pv, strlen(pv));
+        lio_setattr(t.lc, t.creds, p[i], NULL, "user.rt.nfs4_acl", (void *)nv, strlen(nv));
+    }
+
+    for (k=0; k<2; k++) {
+        printf("  %s an ACL made from the rules\n", (k == 0) ? "with" : "without");
+        fs = lio_fs_create(t.lc->ifd, (char *)sect[k], t.lc, getuid(), getgid());
+        memset(b, 0, sizeof(b)); n = lio_fs_getxattr(fs, NULL, p[0], px, b, sizeof(b));
+        check("the POSIX ACL is the attribute's", (n == (int)strlen(pv)) && !strcmp(b, pv), "n=%d", n);
+        n = lio_fs_getxattr(fs, NULL, p[0], px, NULL, 0);
+        check("   and so's its size", n == (int)strlen(pv), "n=%d", n);
+        memset(b, 0, sizeof(b)); n = lio_fs_getxattr(fs, NULL, p[0], px, b, 3);
+        check("   a buffer that's too small is ERANGE and isn't written to", (n == -ERANGE) && (b[0] == 0), "n=%d", n);
+        memset(b, 0, sizeof(b)); n = lio_fs_getxattr(fs, NULL, p[0], px, b, strlen(pv));
+        check("   one that just fits", (n == (int)strlen(pv)) && !strcmp(b, pv), "n=%d", n);
+        memset(b, 0, sizeof(b)); n = lio_fs_getxattr(fs, NULL, p[0], nx, b, sizeof(b));
+        check("the NFSv4 ACL is the attribute's", (n == (int)strlen(nv)) && !strcmp(b, nv), "n=%d", n);
+        for (i=1; i<3; i++) {
+            memset(b, 0, sizeof(b)); n = lio_fs_getxattr(fs, NULL, p[i], px, b, sizeof(b)); made = (n > 0) && (memcmp(b, pv, strlen(pv)) != 0);
+            snprintf(msg, sizeof(msg), "%s gets the rule's, if there is one", (i == 1) ? "a file without the attributes" : "one whose rule doesn't have the overrides");
+            check(msg, (k == 0) ? made : (n == -ENODATA), "n=%d", n);
+            n = lio_fs_getxattr(fs, NULL, p[i], nx, b, sizeof(b));
+            check("   it doesn't have an NFSv4 ACL", n == -ENODATA, "n=%d", n);
+        }
+        snprintf(b, sizeof(b), "%.1000s/none", d); n = lio_fs_getxattr(fs, NULL, b, px, msg, sizeof(msg));
+        check("a missing file is ENODATA", n == -ENODATA, "n=%d", n);
+        lio_fs_destroy(fs);
+    }
+
+    for (i=0; i<3; i++) lio_fs_object_remove(fs0, NULL, p[i], OS_OBJECT_FILE_FLAG);
+    lio_fs_rmdir(fs0, NULL, d); lio_fs_destroy(fs0); unlink(acl); unlink(ini);
+    check("   removed", lio_exists(t.lc, t.creds, d) == 0, "type=%d", lio_exists(t.lc, t.creds, d));
+    RESULT();
+}
+
+//** --- The system.tape attribute and the locks taken for getting and setting attributes.  The tape attribute has the
+//** file's owner and exnode, so it follows the exnode's rules: none of it without access, and no write or manage caps if the
+//** file's read only.  The access check was backwards, so nobody could use it.  Setting it, or lfs.usr1, also kept the lock
+//** rw_lock_attrs has it take, so the next set waited for internal_locks_max_wait and failed.  Caps are never printed.
+static int fx_sizes(const char *b, int n)    //** Returns 1 if the sizes in the header add up to what's after it
+{
+    int a = -1, c = -1, used = 0;
+    if (sscanf(b, "n_keys=2 system.owner=%d system.exnode=%d%n", &a, &c, &used) != 2) return(0);
+    return((c > 0) && (used + 1 + a + c == n));
+}
+static void fs_xattr()
+{
+    char d[1100], p[4][1200], acl[4200], ini[4200], out[4200], *b, *b2, *q; const char *name[4] = { "f", "g", "ro", "none" }, *tape = "system.tape"; char *b3; int n3; FILE *fp; lio_fs_t *fs0, *fs; lio_fd_t *f;
+    tbx_inip_hint_t *h; int i, n, n2, err, uid = getuid(), max = 1024*1024; apr_time_t dt;
+
+    b = calloc(1, max+1); b2 = calloc(1, max+1);
+    snprintf(d, sizeof(d), "%s.fsxattr", t.path); for (i=0; i<4; i++) snprintf(p[i], sizeof(p[i]), "%s/%s", d, name[i]);
+    snprintf(acl, sizeof(acl), "%s/fsxattr_%d.acl", ht_env("HT_WORK", "."), getpid()); snprintf(ini, sizeof(ini), "%s/fsxattr_%d.ini", ht_env("HT_WORK", "."), getpid()); snprintf(out, sizeof(out), "%s/fsxattr_%d.usr1", ht_env("HT_WORK", "."), getpid());
+    fp = fopen(acl, "w"); fprintf(fp, "[path_acl_default]\nother = rw\naccount = rt_fsxattr_nobody\n\n[path_acl]\nprefix = %s\naccount = rt_fsxattr_nobody\nuid(rw) = %d\n\n[path_acl]\nprefix = %s\naccount = rt_fsxattr_nobody\nuid(r) = %d\n\n[path_acl]\nprefix = %s\naccount = rt_fsxattr_nobody\nuid(r) = %d\n", d, uid, p[2], uid, p[3], uid+100000); fclose(fp);
+    fp = fopen(ini, "w"); fprintf(fp, "[rt_fsxattr_lfs]\nauthz = rt_fsxattr_az\nenable_tape = 1\nxattr_error_for_hard_errors = 5\nenable_internal_lock_mode = 1\ninternal_locks_max_wait = 2\nrw_lock_attrs = glob:*\n\n[rt_fsxattr_az]\ntype = path_acl\nfile = %s\ncheck_interval = 600\n", acl); fclose(fp);
+    h = tbx_inip_hint_new(TBX_INIP_HINT_MERGE, ini, 0, NULL, 0, NULL); tbx_inip_hint_apply(t.lc->ifd, h); tbx_inip_hint_destroy(h);
+
+    fs0 = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid());   //** Doesn't check anything
+    lio_fs_mkdir(fs0, NULL, d, 0700); memset(b, 'x', max);
+    for (i=0; i<4; i++) { f = lio_fs_open(fs0, NULL, p[i], LIO_WRITE_MODE|LIO_CREATE_MODE); if (!f) { nfail++; continue; } for (n=0; (n<2) && (i != 1); n++) lio_fs_write(fs0, f, b, max); lio_fs_close(fs0, f); }   //** Past 1 MiB so the exnodes have caps.  g is empty since its data would be lost
+    memset(b, 0, max);
+    fs = lio_fs_create(t.lc->ifd, "rt_fsxattr_lfs", t.lc, getuid(), getgid());
+
+    lio_setattr(t.lc, t.creds, p[0], NULL, "user.x", "1", 1);
+    f = lio_fs_open(fs, NULL, p[0], LIO_READ_MODE);   //** With xattr_error_for_hard_errors the open file's checked 1st
+    n = lio_fs_getxattr(fs, NULL, p[0], "user.x", b, 8);
+    check("getting an attribute of an open file", f && (n == 1) && (b[0] == '1'), "open=%d n=%d", f != NULL, n);
+    if (f) lio_fs_close(fs, f);
+
+    n = lio_fs_getxattr(fs, NULL, p[0], tape, b, max);
+    check("a file we can write has the tape attribute", (n > 0) && (n <= max) && fx_sizes(b, n) && strstr(b, "write_cap") && strstr(b, "read_cap"), "n=%d", n);
+    n2 = lio_fs_getxattr(fs, NULL, p[2], tape, b2, max);
+    check("   a read only one's doesn't have the write caps", (n2 > 0) && (n2 <= max) && fx_sizes(b2, n2) && strstr(b2, "read_cap") && !strstr(b2, "write_cap") && !strstr(b2, "manage_cap"), "n=%d write_cap=%d", n2, (strstr(b2, "write_cap") != NULL));
+    n2 = lio_fs_getxattr(fs, NULL, p[3], tape, b2, max); check("   EACCES for one we can't read", n2 == -EACCES, "n=%d", n2);
+    if ((n <= 0) || (n > max)) { n = sprintf(b, "n_keys=2\nsystem.owner=1\nsystem.exnode=0\nx"); }   //** So the rest still runs
+
+    b3 = calloc(1, max+1); n3 = lio_fs_getxattr(fs, NULL, p[1], tape, b3, max);
+    err = lio_fs_setxattr(fs, NULL, p[1], tape, b, n, 0);
+    memset(b2, 0, max); n2 = lio_fs_getxattr(fs, NULL, p[1], tape, b2, max);
+    check("setting it on another file gives it a new exnode without the caps", (err == 0) && (n2 > 0) && fx_sizes(b2, n2) && !strstr(b2, "_cap") && ((n2 != n3) || memcmp(b2, b3, n2)), "err=%d n=%d was %d", err, n2, n3);
+    free(b3);
+    dt = apr_time_now(); err = lio_fs_setxattr(fs, NULL, p[1], "user.x", "1", 1, 0); dt = apr_time_now() - dt;
+    check("   the lock isn't kept", (err == 0) && (dt < apr_time_from_sec(2)), "err=%d after %d ms", err, (int)apr_time_as_msec(dt));
+    err = lio_fs_setxattr(fs, NULL, p[2], tape, b, n, 0); check("   EACCES for a read only one", err == -EACCES, "err=%d", err);
+
+    n2 = lio_fs_getxattr(fs, NULL, p[0], tape, b2, max);   //** None of these can change the file
+    q = "junk"; err = lio_fs_setxattr(fs, NULL, p[0], tape, q, strlen(q), 0); check("one that isn't valid is EINVAL: junk", err == -EINVAL, "err=%d", err);
+    q = "n_keys=2\nsystem.owner=x\nsystem.exnode=1\nab"; err = lio_fs_setxattr(fs, NULL, p[0], tape, q, strlen(q), 0); check("   a size that isn't a number", err == -EINVAL, "err=%d", err);
+    q = "n_keys=2\nsystem.owner=1\nsystem.exnode=2000000000\nab"; err = lio_fs_setxattr(fs, NULL, p[0], tape, q, strlen(q), 0); check("   a size past the end", err == -EINVAL, "err=%d", err);
+    q = "n_keys=2\nsystem.owner=1\nsystem.exnode=5\na[x]\n\n"; err = lio_fs_setxattr(fs, NULL, p[0], tape, q, strlen(q), 0); check("   an exnode without a view", err == -EINVAL, "err=%d", err);
+    err = lio_fs_setxattr(fs, NULL, p[0], tape, b, 12, 0); check("   cut off in the header", err == -EINVAL, "err=%d", err);
+    memset(b, 0, max); n = lio_fs_getxattr(fs, NULL, p[0], tape, b, max); check("   and the file's the same", (n > 0) && (n == n2) && !memcmp(b, b2, n), "n=%d was %d", n, n2);
+
+    err = lio_fs_setxattr(fs, NULL, p[0], "lfs.usr1", out, strlen(out), 0);
+    dt = apr_time_now(); n = lio_fs_setxattr(fs, NULL, p[0], "user.x", "1", 1, 0); dt = apr_time_now() - dt;
+    check("setting lfs.usr1 doesn't keep the lock either", (err == 0) && (n == 0) && (dt < apr_time_from_sec(2)), "err=%d then %d after %d ms", err, n, (int)apr_time_as_msec(dt));
+
+    lio_fs_destroy(fs);
+
+    for (i=0; i<4; i++) lio_fs_object_remove(fs0, NULL, p[i], OS_OBJECT_FILE_FLAG);
+    lio_fs_rmdir(fs0, NULL, d); lio_fs_destroy(fs0); unlink(acl); unlink(ini); unlink(out); free(b); free(b2);
+    check("   removed", lio_exists(t.lc, t.creds, d) == 0, "type=%d", lio_exists(t.lc, t.creds, d));
+    RESULT();
+}
+
+//** --- chmod and chown with perms_override, which follow the Linux rules.  Only the owner or root can change the mode, only
+//** root the owner, and the owner can only use a group it's in.  It used to let anyone chown any file, even without access,
+//** and the attribute with the owner and mode could be set directly.  The users are made up.  Nothing here needs root
+static void ow_is(lio_fs_t *fs, const char *msg, int got, int want, const char *p, int uid, int gid, int mode)    //** Checks the return code and then stat()
+{
+    struct stat sb; int e; memset(&sb, 0, sizeof(sb)); e = lio_fs_stat(fs, NULL, p, &sb, NULL, 0, 0);
+    check(msg, (got == want) && (e == 0) && ((int)sb.st_uid == uid) && ((int)sb.st_gid == gid) && ((int)sb.st_mode == mode), "returned %d not %d.  Now %d:%d %o not %d:%d %o", got, want, (int)sb.st_uid, (int)sb.st_gid, (int)sb.st_mode, uid, gid, mode);
+}
+static void fs_owner()
+{
+    char d[1100], p[6][1200], acl[4200], ini[4200]; const char *nm[6] = { "f", "ro", "none", "plain", "link", "dir" }, *pa = "user.rt.perms"; FILE *fp; lio_fs_t *fs0, *fs; tbx_inip_hint_t *h;
+    int i, n, e, uid = getuid(), gid = getgid(), far = gid + 300000; gid_t gl[256]; lio_os_authz_local_t *me, *wr, *rd, *no, *root;
+
+    snprintf(d, sizeof(d), "%s.owner", t.path); for (i=0; i<6; i++) snprintf(p[i], sizeof(p[i]), "%s/%s", d, nm[i]);
+    snprintf(acl, sizeof(acl), "%s/owner_%d.acl", ht_env("HT_WORK", "."), getpid()); snprintf(ini, sizeof(ini), "%s/owner_%d.ini", ht_env("HT_WORK", "."), getpid());
+    fp = fopen(acl, "w"); fprintf(fp, "[path_acl_default]\nother = rw\naccount = rt_owner_nobody\n\n");
+    fprintf(fp, "[path_acl]\nprefix = %s\naccount = rt_owner_nobody\nperms_override = 1\nuid(rw) = 0\nuid(rw) = %d\nuid(rw) = %d\nuid(r) = %d\n\n[path_acl]\nprefix = %s\naccount = rt_owner_nobody\nuid(rw) = %d\n", d, uid, uid+100000, uid+100001, p[3], uid); fclose(fp);
+    fp = fopen(ini, "w"); fprintf(fp, "[rt_owner_lfs]\nauthz = rt_owner_az\nchown_errno = %d\n\n[rt_owner_az]\ntype = path_acl\nfile = %s\ncheck_interval = 600\nacl_namespace = user.rt\n", ENOSYS, acl); fclose(fp);
+    h = tbx_inip_hint_new(TBX_INIP_HINT_MERGE, ini, 0, NULL, 0, NULL); tbx_inip_hint_apply(t.lc->ifd, h); tbx_inip_hint_destroy(h);
+    fs0 = lio_fs_create(t.lc->ifd, "lfs", t.lc, getuid(), getgid()); lio_fs_mkdir(fs0, NULL, d, 0700);
+    fs = lio_fs_create(t.lc->ifd, "rt_owner_lfs", t.lc, getuid(), getgid());
+    me = lio_fs_new_os_authz_local(fs, uid, gid); wr = lio_fs_new_os_authz_local(fs, uid+100000, far); rd = lio_fs_new_os_authz_local(fs, uid+100001, far); no = lio_fs_new_os_authz_local(fs, uid+100002, far); root = lio_fs_new_os_authz_local(fs, 0, 0);
+
+    e = lio_fs_mknod(fs, me, p[0], S_IFREG|0644, 0); ow_is(fs, "a new file's owned by who made it", e, 0, p[0], uid, gid, 0100644);
+    e = lio_fs_mkdir(fs, NULL, p[5], 0755); ow_is(fs, "   also when the user isn't given", e, 0, p[5], uid, gid, 0040755);
+    e = lio_fs_chmod(fs, me, p[0], S_IFREG|0640); ow_is(fs, "the owner can chmod", e, 0, p[0], uid, gid, 0100640);
+    e = lio_fs_chmod(fs, me, p[0], 0600); ow_is(fs, "   without the file type it's still a file", e, 0, p[0], uid, gid, 0100600);
+    e = lio_fs_chmod(fs, wr, p[0], 0666); ow_is(fs, "   EPERM for someone who can write it", e, -EPERM, p[0], uid, gid, 0100600);
+    e = lio_fs_chmod(fs, rd, p[0], 0666); ow_is(fs, "   EACCES for someone who can read it", e, -EACCES, p[0], uid, gid, 0100600);
+    e = lio_fs_chown(fs, me, p[0], 0, -1); ow_is(fs, "the owner can't give it to root", e, -EPERM, p[0], uid, gid, 0100600);
+    e = lio_fs_chown(fs, me, p[0], uid+100000, -1); ow_is(fs, "   or anyone else", e, -EPERM, p[0], uid, gid, 0100600);
+    e = lio_fs_chown(fs, me, p[0], uid, gid); ow_is(fs, "   but can set what it has", e, 0, p[0], uid, gid, 0100600);
+    e = lio_fs_chown(fs, me, p[0], -1, far); ow_is(fs, "   EPERM for a group it isn't in", e, -EPERM, p[0], uid, gid, 0100600);
+    n = getgroups(256, gl); for (i=0; i<n; i++) if ((int)gl[i] != gid) break;
+    if (i < n) { e = lio_fs_chown(fs, me, p[0], -1, gl[i]); ow_is(fs, "   a group it's in works", e, 0, p[0], uid, gl[i], 0100600); lio_fs_chown(fs, me, p[0], -1, gid); } else { printf("  not in a 2nd group so changing to it isn't tested\n"); }
+    e = lio_fs_chown(fs, wr, p[0], uid+100000, -1); ow_is(fs, "someone who can write it can't take it", e, -EPERM, p[0], uid, gid, 0100600);
+    e = lio_fs_chown(fs, rd, p[0], uid+100001, -1); ow_is(fs, "   or someone who can read it", e, -EACCES, p[0], uid, gid, 0100600);
+    e = lio_fs_chown(fs, no, p[0], uid+100002, -1); ow_is(fs, "   or someone without access", e, -EACCES, p[0], uid, gid, 0100600);
+
+    e = lio_fs_chmod(fs, me, p[0], 06755); ow_is(fs, "the owner can make it setuid and setgid", e, 0, p[0], uid, gid, 0106755);
+    e = lio_fs_chown(fs, root, p[0], 0, far); ow_is(fs, "root can chown and that clears them", e, 0, p[0], 0, far, 0100755);
+    e = lio_fs_chmod(fs, me, p[0], 04755); ow_is(fs, "   the old owner can't set them again", e, -EPERM, p[0], 0, far, 0100755);
+    e = lio_fs_chmod(fs, root, p[0], 06775); ow_is(fs, "   root can", e, 0, p[0], 0, far, 0106775);
+    e = lio_fs_chmod(fs, wr, p[0], 04777); ow_is(fs, "a writer can't change anything else along with them", e, -EPERM, p[0], 0, far, 0106775);
+    e = lio_fs_chmod(fs, wr, p[0], 0775); ow_is(fs, "   but can clear them, which the kernel does for a write", e, 0, p[0], 0, far, 0100775);
+    lio_fs_chown(fs, root, p[0], uid, far); e = lio_fs_chmod(fs, me, p[0], 02755); ow_is(fs, "setgid's dropped if the owner isn't in the group", e, 0, p[0], uid, far, 0100755);
+    lio_fs_chmod(fs, root, p[5], 02755); e = lio_fs_chown(fs, root, p[5], 0, -1); ow_is(fs, "a directory keeps setgid through a chown", e, 0, p[5], 0, gid, 0042755);
+
+    e = lio_fs_setxattr(fs, me, p[0], pa, "0:0:o104755", 12, 0); ow_is(fs, "the owner can't set the attribute itself", e, -EPERM, p[0], uid, far, 0100755);
+    e = lio_fs_removexattr(fs, me, p[0], pa); ow_is(fs, "   or remove it", e, -EPERM, p[0], uid, far, 0100755);
+    lio_fs_mknod(fs, me, p[3], S_IFREG|0644, 0); e = lio_fs_setxattr(fs, me, p[3], pa, "0:0:o104755", 12, 0); check("   or set it where it isn't used", e == -EPERM, "returned %d", e);
+    e = lio_fs_setxattr(fs, root, p[0], pa, "0:0:o100644", 12, 0); ow_is(fs, "   root can", e, 0, p[0], 0, 0, 0100644);
+    e = lio_fs_setxattr(fs, me, p[0], "user.other", "1", 1, 0); check("   other attributes still work", e == 0, "returned %d", e);
+
+    lio_fs_symlink(fs0, NULL, p[0], p[4]); e = lio_fs_chown(fs, root, p[4], uid, gid); ow_is(fs, "chown of a symlink leaves what it points to alone", e, -ENOSYS, p[0], 0, 0, 0100644);
+    e = lio_fs_chown(fs, root, p[3], 0, 0); n = lio_fs_chmod(fs, me, p[3], 0755); i = lio_fs_exists(fs, p[3]);
+    check("without perms_override chown isn't supported and chmod sets the exec bit", (e == -ENOSYS) && (n == 0) && (i & OS_OBJECT_EXEC_FLAG), "chown=%d chmod=%d type=%d", e, n, i);
+    e = lio_fs_chown(fs, root, p[2], 0, 0); check("a missing file is ENOENT", e == -ENOENT, "returned %d", e);
+
+    //** Now files made by opening them.  i is which user and n the flags
+    char o[7][1200], v[64]; void *vp; int vs, wm = LIO_WRITE_MODE|LIO_CREATE_MODE; lio_fd_t *f; for (i=0; i<7; i++) snprintf(o[i], sizeof(o[i]), "%s/open%d", d, i);
+    #define OW_OPEN(ug, path, flags) ({ f = lio_fs_open(fs, ug, path, flags); e = (f) ? 0 : -errno; if (f) lio_fs_close(fs, f); e; })
+    OW_OPEN(me, o[0], wm); ow_is(fs, "a file made by opening it is owned by who made it", e, 0, o[0], uid, gid, 0100666);
+    e = lio_fs_chmod(fs, me, o[0], 0600); ow_is(fs, "   and they can chmod it", e, 0, o[0], uid, gid, 0100600);
+    OW_OPEN(wr, o[0], wm|LIO_TRUNCATE_MODE); ow_is(fs, "   someone else opening it with O_CREAT doesn't change that", e, 0, o[0], uid, gid, 0100600);
+    OW_OPEN(wr, o[1], wm|LIO_EXCL_MODE); ow_is(fs, "   with O_EXCL by another user", e, 0, o[1], uid+100000, far, 0100666);
+    OW_OPEN(me, o[1], wm|LIO_EXCL_MODE); ow_is(fs, "   O_EXCL on one that's there fails", e, -EEXIST, o[1], uid+100000, far, 0100666);
+    OW_OPEN(NULL, o[2], wm); ow_is(fs, "   when the user isn't given", e, 0, o[2], uid, gid, 0100666);
+    OW_OPEN(me, o[3], wm|LIO_EXEC_MODE); ow_is(fs, "   an executable one", e, 0, o[3], uid, gid, 0100777);
+    lio_fs_symlink(fs0, NULL, o[5], o[4]); OW_OPEN(wr, o[4], wm); ow_is(fs, "   through a broken link", e, 0, o[5], uid+100000, far, 0100666);
+    OW_OPEN(rd, o[6], wm); check("   someone who can't make it is EACCES", (e == -EACCES) && (lio_fs_exists(fs, o[6]) == 0), "returned %d", e);
+    //** With a mode, and then copies.  It's looked up since older libraries don't have it
+    lio_fd_t *(*om)(lio_fs_t *, lio_os_authz_local_t *, const char *, int, mode_t) = dlsym(RTLD_DEFAULT, "lio_fs_open_mode"); char c[6][1200], loc[4200]; struct stat lsb; int k;
+    #define OW_MODE(ug, path, flags, m) ({ f = (om) ? om(fs, ug, path, flags, m) : NULL; e = (f) ? 0 : -errno; if (f) lio_fs_close(fs, f); e; })
+    for (i=0; i<6; i++) snprintf(c[i], sizeof(c[i]), "%s/mode%d", d, i);
+    OW_MODE(me, c[0], wm, 0640); ow_is(fs, "a file made with a mode has it", e, 0, c[0], uid, gid, 0100640);
+    OW_MODE(wr, c[0], wm, 0777); ow_is(fs, "   it's ignored for one that's there", e, 0, c[0], uid, gid, 0100640);
+    OW_MODE(wr, c[1], wm, 0700); ow_is(fs, "   an executable one", e, 0, c[1], uid+100000, far, 0100700); k = lio_fs_exists(fs, c[1]); check("   its exec bit is set", (k & OS_OBJECT_EXEC_FLAG) != 0, "type=%d", k);
+    OW_MODE(me, c[2], wm|LIO_EXEC_MODE, 0600); ow_is(fs, "   the mode picks the exec bit", e, 0, c[2], uid, gid, 0100600); k = lio_fs_exists(fs, c[2]); check("   it isn't set", (k & OS_OBJECT_EXEC_FLAG) == 0, "type=%d", k);
+    snprintf(loc, sizeof(loc), "%s/owner_%d.local", ht_env("HT_WORK", "."), getpid()); fp = fopen(loc, "w"); fprintf(fp, "owner test\n"); fclose(fp); chmod(loc, 04750);
+    e = lio_fs_copy(fs, wr, 0, loc, 1, c[3], -1, 0, 0, NULL); ow_is(fs, "a copy of a local file is owned by who made it with its rwx bits", e, 0, c[3], uid+100000, far, 0100750);
+    lio_fs_chmod(fs, wr, c[3], 0640); e = lio_fs_copy(fs, me, 1, c[3], 1, c[4], -1, 0, 0, NULL); ow_is(fs, "   a copy of an LStore file", e, 0, c[4], uid, gid, 0100640);
+    chmod(loc, 0600); e = lio_fs_copy(fs, wr, 0, loc, 1, c[4], -1, 0, 0, NULL); ow_is(fs, "   copying over one that's there leaves them alone", e, 0, c[4], uid, gid, 0100640);
+    unlink(loc); e = lio_fs_copy(fs, me, 1, c[4], 0, loc, -1, 0, 0, NULL); k = stat(loc, &lsb); check("   copying to a local file still works", (e == 0) && (k == 0) && (lsb.st_size == 11), "copy=%d stat=%d", e, k); unlink(loc);
+    for (i=0; i<5; i++) lio_fs_object_remove(fs0, NULL, c[i], OS_OBJECT_FILE_FLAG);
+    lio_fs_object_remove(fs0, NULL, p[3], OS_OBJECT_FILE_FLAG); OW_OPEN(me, p[3], wm); vp = v; vs = sizeof(v); n = lio_getattr(t.lc, t.creds, p[3], NULL, (char *)pa, &vp, &vs);
+    check("   nothing's stored where perms_override isn't on", (e == 0) && ((n != OP_STATE_SUCCESS) || (vs <= 0)), "open=%d size=%d", e, vs);
+    lio_fs_object_remove(fs0, NULL, o[4], OS_OBJECT_SYMLINK_FLAG); for (i=0; i<7; i++) if ((i != 4) && (i != 6)) lio_fs_object_remove(fs0, NULL, o[i], OS_OBJECT_FILE_FLAG);
+
+    lio_os_authz_local_t *u[5] = { me, wr, rd, no, root }; for (i=0; i<5; i++) { lio_fs_hint_release(fs, u[i]); lio_fs_destroy_os_authz_local(fs, u[i]); }
+    lio_fs_destroy(fs); lio_fs_object_remove(fs0, NULL, p[4], OS_OBJECT_SYMLINK_FLAG); lio_fs_object_remove(fs0, NULL, p[0], OS_OBJECT_FILE_FLAG); lio_fs_object_remove(fs0, NULL, p[3], OS_OBJECT_FILE_FLAG); lio_fs_rmdir(fs0, NULL, p[5]); lio_fs_rmdir(fs0, NULL, d); lio_fs_destroy(fs0); unlink(acl); unlink(ini);
+    check("   removed", lio_exists(t.lc, t.creds, d) == 0, "type=%d", lio_exists(t.lc, t.creds, d));
+    RESULT();
+}
+
 //** --- Threads opening the same missing file with O_CREAT at once.  Without O_EXCL they all get it, like open(), even
 //** though only one of them makes it.  Before, the others failed with EEXIST.  With O_EXCL only one gets it and the
 //** rest get EEXIST.
@@ -3701,6 +3927,9 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "brokenlink")) broken_link();
     else if (!strcmp(mode, "dupseg")) dup_seg();
     else if (!strcmp(mode, "aclbad")) acl_bad();
+    else if (!strcmp(mode, "aclattr")) acl_attr();
+    else if (!strcmp(mode, "owner")) fs_owner();
+    else if (!strcmp(mode, "fsxattr")) fs_xattr();
     else if (!strcmp(mode, "fdpos")) fd_pos();
     else printf("bad mode\n");
     lio_path_release(&t);

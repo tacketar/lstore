@@ -1,7 +1,7 @@
 //** Plain POSIX checks for O_TRUNC on an open file, O_APPEND via fcntl, failed writes, lseek from the end, edge cases
 //** (negative sizes and offsets, 0 byte writes, opening without O_CREAT, O_RDONLY|O_CREAT|O_EXCL), and the file position
 //** (pread() and pwrite() leave it alone, threads sharing a descriptor, counts too big for a ssize_t).
-//** Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper.   usage: posix_test FILE trunc|append|readonly|seekend|edges|position
+//** Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper.   usage: posix_test FILE trunc|append|readonly|seekend|edges|position|xattr
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 static int nfail = 0, n = 0;
 static const char *f;
 static void check(const char *what, int ok, long got, long want) { n++; if (!ok) nfail++; printf("  %s %s got=%ld want=%ld\n", ok ? "ok   " : "WRONG", what, got, want); }
@@ -261,6 +262,29 @@ static void position(long sz)
     check("      records read more than once or not at all", wrong == 0, wrong, 0);
 }
 
+//** An attribute, or the list of them, that doesn't fit in the buffer is ERANGE.  It used to be cut short, and a list that
+//** just fit wasn't copied at all
+static int in_list(const char *l, long n, const char *name) { long i; for (i=0; i<n; i += strlen(l+i)+1) if (!strcmp(l+i, name)) return(1); return(0); }
+static void xattrs()
+{
+    static char v[3000], b[70000]; int i, fd, sz[] = { 8, 128, 2999 }; long r, want; char w[100]; const char *a = "user.pt_big", *a2 = "user.pt_2nd";
+    for (i=0; i<(int)sizeof(v); i++) v[i] = 'a' + i%26;
+    fill(10); r = setxattr(f, a, v, sizeof(v), 0); check("set a 3000 byte attribute", r == 0, r, 0); setxattr(f, a2, "x", 1, 0); fd = open(f, O_RDWR);
+    r = getxattr(f, a, NULL, 0); check("its size", r == 3000, r, 3000);
+    #define TOO_SMALL(call, name) memset(b, 0, sizeof(b)); errno = 0; r = (call); snprintf(w, sizeof(w), "%s with a %d byte buffer is ERANGE", name, sz[i]); check(w, (r == -1) && (errno == ERANGE), (r == -1) ? errno : r, ERANGE)
+    for (i=0; i<3; i++) { TOO_SMALL(getxattr(f, a, b, sz[i]), "   getxattr()"); TOO_SMALL(lgetxattr(f, a, b, sz[i]), "   lgetxattr()"); TOO_SMALL(fgetxattr(fd, a, b, sz[i]), "   fgetxattr()"); }
+    memset(b, 0, sizeof(b)); r = getxattr(f, a, b, 3000); check("   one that just fits", (r == 3000) && !memcmp(b, v, 3000) && (b[3000] == 0), r, 3000);
+    memset(b, 0, sizeof(b)); r = fgetxattr(fd, a, b, 65536); check("   a bigger one", (r == 3000) && !memcmp(b, v, 3000), r, 3000);
+    memset(b, 0, sizeof(b)); r = getxattr(f, a2, b, 1); check("   1 byte in a 1 byte buffer", (r == 1) && (b[0] == 'x'), r, 1);
+    errno = 0; r = getxattr(f, "user.pt_none", b, 8); check("   a missing one is ENODATA", (r == -1) && (errno == ENODATA), errno, ENODATA);
+    want = listxattr(f, NULL, 0); check("the list's size is at least", want >= 24, want, 24); if (want < 24) want = 24;
+    memset(b, 0, sizeof(b)); r = listxattr(f, b, want); check("   a buffer that just fits has both", (r == want) && in_list(b, r, a) && in_list(b, r, a2), r, want);
+    memset(b, 0, sizeof(b)); r = flistxattr(fd, b, 65536); check("   and a bigger one", (r == want) && in_list(b, r, a) && in_list(b, r, a2), r, want);
+    errno = 0; r = listxattr(f, b, want-1); check("   1 byte less is ERANGE", (r == -1) && (errno == ERANGE), (r == -1) ? errno : r, ERANGE);
+    errno = 0; r = flistxattr(fd, b, 1); check("   and so's 1 byte", (r == -1) && (errno == ERANGE), (r == -1) ? errno : r, ERANGE);
+    close(fd);
+}
+
 int main(int argc, char **argv)
 {
     char b[100] = { 0 }; int fd; long r; struct iovec v[2] = { { b, 50 }, { b+50, 50 } };
@@ -269,6 +293,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[2], "append")) { append_fcntl(5000); append_fcntl(3000000); }
     if (!strcmp(argv[2], "seekend")) { seek_end(5000); seek_end(3000000); }
     if (!strcmp(argv[2], "edges")) edges();
+    if (!strcmp(argv[2], "xattr")) xattrs();
     if (!strcmp(argv[2], "creatrace")) creat_race((argc > 3) ? atoi(argv[3]) : 20);
     if (!strcmp(argv[2], "position")) { position(5000); position(3000000); }
     if (!strcmp(argv[2], "readonly")) {

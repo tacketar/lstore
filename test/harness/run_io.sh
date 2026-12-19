@@ -129,13 +129,13 @@ race() {
     r $SP $F fifothread; r $SP --ini-hint-replace lio/open_close_lock_size=1 $F fifothread; r $F flockabort
     echo "=== FIFOs opened with O_NONBLOCK, a FIFO renamed or removed through lio_fs while its reader waits"; r $SP $F fifononblock; r $SP $F fifofs
     echo "=== FIFO reads, writes and seeks with an offset through lio_fs, O_CREAT on a file that's there with path ACLs"; r $SP $F fifoespipe; r $F openacl
-    echo "=== opening broken symlinks, 2 segments with the same ID in the cache, a path ACL file that doesn't load"
-    r $F brokenlink; r $F dupseg; r $F aclbad
+    echo "=== opening broken symlinks, 2 segments with the same ID in the cache, a path ACL file that doesn't load, attributes that override the ACLs, the tape attribute, chmod and chown"
+    r $F brokenlink; r $F dupseg; r $F aclbad; r $F aclattr; r $F fsxattr; r $F owner
     echo "=== lio_shutdown() with writes still queued or dirty data in a file left open"; r $F wqshut; r $WQ1 $F wqshut; r $F shutdirty; r $E shutdirty
     ht_lio lio_rm $F $F.2 $F.nosrc $F.nodst $F.fifo $F.fifo2 $E $E.2 $E.nosrc $E.nodst > /dev/null 2>&1
-    ht_lio lio_rm -rd 5 $F.acl $F.aclr $F.bl $F.aclbad > /dev/null 2>&1
+    ht_lio lio_rm -rd 5 $F.acl $F.aclr $F.bl $F.aclbad $F.aclattr $F.fsxattr $F.owner > /dev/null 2>&1
     ht_lio lio_rm $F.dupseg > /dev/null 2>&1
-    rm -f "$HT_WORK"/cpsrc_*.dat "$HT_WORK"/cpbad_*.dat "$HT_WORK"/maxsize_*.dat "$HT_WORK"/tierflip_*.dat "$HT_WORK"/l2l_*.dat "$HT_WORK"/cpleak_*.dat "$HT_WORK"/cpexec_*.dat "$HT_WORK"/lfs_special.* "$HT_WORK"/openacl_*.acl "$HT_WORK"/openacl_*.ini "$HT_WORK"/aclbad_*.acl "$HT_WORK"/aclbad_*.ini
+    rm -f "$HT_WORK"/cpsrc_*.dat "$HT_WORK"/cpbad_*.dat "$HT_WORK"/maxsize_*.dat "$HT_WORK"/tierflip_*.dat "$HT_WORK"/l2l_*.dat "$HT_WORK"/cpleak_*.dat "$HT_WORK"/cpexec_*.dat "$HT_WORK"/lfs_special.* "$HT_WORK"/openacl_*.acl "$HT_WORK"/openacl_*.ini "$HT_WORK"/aclbad_*.acl "$HT_WORK"/aclbad_*.ini "$HT_WORK"/aclattr_*.acl "$HT_WORK"/aclattr_*.ini "$HT_WORK"/fsxattr_* "$HT_WORK"/owner_*
 }
 append() {
     A=@:$HT_NORMAL/append_test_$HT_TAG.dat; AE=@:$HT_ENCRYPTED/append_test_$HT_TAG.dat
@@ -159,7 +159,7 @@ open() {
 }
 wrapper() {
     echo "=== wrapper"
-    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges creatrace position; do
+    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges creatrace position xattr; do
         WRAP_HINT="$x" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|'; echo
     done; done; done
     #** The work queue takes threads sharing a descriptor through another path
@@ -167,6 +167,12 @@ wrapper() {
         echo "position with the work queue, $d: $(WRAP_HINT="--ini-hint-add lfs/n_merge=128" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" position 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|')"
     done
     for z in 5000 3000000; do "$H/wrap.sh" "$HT_BIN/wrap_test" "$HT_WRAP_PREFIX$HT_NORMAL/wrap_test_$HT_TAG.dat" $z 2>&1 | tail -1; done
+    #** The owner and mode of what it makes, with perms_override on for a directory
+    local pd=$HT_NORMAL/wrap_perms_$HT_TAG pa=$HT_WORK/wrap_perms_$HT_TAG.acl
+    printf '[path_acl_default]\nother = rw\naccount = wrap_nobody\n\n[path_acl]\nprefix = %s\nother = rw\naccount = wrap_nobody\nperms_override = 1\n' "$pd" > "$pa"
+    ht_lio lio_mkdir @:$pd > /dev/null 2>&1
+    echo "owner and mode of new files: $(WRAP_HINT="--ini-hint-replace lfs/authz=wrap_az --ini-hint-add wrap_az/type=path_acl --ini-hint-add wrap_az/file=$pa --ini-hint-add wrap_az/acl_namespace=user.wt" "$H/wrap.sh" "$HT_BIN/wrap_test" perms "$HT_WRAP_PREFIX$pd" "$HT_WORK/wrap_perms_$HT_TAG.local" 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|')"
+    ht_lio lio_rmdir @:$pd > /dev/null 2>&1; rm -f "$pa"
     #** Again with the work queue on, which doesn't queue a FIFO's I/O
     for x in "" "--ini-hint-add lfs/n_merge=128"; do
         echo "FIFOs${x:+ with the work queue}: $(WRAP_HINT="$SP $x" "$H/wrap.sh" "$HT_BIN/wfifo_test" "$HT_WRAP_PREFIX$HT_NORMAL/wfifo_test_$HT_TAG.fifo" "$HT_WORK/wfifo_local_$HT_TAG" 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|')"
@@ -179,7 +185,7 @@ fuse() {
     echo "=== FUSE"
     for api in low high; do
         "$H/fuse.sh" start $api io > /dev/null || { echo "$api: mount failed"; continue; }
-        for m in trunc append readonly seekend edges creatrace position; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
+        for m in trunc append readonly seekend edges creatrace position xattr; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
         rm -f "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat"; "$H/fuse.sh" stop io | grep -v unmounted
     done
 }

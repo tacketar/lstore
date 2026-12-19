@@ -6,7 +6,8 @@
 //** included, and overwrite it all.  And setting or clearing the exec bit only took read access.  Hardlinking only took
 //** read access to the source, so acl_reader could link /osacl_ro to a name where it can write and change it through that.
 //** Now seeing the name allows opening it for reading and reading its attributes, but not the exnode or the data.
-//** Hardlinking takes write access to the source.
+//** Hardlinking takes write access to the source.  Copying an attribute checked for write access to the source instead
+//** of the destination, so acl_reader couldn't copy one from /osacl_ro to its own file.
 //** usage: osacl -c cfg visible SECS THREADS   (run through osl.sh, which ignores SECS and THREADS here)
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,7 +76,7 @@ int main(int argc, char **argv)
 {
     const char *obj[2] = { "/osacl_ro", "/osacl_none" }, *what[2] = { "can only read", "can only see" };
     char b[128], b2[128], msg[256], *key[2] = { "user.x", "system.exnode" }, *fname; void *val[2]; int sz[2], i, k, plen, nseen, ok;
-    os_fd_t *fd; os_object_iter_t *it; lio_os_regex_table_t *rx;
+    os_fd_t *fd, *fd2; os_object_iter_t *it; lio_os_regex_table_t *rx;
 
     lio_init(&argc, &argv); os = lio_gc->os; cr = lio_gc->creds;
     rd = *cr;  //** The other account.  It's never destroyed so it can share the strings it doesn't change
@@ -155,6 +156,19 @@ int main(int argc, char **argv)
     ok = OKST(gop_sync_exec(os_hardlink_object(os, &rd, "/osacl_open", "/osacl_hl", "me")));
     check("   acl_reader hardlinks its own file to /osacl_hl", ok && exists("/osacl_hl"), "linked=%d exists=%d", ok, exists("/osacl_hl"));
     if (exists("/osacl_hl")) gop_sync_exec(os_remove_object(os, &rd, "/osacl_hl"));
+    fd2 = op(&rd, "/osacl_open", OS_MODE_WRITE_IMMEDIATE); set(&rd, fd2, "user.x", "acl_reader's");
+    for (i=0; i<2; i++) {
+        fd = op(&rd, obj[i], OS_MODE_READ_IMMEDIATE);
+        ok = OKST(gop_sync_exec(os_copy_attr(os, &rd, fd2, "user.x", fd, "user.x")));
+        gop_sync_exec(os_close_object(os, fd));
+        fd = op(cr, obj[i], OS_MODE_READ_IMMEDIATE); get(cr, fd, "user.x", b, sizeof(b)); gop_sync_exec(os_close_object(os, fd));
+        snprintf(msg, sizeof(msg), "   acl_reader can't copy its file's user.x over %s's", obj[i]);
+        check(msg, !ok && !strcmp(b, "orig"), "copied=%d user.x=%s", ok, b);
+    }
+    fd = op(&rd, obj[0], OS_MODE_READ_IMMEDIATE);
+    ok = OKST(gop_sync_exec(os_copy_attr(os, &rd, fd, "user.x", fd2, "user.y"))) && get(&rd, fd2, "user.y", b, sizeof(b));
+    check("   but it can copy one it can read to its own file", ok && !strcmp(b, "orig"), "copied=%d user.y=%s", ok, b);
+    gop_sync_exec(os_close_object(os, fd)); gop_sync_exec(os_close_object(os, fd2));
     fd = op(cr, "/osacl_none", OS_MODE_WRITE_IMMEDIATE); ok = 0;
     if (fd) { ok = set(cr, fd, "user.x", "tester's") && get(cr, fd, "system.exnode", b, sizeof(b)) && !strcmp(b, "the exnode"); gop_sync_exec(os_close_object(os, fd)); }
     check("   tester opens /osacl_none for writing, sets user.x and reads the exnode", fd && ok, "opened=%d ok=%d", fd ? 1 : 0, ok);

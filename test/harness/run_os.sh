@@ -37,6 +37,8 @@
 #**             symlink that leads out, attribute names with a / or that are . or .., in every call that takes one,
 #**             attribute links that lead out of the namespace or resolve differently in the cache, and the path ACLs of
 #**             what a link leads to.  Then esc.sh checks the paths through the server, with and without the cache
+#**   pacl      pacl_test: the path ACL rules with no server.  Which rule a path gets, parsing, printing, the override
+#**             attributes, the read only exnode filter, and reloading the rules while they're in use
 . "$(dirname "$0")/env.sh"
 
 P=$(ht_prog os_test) || exit 1
@@ -429,7 +431,15 @@ escapes() {
     "$HT_HOME/esc.sh" normal
 }
 
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode inode_race create escapes inode_live)
+pacl() {
+    echo "=== path ACL rules"
+    local p o=$HT_OUT/pacl_test.out
+    p=$(ht_prog pacl_test) || return
+    echo "pacl_test: $(timeout 600 "$p" > "$o" 2>&1; echo "rc=$? $(grep -a RESULT "$o") $(ht_asan "$o")")"
+    grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-200
+}
+
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode inode_race create escapes pacl inode_live)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }
