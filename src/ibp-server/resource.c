@@ -583,6 +583,10 @@ void rebuild_populate_partition_lut_process(Resource_t *r, apr_hash_t *lut, int 
         if (d->found & REBUILD_FOUND_OSD)  {  //** It's in the OSD but not the DB
             int bad = read_allocation_header(r, d->id, &(d->a));
             if (bad == 0) {
+                if (d->a.type == IBP_BYTEARRAY) {  //** It doesn't use the positions, so don't drop good data if a truncate left them past the end
+                    if (d->a.w_pos > d->a.size) d->a.w_pos = d->a.size;
+                    if (d->a.r_pos > d->a.size) d->a.r_pos = d->a.size;
+                }
                 bad = allocation_sanity_check(r, d->id, &(d->a));
             } else {
                 bad = -1;
@@ -607,8 +611,8 @@ got_it:  //** Got a valid allocation so see if we add it
             log_printf(1, "(rid=%s) Correcting allocation size with id: " LU " curr_size=" LU " max_size=" LU "\n", r->name, d->id, d->a.size, d->a.max_size);
             update_alloc = 1;
             d->a.size = d->a.max_size;
-            if (d->a.w_pos >= d->a.size) d->a.w_pos = d->a.size-1;
-            if (d->a.r_pos >= d->a.size) d->a.r_pos = d->a.size-1;
+            if (d->a.w_pos > d->a.size) d->a.w_pos = d->a.size;
+            if (d->a.r_pos > d->a.size) d->a.r_pos = d->a.size;
             osd_truncate(r->dev, d->id, d->a.max_size + ALLOC_HEADER);
         }
 
@@ -1941,13 +1945,16 @@ int get_allocation_by_cap_id_resource(Resource_t * r, int cap_type, cap_id_t * c
 
 //***************************************************************************
 // modify_allocation_resource - Stores the allocation data structure
+//    If the max size changes anything in the file past the smaller of the old and new sizes is dropped, so a shrink
+//    destroys that data and it can't come back if the allocation grows again.
+//   **NOTE: Assumes the allocation is locked, see lock_osd_id(), when changing the max size of one in use
 //***************************************************************************
 
 int modify_allocation_resource(Resource_t *r, osd_id_t id, Allocation_t *a, int mandatory_change)
 {
     Allocation_t old_a;
     int err;
-    ibp_off_t size;
+    ibp_off_t size, keep;
 
     err = 0;
 
@@ -1976,13 +1983,9 @@ int modify_allocation_resource(Resource_t *r, osd_id_t id, Allocation_t *a, int 
                                err);
                 }
             } else {            //** Shrinking the space
-                if (a->size > a->max_size) {
-                    a->size = a->max_size;
-                    if (a->w_pos >= a->size) a->w_pos = a->size - 1;
-                    if (a->r_pos >= a->size) a->r_pos = a->size - 1;
-                    osd_truncate(r->dev, a->id, a->max_size + ALLOC_HEADER);
-                }
-
+                if (a->size > a->max_size) a->size = a->max_size;
+                if (a->w_pos > a->size) a->w_pos = a->size;  //** Past the size the allocation looks mangled to a rebuild
+                if (a->r_pos > a->size) a->r_pos = a->size;
             }
 
             if (err == 0) {
@@ -1995,7 +1998,17 @@ int modify_allocation_resource(Resource_t *r, osd_id_t id, Allocation_t *a, int 
 
             if (err != 0) {
                 return (err);   // ** FAiled on make_space
-            } else if ((r->preallocate > 0) && (size > 0)) {    //** Actually fill the extra space they requested
+            }
+
+            //** Drop the data past the end.  It's done without the resource's lock since it can be slow for a big file
+            keep = ((old_a.max_size < a->max_size) ? old_a.max_size : a->max_size) + ALLOC_HEADER;
+            if (osd_size(r->dev, a->id) > keep) {
+                if (osd_truncate(r->dev, a->id, keep) != 0) {
+                    log_printf(0, "modify_allocation_resource: Can't truncate the file! rid=%s id=" LU " len=" I64T " errno=%d\n", r->name, a->id, keep, errno);
+                }
+            }
+
+            if ((r->preallocate > 0) && (size > 0)) {    //** Actually fill the extra space they requested
                 if ((r->preallocate & RES_RESERVE_FALLOCATE) > 0)
                     osd_reserve(r->dev, a->id, size);
                 if ((r->preallocate & RES_RESERVE_BLANK) > 0)
