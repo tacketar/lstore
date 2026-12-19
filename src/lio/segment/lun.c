@@ -1176,6 +1176,8 @@ gop_op_status_t _slun_truncate(lio_segment_t *seg, data_attr_t *da, ex_off_t new
         err = _seglun_shrink(seg, da, new_size, timeout);
     } else if (s->total_size < new_size) {
         err = _seglun_grow(seg, da, new_size, timeout);
+    } else {  //** It already has that much space
+        s->used_size = new_size;
     }
 
     return(err);

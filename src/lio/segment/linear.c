@@ -592,7 +592,8 @@ resize:
 }
 
 //***********************************************************************
-// _sl_truncate - Performs the truncate
+// _sl_truncate - Performs the truncate and sets the used size.  A negative size just reserves space.
+//    If a grow fails the used size stays the same.
 //***********************************************************************
 
 gop_op_status_t _sl_truncate(lio_segment_t *seg, data_attr_t *da, ex_off_t new_size, int timeout)
@@ -611,6 +612,9 @@ gop_op_status_t _sl_truncate(lio_segment_t *seg, data_attr_t *da, ex_off_t new_s
         err = _sl_shrink(seg, da, new_size, timeout);
     } else if (s->total_size < new_size) {
         err = _sl_grow(seg, da, new_size, timeout);
+        if (err.op_status == OP_STATE_SUCCESS) s->used_size = new_size;
+    } else {  //** It already has that much space
+        s->used_size = new_size;
     }
 
     return(err);
