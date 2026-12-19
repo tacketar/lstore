@@ -636,7 +636,7 @@ retry:
             tbx_free(buf);
             TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_FLL_LISTXATTR].finished);
         }
-        if (force_os == 0) { force_os = 1; goto retry; }
+        if ((force_os == 0) && (err != -ERANGE)) { force_os = 1; goto retry; }
         fuse_reply_err(req, -err);
         return;
     }
@@ -850,7 +850,7 @@ retry:
 
     if (err < 0) {  //** On error err is negative
         if (buf != tmpbuf) tbx_free(buf);
-        if (err != -ENODATA) {  //** No need to rety if the data is missing
+        if ((err != -ENODATA) && (err != -ERANGE)) {  //** No need to rety if the data is missing or the buffer's too small
             if (force_os == 0) { force_os = 1; goto retry; }
         }
         fuse_reply_err(req, -err);
