@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,12 +30,15 @@
 //** local files.  Turning direct I/O on and off has to leave the other flags alone.  Reads and writes that aren't
 //** aligned have to move the right data and leave direct I/O on.  Only a misaligned request is retried without direct
 //** I/O, which is checked by failing the I/O here and counting the flag changes.  Data written to a pipe has to get to
-//** a reader that reads a little at a time, and errors have to come back with the right errno.
+//** a reader that reads a little at a time, and errors have to come back with the right errno.  Threads sharing a file
+//** can't make each other's requests fail or leave direct I/O off.
 //** The file's made in the 1st of the directories given, $TMPDIR, /tmp, /var/tmp, $HT_WORK and the current one that has
 //** direct I/O and fails misaligned requests.  If none do, like ZFS, those checks are skipped.  The file's removed once
 //** it's open.  Prints "  WRONG  ..." for each failed check, then RESULT: PASS|FAIL (n wrong of N).
 
 #define FSIZE (256*1024)
+#define N_THREADS 8
+#define N_LOOPS 200
 
 static int n_checks = 0;
 static int n_wrong = 0;
@@ -44,6 +48,7 @@ static char *buf;       //** Page aligned
 
 static int n_setfl = 0;     //** Number of flag changes
 static int io_errno = 0;    //** Fail the next reads and writes with this
+static int off_usec = 0;    //** How long to wait after direct I/O is turned off, so other threads run while it is
 static int (*real_fcntl)(int fd, int cmd, ...);
 static ssize_t (*real_pread)(int fd, void *b, size_t n, off_t off);
 static ssize_t (*real_pwrite)(int fd, const void *b, size_t n, off_t off);
@@ -74,15 +79,17 @@ static void check(int ok, const char *fmt, ...)
 static int my_fcntl(int fd, int cmd, ...)
 {
     va_list args;
-    int flags;
+    int flags, err;
 
     va_start(args, cmd);
     flags = (cmd == F_SETFL) ? va_arg(args, int) : 0;
     va_end(args);
     if (cmd != F_SETFL) return(real_fcntl(fd, cmd));
 
-    n_setfl++;
-    return(real_fcntl(fd, cmd, flags));
+    __atomic_add_fetch(&n_setfl, 1, __ATOMIC_RELAXED);
+    err = real_fcntl(fd, cmd, flags);
+    if ((off_usec > 0) && ((flags & O_DIRECT) == 0)) usleep(off_usec);
+    return(err);
 }
 
 static ssize_t my_pread(int fd, void *b, size_t n, off_t off)
@@ -234,6 +241,84 @@ static void test_retry(FILE *fd)
 }
 
 //*******************************************************************************
+// test_threads - Threads sharing a file.  Each has its own part of it and does
+//     aligned and misaligned reads and writes there
+//*******************************************************************************
+
+typedef struct {
+    pthread_t thread;
+    FILE *fd;
+    int id;
+    int n_bad;      //** Requests that failed or had the wrong data
+    int err;        //** errno from the 1st one
+} share_t;
+
+static void *share_thread(void *arg)
+{
+    share_t *s = (share_t *)arg;
+    const ssize_t part = FSIZE / N_THREADS;
+    ssize_t base, off, len, n;
+    char *b;
+    int i;
+
+    base = s->id * part;
+    if (posix_memalign((void **)&b, 4096, part) != 0) { s->n_bad = 1; return(NULL); }
+    for (i=0; i<N_LOOPS; i++) {
+        if (i % 4 == 3) {  //** Aligned
+            off = base + 4096; len = 8192;
+        } else {
+            off = base + 1 + i; len = 5000 + 7*i;
+        }
+
+        if (i & 1) {
+            memset(ref + off, 'A' + (i + s->id) % 26, len);
+            memcpy(b, ref + off, len);
+            n = tbx_dio_write(s->fd, b, len, off);
+        } else {
+            memset(b, 0, len);
+            n = tbx_dio_read(s->fd, b, len, off);
+        }
+        if ((n != len) || (memcmp(b, ref + off, len) != 0)) {
+            if (s->n_bad == 0) s->err = errno;
+            s->n_bad++;
+        }
+    }
+    free(b);
+    return(NULL);
+}
+
+static void test_threads(FILE *fd)
+{
+    share_t s[N_THREADS];
+    int i, orig;
+    ssize_t n;
+
+    n = pread(fileno(fd), ref, FSIZE, 0);  //** Start with what's there
+    check(n == FSIZE, "reading the file before the threads n=%zd", n);
+
+    orig = get_flags(fd);
+    tbx_dio_init(fd);
+    memset(s, 0, sizeof(s));
+    off_usec = 50;
+    for (i=0; i<N_THREADS; i++) {
+        s[i].fd = fd; s[i].id = i;
+        if (pthread_create(&(s[i].thread), NULL, share_thread, &(s[i])) != 0) { printf("pthread_create failed!\n"); exit(1); }
+    }
+    for (i=0; i<N_THREADS; i++) pthread_join(s[i].thread, NULL);
+    off_usec = 0;
+
+    for (i=0; i<N_THREADS; i++) {
+        check(s[i].n_bad == 0, "thread %d of %d had %d of %d requests fail, 1st errno=%d", i, N_THREADS, s[i].n_bad, N_LOOPS, s[i].err);
+    }
+    check(is_direct(fd), "O_DIRECT is off after the threads");
+    tbx_dio_finish(fd, 0);
+    check(get_flags(fd) == orig, "flags=%x after the threads, not %x", get_flags(fd), orig);
+
+    n = tbx_normal_read(fd, buf, FSIZE, 0);
+    check((n == FSIZE) && (memcmp(buf, ref, FSIZE) == 0), "the file doesn't have what the threads wrote n=%zd", n);
+}
+
+//*******************************************************************************
 // test_pipe - Data sent through a pipe, and errors on one
 //*******************************************************************************
 
@@ -301,6 +386,7 @@ int main(int argc, char **argv)
         test_flags(fd);
         test_data(fd);
         test_retry(fd);
+        test_threads(fd);
     } else {
         printf("SKIP the file checks: no directory fails misaligned direct I/O.  Give one that does\n");
     }
