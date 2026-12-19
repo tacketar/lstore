@@ -519,7 +519,8 @@ int os_regex_table_pack(lio_os_regex_table_t *regex, unsigned char *buffer, int 
 
 //***********************************************************************
 // os_regex_table_unpack - UnPacks a regex table from the buffer and returns
-//   the regex table and also the number of characters used
+//   the regex table and also the number of characters used.  An empty table
+//   is returned as NULL.  On failure NULL is returned and used is 0.
 //***********************************************************************
 
 lio_os_regex_table_t *os_regex_table_unpack(unsigned char *buffer, int bufsize, int *used)
@@ -542,6 +543,10 @@ lio_os_regex_table_t *os_regex_table_unpack(unsigned char *buffer, int bufsize, 
     }
     bpos += n;
     bufsize -= n;
+    if ((value < 0) || (value > bufsize)) {  //** Every entry takes at least a byte
+        *used = 0;
+        return(NULL);
+    }
 
     regex = os_regex_table_create(value);
 
@@ -563,11 +568,11 @@ lio_os_regex_table_t *os_regex_table_unpack(unsigned char *buffer, int bufsize, 
         n = tbx_zigzag_decode(&(buffer[bpos]), bufsize, &value);
         log_printf(5, "i=%d n=%d exp_len=" I64T " bufsize=%d bpos=%d\n", i, n, value, bufsize, bpos);
         if (n < 0) goto fail;
-        tbx_type_malloc(regex->regex_entry[i].expression, char, value+1);
         bpos += n;
         bufsize -= n;
 
-        if (value <= bufsize) {
+        if ((value >= 0) && (value <= bufsize)) {
+            tbx_type_malloc(regex->regex_entry[i].expression, char, value+1);
             memcpy(regex->regex_entry[i].expression, &(buffer[bpos]), value);
             regex->regex_entry[i].expression[value] = 0;
             if (regex->regex_entry[i].fixed == 0) {
@@ -579,6 +584,7 @@ lio_os_regex_table_t *os_regex_table_unpack(unsigned char *buffer, int bufsize, 
             goto fail;
         }
         bpos += value;
+        bufsize -= value;
 
         log_printf(5, "level=%d fixed=%d fixed_prefix=%d expression=%s bpos=%d\n", i, regex->regex_entry[i].fixed, regex->regex_entry[i].fixed_prefix, regex->regex_entry[i].expression, bpos);
     }
@@ -588,7 +594,7 @@ lio_os_regex_table_t *os_regex_table_unpack(unsigned char *buffer, int bufsize, 
 
 fail:
     lio_os_regex_table_destroy(regex);
-    *used = bpos;
+    *used = 0;
     return(NULL);
 }
 

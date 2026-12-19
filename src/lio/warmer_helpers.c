@@ -221,6 +221,22 @@ int warm_put_inode(warm_db_t *db, ex_id_t inode, int state, int nfailed, char *n
 }
 
 //*************************************************************************
+// _warm_get_int - Decodes the next integer in a DB entry and moves the position
+//      past it.  On error 1 is returned and 0 represents success
+//*************************************************************************
+
+static int _warm_get_int(unsigned char *buf, int bufsize, int *pos, int64_t *value)
+{
+    int n;
+
+    n = tbx_zigzag_decode(buf + *pos, bufsize - *pos, value);
+    if (n < 0) return(1);
+    *pos += n;
+
+    return(0);
+}
+
+//*************************************************************************
 // warm_parse_inode - Pareses an entry from the inode DB
 //      On error 1 is returned and 0 is represents success
 //*************************************************************************
@@ -232,10 +248,13 @@ int warm_parse_inode(char *sbuf, int bufsize, int *state, int *nfailed, char **n
     int n, version, ds;
 
     n = 0;
-    n += tbx_zigzag_decode(ubuf + n, bufsize - n, &n64); version = n64;  //** Version
+    if (_warm_get_int(ubuf, bufsize, &n, &n64) != 0) return(1);
+    version = n64;  //** Version
     if (version  != 0) return(1);
-    n += tbx_zigzag_decode(ubuf + n, bufsize - n, &n64); *state = n64;   //** State
-    n += tbx_zigzag_decode(ubuf + n, bufsize - n, &n64); *nfailed = n64; //** nFailed
+    if (_warm_get_int(ubuf, bufsize, &n, &n64) != 0) return(1);
+    *state = n64;   //** State
+    if (_warm_get_int(ubuf, bufsize, &n, &n64) != 0) return(1);
+    *nfailed = n64; //** nFailed
 
     n64 = bufsize - n;
     ds = (n64 < OS_PATH_MAX) ? n64+1 : OS_PATH_MAX+1;
@@ -291,11 +310,15 @@ int warm_parse_rid(char *sbuf, int bufsize, ex_id_t *inode, ex_off_t *nbytes, in
     int n, version;
 
     n = 0;
-    n += tbx_zigzag_decode(ubuf + n, bufsize - n, &n64); version = n64;  //** Version
+    if (_warm_get_int(ubuf, bufsize, &n, &n64) != 0) return(1);
+    version = n64;  //** Version
     if (version != 0) return(1);
-    n += tbx_zigzag_decode(ubuf + n, bufsize - n, &n64); *inode = n64;   //** Inode
-    n += tbx_zigzag_decode(ubuf + n, bufsize - n, &n64); *nbytes = n64;  //** size
-    n += tbx_zigzag_decode(ubuf + n, bufsize - n, &n64); *state = n64;   //** State
+    if (_warm_get_int(ubuf, bufsize, &n, &n64) != 0) return(1);
+    *inode = n64;   //** Inode
+    if (_warm_get_int(ubuf, bufsize, &n, &n64) != 0) return(1);
+    *nbytes = n64;  //** size
+    if (_warm_get_int(ubuf, bufsize, &n, &n64) != 0) return(1);
+    *state = n64;   //** State
 
     return(0);
 }

@@ -70,7 +70,8 @@ gop_mq_frame_t *mq_make_id_frame()
 
 
 //***********************************************************************
-// gop_mq_read_status_frame - Processes a status frame
+// gop_mq_read_status_frame - Processes a status frame.  A frame that can't be
+//    decoded is returned as a failure.
 //***********************************************************************
 
 gop_op_status_t gop_mq_read_status_frame(gop_mq_frame_t *f, int destroy)
@@ -84,8 +85,12 @@ gop_op_status_t gop_mq_read_status_frame(gop_mq_frame_t *f, int destroy)
 
     n = tbx_zigzag_decode((unsigned char *)data, nbytes, &value);
     status.op_status = value;
-    tbx_zigzag_decode((unsigned char *)&(data[n]), nbytes-n, &value);
-    status.error_code = value;
+    if ((n < 0) || (tbx_zigzag_decode((unsigned char *)&(data[n]), nbytes-n, &value) < 0)) {
+        log_printf(0, "ERROR: Bad status frame! nbytes=%d\n", nbytes);
+        status = gop_failure_status;
+    } else {
+        status.error_code = value;
+    }
 
     if (destroy == 1) gop_mq_frame_destroy(f);
 

@@ -65,7 +65,7 @@ lio_os_authz_local_t *_ll_get_fuse_ug(lio_fuse_t *lfs, lio_os_authz_local_t *ug,
 
 int ll_inode2path_from_os(lio_fuse_t *lfs, ex_id_t inode_target, char *path, int *ftype_target)
 {
-    int err, v_size, i, len, n, used, ftype, k;
+    int err, v_size, i, len, n, nb, used, ftype, k;
     ex_id_t inode, parent;
     int64_t v;
     char attr[1024];
@@ -87,6 +87,7 @@ int ll_inode2path_from_os(lio_fuse_t *lfs, ex_id_t inode_target, char *path, int
 
     //** We got a valid object so parse and update the iLUT
     used = tbx_zigzag_decode((uint8_t *)blob, v_size, &v); n = v;
+    if (used < 0) goto bad;
 
     ftype = 0;
     path[0] = '\0';
@@ -94,15 +95,23 @@ int ll_inode2path_from_os(lio_fuse_t *lfs, ex_id_t inode_target, char *path, int
     parent = 0;  //** This is the root inode who's parent is always 0
     for (i=0; i<n; i++) {
         inode = OS_INODE_MISSING;
-        used += tbx_zigzag_decode((uint8_t *)blob + used, v_size, (int64_t *)&inode);
-        used += tbx_zigzag_decode((uint8_t *)blob + used, v_size, &v); ftype = v;
-        used += tbx_zigzag_decode((uint8_t *)blob + used, v_size, &v); len = v;
+        nb = tbx_zigzag_decode((uint8_t *)blob + used, v_size - used, (int64_t *)&inode);
+        if (nb < 0) goto bad;
+        used += nb;
+        nb = tbx_zigzag_decode((uint8_t *)blob + used, v_size - used, &v); ftype = v;
+        if (nb < 0) goto bad;
+        used += nb;
+        nb = tbx_zigzag_decode((uint8_t *)blob + used, v_size - used, &v); len = v;
+        if (nb < 0) goto bad;
+        used += nb;
+        if ((v < 1) || (v > (v_size - used)) || (blob[used+v-1] != '\0')) goto bad;  //** The name includes the NULL
         de = blob + used;
         used += len;
 
         if (inode == OS_INODE_MISSING) { //** Uhoh this object is missing an inode so kick out with an error
             log_printf(0, "ERROR: MISSING_INODE! inode=" XIDT " parent=" XIDT " currrent path=%s de=%s\n", inode, parent, path, de);
             notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "ERROR: MISSING_INODE! inode=" XIDT " parent=" XIDT " currrent path=%s de=%s\n", inode, parent, path, de);
+            tbx_free(blob);
             return(1);
         }
         os_inode_lut_put(lfs->ilut, 1, inode, parent, ftype, len-1, de);
@@ -118,6 +127,11 @@ int ll_inode2path_from_os(lio_fuse_t *lfs, ex_id_t inode_target, char *path, int
 
     *ftype_target = ftype;
     return(0);
+
+bad:
+    log_printf(0, "ERROR: Unable to parse the inode lookup! inode=" XIDT " v_size=%d\n", inode_target, v_size);
+    if (blob) tbx_free(blob);
+    return(1);
 }
 
 //********************************************************

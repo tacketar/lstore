@@ -20,6 +20,7 @@
 
 #define _log_module_index 214
 
+#include <limits.h>
 #include <apr.h>
 #include <apr_errno.h>
 #include <apr_hash.h>
@@ -63,6 +64,9 @@
 #include "os/file.h"
 #include "os/remote.h"
 #include "service_manager.h"
+
+//** Attribute sizes are 64 bit in the messages but stored in an int
+#define SIZE_FITS_INT(v) (((v) >= -INT_MAX) && ((v) <= INT_MAX))
 
 #ifdef ENABLE_OSRS_DEBUG
     #define OSRS_DEBUG(...) __VA_ARGS__
@@ -730,12 +734,14 @@ void osrs_create_object_with_attrs_cb(void *arg, gop_mq_task_t *task)
     v_size = NULL;
     val = NULL;
     n_keys = 0;
+    status = gop_failure_status;
 
     bpos = 0;
     i = tbx_zigzag_decode(&(data[bpos]), fsize, &n_keys);
     if (i<0) goto fail;
     bpos += i;
     fsize -= i;
+    if ((n_keys < 0) || (n_keys > fsize)) goto fail;  //** Every key takes at least a byte
 
     log_printf(5, "n_keys=" I64T "\n", n_keys);
     tbx_type_malloc_clear(key, char *, n_keys);
@@ -750,12 +756,12 @@ void osrs_create_object_with_attrs_cb(void *arg, gop_mq_task_t *task)
         bpos += nbytes;
         fsize -= nbytes;
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key[i], &(data[bpos]), v);
         key[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key=%s bpos=%d\n", i, key[i], bpos);
 
         nbytes = tbx_zigzag_decode(&(data[bpos]), fsize, &v);
@@ -765,14 +771,15 @@ void osrs_create_object_with_attrs_cb(void *arg, gop_mq_task_t *task)
         bpos += nbytes;
         fsize -= nbytes;
 
+        if (!SIZE_FITS_INT(v)) goto fail;
         v_size[i] = v;
         if (v > 0) {
+            if ((v < 0) || (v > fsize)) goto fail;
             tbx_type_malloc(val[i], char, v+1);
-            if (v > fsize) goto fail;
             memcpy(val[i], &(data[bpos]), v);
             val[i][v] = 0;
             bpos += v;
-            fsize -= nbytes;
+            fsize -= v;
         } else {
             val[i] = NULL;
         }
@@ -935,7 +942,7 @@ void osrs_remove_regex_object_cb(void *arg, gop_mq_task_t *task)
     if (n < 0)  goto fail;
     bpos += n;
 
-    if ((len < 0) || ((bpos+len) > fsize)) goto fail;
+    if ((len < 0) || (len > (fsize-bpos))) goto fail;
     tbx_type_malloc(spin.key, char, len+1);
     memcpy(spin.key, &(buffer[bpos]), len);
     spin.key[len] = 0;
@@ -1358,7 +1365,7 @@ void osrs_open_object_cb(void *arg, gop_mq_task_t *task)
     unsigned char *data;
     lio_creds_t *creds;
     intptr_t rkey;
-    int fsize, handle_len, n;
+    int fsize, handle_len, n, err;
     int64_t mode, max_wait;
     mq_msg_t *msg, *response;
     gop_op_status_t status;
@@ -1383,15 +1390,19 @@ void osrs_open_object_cb(void *arg, gop_mq_task_t *task)
 
     fmode = mq_msg_pop(msg);  //** Mode and max wait
     gop_mq_get_frame(fmode, (void **)&data, &fsize);
+    max_wait = 0;
     n = tbx_zigzag_decode(data, fsize, &mode);
-    tbx_zigzag_decode(&(data[n]), fsize, &max_wait);
+    err = ((n < 0) || (tbx_zigzag_decode(&(data[n]), fsize-n, &max_wait) < 0)) ? 1 : 0;
     log_printf(5, "fname=%s mode=%" PRId64 " max_wait=%" PRId64 "\n", src_name, mode, max_wait);
 
     OSRS_DEBUG_NOTIFY("OBJECT_OPEN: mq_count=" LU " fname=%s START\n", task->uuid, src_name);
 
     fhb = mq_msg_pop(msg);  //** Heartbeat frame on success
     fhandle = mq_msg_pop(msg);  //** Handle for aborts
-    if (creds != NULL) {
+    if (err != 0) {
+        log_printf(1, "ERROR: Bad mode or max_wait! fname=%s\n", src_name);
+        status = gop_failure_status;
+    } else if (creds != NULL) {
         gop_mq_get_frame(fhandle, (void **)&(ah.handle), &n);
         ah.handle_len = n;
         id = gop_mq_frame_strdup(fuid);
@@ -1832,6 +1843,7 @@ void osrs_get_mult_attr_fn(void *arg, gop_mq_task_t *task, int is_immediate)
     if ((i<0) || (n<=0)) goto fail_fd;
     bpos += i;
     fsize -= i;
+    if (n > fsize) goto fail_fd;  //** Every entry takes at least a byte
 
     log_printf(5, "max_stream=%" PRId64 " timeout=%" PRId64 " n=%" PRId64 "\n", max_stream, timeout, n);
     tbx_type_malloc_clear(key, char *, n);
@@ -1846,18 +1858,19 @@ void osrs_get_mult_attr_fn(void *arg, gop_mq_task_t *task, int is_immediate)
         bpos += nbytes;
         fsize -= nbytes;
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key[i], &(data[bpos]), v);
         key[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key=%s bpos=%d\n", i, key[i], bpos);
 
         nbytes = tbx_zigzag_decode(&(data[bpos]), fsize, &v);
         if (nbytes<0) goto fail;
         bpos += nbytes;
         fsize -= nbytes;
+        if (!SIZE_FITS_INT(v)) goto fail;
         v_size[i] = -llabs(v);
         log_printf(5, "i=%d v_size=" XOT " bpos=%d\n", i, v, bpos);
     }
@@ -2042,6 +2055,7 @@ void osrs_set_mult_attr_fn(lio_object_service_fn_t *os, gop_mq_task_t *task, int
     if ((i<0) || (n<=0)) goto fail_fd;
     bpos += i;
     fsize -= i;
+    if (n > fsize) goto fail_fd;  //** Every entry takes at least a byte
 
     log_printf(5, "timeout=%" PRId64 " n=%" PRId64 "\n", timeout, n);
     tbx_type_malloc_clear(key, char *, n);
@@ -2056,12 +2070,12 @@ void osrs_set_mult_attr_fn(lio_object_service_fn_t *os, gop_mq_task_t *task, int
         bpos += nbytes;
         fsize -= nbytes;
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key[i], &(data[bpos]), v);
         key[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key=%s bpos=%d\n", i, key[i], bpos);
 
         nbytes = tbx_zigzag_decode(&(data[bpos]), fsize, &v);
@@ -2071,14 +2085,15 @@ void osrs_set_mult_attr_fn(lio_object_service_fn_t *os, gop_mq_task_t *task, int
         bpos += nbytes;
         fsize -= nbytes;
 
+        if (!SIZE_FITS_INT(v)) goto fail;
         v_size[i] = v;
         if (v > 0) {
+            if ((v < 0) || (v > fsize)) goto fail;
             tbx_type_malloc(val[i], char, v+1);
-            if (v > fsize) goto fail;
             memcpy(val[i], &(data[bpos]), v);
             val[i][v] = 0;
             bpos += v;
-            fsize -= nbytes;
+            fsize -= v;
         } else {
             val[i] = NULL;
         }
@@ -2293,7 +2308,7 @@ void osrs_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
     if (n < 0)  goto fail;
     bpos += n;
 
-    if ((len < 0) || ((bpos+len) > fsize)) goto fail;
+    if ((len < 0) || (len > (fsize-bpos))) goto fail;
     tbx_type_malloc(spin.key, char, len+1);
     memcpy(spin.key, &(buffer[bpos]), len);
     spin.key[len] = 0;
@@ -2332,6 +2347,7 @@ void osrs_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
     n = tbx_zigzag_decode(&(buffer[bpos]), fsize-bpos, &n_attrs);
     if (n < 0) goto fail;
     bpos += n;
+    if ((n_attrs < 0) || (n_attrs > (fsize-bpos))) goto fail;  //** Every attribute takes at least a byte
 
     tbx_type_malloc_clear(key, char *, n_attrs);
     tbx_type_malloc_clear(val, char *, n_attrs);
@@ -2342,7 +2358,7 @@ void osrs_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
         if (n < 0)  goto fail;
         bpos += n;
 
-        if ((len < 0) || ((bpos+len) > fsize)) goto fail;
+        if ((len < 0) || (len > (fsize-bpos))) goto fail;
         tbx_type_malloc(key[i], char, len+1);
         memcpy(key[i], &(buffer[bpos]), len);
         key[i][len] = 0;
@@ -2355,7 +2371,7 @@ void osrs_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
         //** A size of -1 removes the attribute and no value bytes follow.  Only skip over bytes that are there.
         //** Adding the -1 used to back up a byte, so the next key's length was misread as -1 and the copy aborted.
         v_size[i] = len;
-        if ((len > 0) && ((bpos+len) > fsize)) goto fail;
+        if ((len > (fsize-bpos)) || (!SIZE_FITS_INT(len))) goto fail;
         if (len > 0) {
             tbx_type_malloc(val[i], char, len+1);
             memcpy(val[i], &(buffer[bpos]), len);
@@ -2521,6 +2537,7 @@ void osrs_copy_mult_attr_cb(void *arg, gop_mq_task_t *task)
     if ((i<0) || (n<=0)) goto fail_fd;
     bpos += i;
     fsize -= i;
+    if (n > fsize) goto fail_fd;  //** Every entry takes at least a byte
 
     log_printf(5, "timeout=%" PRId64 " n=%" PRId64 "\n", timeout, n);
     tbx_type_malloc_clear(key_src, char *, n);
@@ -2534,12 +2551,12 @@ void osrs_copy_mult_attr_cb(void *arg, gop_mq_task_t *task)
         bpos += nbytes;
         fsize -= nbytes;
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key_src[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key_src[i], &(data[bpos]), v);
         key_src[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key_src=%s bpos=%d\n", i, key_src[i], bpos);
 
         nbytes = tbx_zigzag_decode(&(data[bpos]), fsize, &v);
@@ -2550,12 +2567,12 @@ void osrs_copy_mult_attr_cb(void *arg, gop_mq_task_t *task)
         fsize -= nbytes;
 
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key_dest[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key_dest[i], &(data[bpos]), v);
         key_dest[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key_dest=%s bpos=%d\n", i, key_dest[i], bpos);
     }
 
@@ -2677,6 +2694,7 @@ void osrs_move_mult_attr_cb(void *arg, gop_mq_task_t *task)
     if ((i<0) || (n<=0)) goto fail_fd;
     bpos += i;
     fsize -= i;
+    if (n > fsize) goto fail_fd;  //** Every entry takes at least a byte
 
     log_printf(5, "timeout=%" PRId64 " n=%" PRId64 "\n", timeout, n);
     tbx_type_malloc_clear(key_src, char *, n);
@@ -2690,12 +2708,12 @@ void osrs_move_mult_attr_cb(void *arg, gop_mq_task_t *task)
         bpos += nbytes;
         fsize -= nbytes;
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key_src[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key_src[i], &(data[bpos]), v);
         key_src[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key_src=%s bpos=%d\n", i, key_src[i], bpos);
 
         nbytes = tbx_zigzag_decode(&(data[bpos]), fsize, &v);
@@ -2706,12 +2724,12 @@ void osrs_move_mult_attr_cb(void *arg, gop_mq_task_t *task)
         fsize -= nbytes;
 
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key_dest[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key_dest[i], &(data[bpos]), v);
         key_dest[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key_dest=%s bpos=%d\n", i, key_dest[i], bpos);
     }
 
@@ -2832,6 +2850,7 @@ void osrs_symlink_mult_attr_cb(void *arg, gop_mq_task_t *task)
     if ((i<0) || (n<=0)) goto fail_fd;
     bpos += i;
     fsize -= i;
+    if (n > fsize) goto fail_fd;  //** Every entry takes at least a byte
 
     log_printf(5, "timeout=%" PRId64 " n=%" PRId64 "\n", timeout, n);
     tbx_type_malloc_clear(key_src, char *, n);
@@ -2845,12 +2864,12 @@ void osrs_symlink_mult_attr_cb(void *arg, gop_mq_task_t *task)
         bpos += nbytes;
         fsize -= nbytes;
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(src_path[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(src_path[i], &(data[bpos]), v);
         src_path[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d src_path=%s bpos=%d\n", i, src_path[i], bpos);
 
         nbytes = tbx_zigzag_decode(&(data[bpos]), fsize, &v);
@@ -2859,12 +2878,12 @@ void osrs_symlink_mult_attr_cb(void *arg, gop_mq_task_t *task)
         bpos += nbytes;
         fsize -= nbytes;
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key_src[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key_src[i], &(data[bpos]), v);
         key_src[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key_src=%s bpos=%d\n", i, key_src[i], bpos);
 
         nbytes = tbx_zigzag_decode(&(data[bpos]), fsize, &v);
@@ -2875,12 +2894,12 @@ void osrs_symlink_mult_attr_cb(void *arg, gop_mq_task_t *task)
         fsize -= nbytes;
 
 
+        if ((v < 0) || (v > fsize)) goto fail;
         tbx_type_malloc(key_dest[i], char, v+1);
-        if (v > fsize) goto fail;
         memcpy(key_dest[i], &(data[bpos]), v);
         key_dest[i][v] = 0;
         bpos += v;
-        fsize -= nbytes;
+        fsize -= v;
         log_printf(5, "i=%d key_dest=%s bpos=%d\n", i, key_dest[i], bpos);
     }
 
@@ -3005,6 +3024,7 @@ void osrs_object_iter_alist_cb(void *arg, gop_mq_task_t *task)
     n = tbx_zigzag_decode(&(buffer[bpos]), fsize-bpos, &n_attrs);
     if (n < 0) goto fail;
     bpos += n;
+    if ((n_attrs < 0) || (n_attrs > (fsize-bpos))) goto fail;  //** Every attribute takes at least a byte
 
     tbx_type_malloc_clear(key, char *, n_attrs);
     tbx_type_malloc_clear(val, char *, n_attrs);
@@ -3015,7 +3035,7 @@ void osrs_object_iter_alist_cb(void *arg, gop_mq_task_t *task)
         if (n < 0)  goto fail;
         bpos += n;
 
-        if ((len < 0) || ((bpos+len) > fsize)) goto fail;
+        if ((len < 0) || (len > (fsize-bpos))) goto fail;
         tbx_type_malloc(key[i], char, len+1);
         memcpy(key[i], &(buffer[bpos]), len);
         key[i][len] = 0;
@@ -3024,6 +3044,7 @@ void osrs_object_iter_alist_cb(void *arg, gop_mq_task_t *task)
         n = tbx_zigzag_decode(&(buffer[bpos]), fsize-bpos, &len);
         if (n < 0)  goto fail;
         bpos += n;
+        if (!SIZE_FITS_INT(len)) goto fail;
         v_size[i] = -llabs(len);
         log_printf(15, "i=%d key=%s v_size=%" PRId64 " bpos=%d\n", i, key[i], len, bpos);
     }
@@ -3198,7 +3219,7 @@ void osrs_object_iter_aregex_cb(void *arg, gop_mq_task_t *task)
     bpos += n;
 
     n = tbx_zigzag_decode(&(buffer[bpos]), fsize-bpos, &v_max);
-    if (n < 0) goto fail;
+    if ((n < 0) || (!SIZE_FITS_INT(v_max))) goto fail;
     bpos += n;
 
     path = os_regex_table_unpack(&(buffer[bpos]), fsize-bpos, &n);
@@ -3403,7 +3424,7 @@ void osrs_attr_iter_cb(void *arg, gop_mq_task_t *task)
     osrs_update_active_table(os, fhid);  //** Update the active log
 
     n = tbx_zigzag_decode(&(buffer[bpos]), fsize-bpos, &v_size_init);
-    if (n < 0) goto fail;
+    if ((n < 0) || (!SIZE_FITS_INT(v_size_init))) goto fail;
     bpos += n;
 
     attr_regex = os_regex_table_unpack(&(buffer[bpos]), fsize-bpos, &n);
@@ -3532,7 +3553,10 @@ void osrs_fsck_iter_cb(void *arg, gop_mq_task_t *task)
     if (fsize > 0) {
         if (err == 0) {
             n = tbx_zigzag_decode(buffer, fsize, &mode);
-            tbx_zigzag_decode(&(buffer[n]), fsize-n, &timeout);
+            if ((n < 0) || (tbx_zigzag_decode(&(buffer[n]), fsize-n, &timeout) < 0)) {
+                timeout = 300;
+                err = 1;
+            }
         }
     } else {
         err = 1;
@@ -3628,7 +3652,7 @@ void osrs_fsck_object_cb(void *arg, gop_mq_task_t *task)
     unsigned char *buffer;
     char *path;
     lio_creds_t *creds;
-    int fsize, n, err;
+    int fsize, n, bpos, err;
     int64_t timeout, ftype, resolution;
     mq_msg_t *msg, *response;
     gop_op_generic_t *gop;
@@ -3665,8 +3689,18 @@ void osrs_fsck_object_cb(void *arg, gop_mq_task_t *task)
     if (fsize > 0) {
         if (err == 0) {
             n = tbx_zigzag_decode(buffer, fsize, &ftype);
-            n += tbx_zigzag_decode(&(buffer[n]), fsize-n, &resolution);
-            tbx_zigzag_decode(&(buffer[n]), fsize-n, &timeout);
+            if (n < 0) {
+                err = 1;
+            } else {
+                bpos = n;
+                n = tbx_zigzag_decode(&(buffer[bpos]), fsize-bpos, &resolution);
+                if (n < 0) {
+                    err = 1;
+                } else {
+                    bpos += n;
+                    if (tbx_zigzag_decode(&(buffer[bpos]), fsize-bpos, &timeout) < 0) err = 1;
+                }
+            }
         }
     } else {
         err = 1;

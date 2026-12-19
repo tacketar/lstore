@@ -314,6 +314,7 @@ int gop_mq_stream_read(gop_mq_stream_t *mqs, void *rdata, int len)
 
 //***********************************************************************
 // gop_mq_stream_read_varint - Reads a zigzag encoded varint from the stream
+//    On failure *error is non-zero and 0 is returned.
 //***********************************************************************
 
 int64_t gop_mq_stream_read_varint(gop_mq_stream_t *mqs, int *error)
@@ -333,13 +334,12 @@ int64_t gop_mq_stream_read_varint(gop_mq_stream_t *mqs, int *error)
         err = -1;
     }
 
-    if (err == 0) {
-        *error = 0;
-        tbx_zigzag_decode(buffer, i+1, &value);
-    } else {
-        value = 0;
-        *error = err;
+    value = 0;
+    if ((err == 0) && (tbx_zigzag_decode(buffer, i+1, &value) < 0)) {
+        log_printf(0, "ERROR: varint doesn't fit in 64 bits! msid=%d\n", mqs->msid);
+        err = -1;
     }
+    *error = err;
 
     log_printf(10, "value=" I64T "\n", value);
 
