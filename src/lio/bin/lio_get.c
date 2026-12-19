@@ -51,12 +51,17 @@ int local_get(lio_path_tuple_t *tuple, ex_off_t bufsize, char *buffer, ex_off_t 
         return(errno);
     }
 
-    tbx_dio_init(fd);
+    if (cp_hints & LIO_COPY_DIRECT_IO_READ) tbx_dio_init(fd);
     status = gop_sync_exec_status(lio_cp_local2local_gop(fd, stdout, bufsize, buffer, offset, -1, len, 0, cp_hints, NULL, 0));
-    tbx_dio_finish(fd, 0);
+    if (cp_hints & LIO_COPY_DIRECT_IO_READ) tbx_dio_finish(fd, 0);
 
     fclose(fd);
-    return(status.error_code);
+
+    if (status.op_status != OP_STATE_SUCCESS) {
+        fprintf(stderr, "Failed reading data!  path=%s\n", tuple->path);
+        return(EIO);
+    }
+    return(0);
 }
 
 //*************************************************************************
@@ -118,7 +123,7 @@ int main(int argc, char **argv)
             } else if (strcmp(argv[i], "--local") == 0) {
                 i++;
                 enable_local = 1;
-            } else if (strcmp(argv[i], "--no-direct_io") == 0) {
+            } else if ((strcmp(argv[i], "--no-direct-io") == 0) || (strcmp(argv[i], "--no-direct_io") == 0)) {
                 i++;
                 cp_hints &= ~LIO_COPY_DIRECT_IO_READ;
             }
@@ -150,7 +155,8 @@ int main(int argc, char **argv)
         tbx_free(path);
         if (tuple.is_lio == 0) {
             if (enable_local == 1) {
-                return_code = local_get(&tuple, bufsize, buffer, offset, len, cp_hints);
+                err = local_get(&tuple, bufsize, buffer, offset, len, cp_hints);
+                if (err != 0) return_code = err;
             } else {
                 fprintf(stderr, "Unable to parse path: %s\n", tuple.path);
                 return_code = EINVAL;

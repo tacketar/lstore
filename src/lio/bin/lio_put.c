@@ -56,12 +56,16 @@ int local_put(lio_path_tuple_t *tuple, ex_off_t bufsize, char *buffer, ex_off_t 
         }
     }
 
-    tbx_dio_init(fd);
+    if (cp_hints & LIO_COPY_DIRECT_IO_WRITE) tbx_dio_init(fd);
     status = gop_sync_exec_status(lio_cp_local2local_gop(stdin, fd, bufsize, buffer, -1, offset, len, truncate, cp_hints, NULL, 1));
-    tbx_dio_finish(fd, 0);
+    if (cp_hints & LIO_COPY_DIRECT_IO_WRITE) tbx_dio_finish(fd, 0);
     fclose(fd);
 
-    return(status.error_code);
+    if (status.op_status != OP_STATE_SUCCESS) {
+        fprintf(stderr, "Failed writing data!  path=%s\n", tuple->path);
+        return(EIO);
+    }
+    return(0);
 }
 
 //*************************************************************************
@@ -126,7 +130,7 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--local") == 0) {
             i++;
             enable_local = 1;
-        } else if (strcmp(argv[i], "--no-direct_io") == 0) {
+        } else if ((strcmp(argv[i], "--no-direct-io") == 0) || (strcmp(argv[i], "--no-direct_io") == 0)) {
             i++;
             cp_hints &= ~LIO_COPY_DIRECT_IO_WRITE;
         }
