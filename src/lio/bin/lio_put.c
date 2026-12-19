@@ -59,7 +59,7 @@ int local_put(lio_path_tuple_t *tuple, ex_off_t bufsize, char *buffer, ex_off_t 
     if (cp_hints & LIO_COPY_DIRECT_IO_WRITE) tbx_dio_init(fd);
     status = gop_sync_exec_status(lio_cp_local2local_gop(stdin, fd, bufsize, buffer, -1, offset, len, truncate, cp_hints, NULL, 1));
     if (cp_hints & LIO_COPY_DIRECT_IO_WRITE) tbx_dio_finish(fd, 0);
-    fclose(fd);
+    if (fclose(fd) != 0) status = gop_failure_status;  //** A write error can be put off until the close, like on NFS
 
     if (status.op_status != OP_STATE_SUCCESS) {
         fprintf(stderr, "Failed writing data!  path=%s\n", tuple->path);
