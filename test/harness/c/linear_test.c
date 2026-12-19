@@ -537,6 +537,44 @@ static void layout_mode(rs_query_t *rq, char *w)
     drop_seg(seg, ex);
 }
 
+//** The size after each kind of truncate.  A negative one only reserves space
+static void size_mode(rs_query_t *rq, char *w)
+{
+    struct { const char *what; ex_off_t to, want; } step[] = {
+        { "shrink inside a block", 100, 100 },           { "reserve 4 blocks", -TOTAL, 100 },
+        { "to exactly what's reserved", TOTAL, TOTAL },  { "shrink to 100 again", 100, 100 },
+        { "past the allocated space", TOTAL+10, TOTAL+10 }, { "to the size it has", TOTAL+10, TOTAL+10 } };
+    lio_segment_t *seg, *seg2;
+    lio_exnode_t *ex;
+    char detail[200], *t;
+    ex_off_t sz, saved;
+    int i, e;
+
+    seg = made_seg(rq, 4, BLOCK, TOTAL, w, &ex);
+    if (seg == NULL) { result(0, "truncate sizes", "can't make the segment"); return; }
+    for (i=0; i<(int)(sizeof(step)/sizeof(step[0])); i++) {
+        e = gop_sync_exec(lio_segment_truncate(seg, lio_gc->da, step[i].to, TMO));
+        sz = segment_size(seg);
+        t = seg_text(seg);
+        seg2 = load_seg(t, segment_id(seg));
+        free(t);
+        saved = (seg2) ? segment_size(seg2) : -1;
+        if (seg2) tbx_obj_put(&seg2->obj);
+        snprintf(detail, sizeof(detail), "truncate %s, size %ld, %ld saved, expected %ld", ok_str(e), (long)sz, (long)saved, (long)step[i].want);
+        result((e == OP_STATE_SUCCESS) && (sz == step[i].want) && (saved == sz), step[i].what, detail);
+    }
+
+    //** A grow that fails keeps the size
+    faults(1);
+    flt.truncate = 1;
+    flt.n_res = -1;
+    e = gop_sync_exec(lio_segment_truncate(seg, lio_gc->da, TOTAL + 2*BLOCK, TMO));
+    faults(0);
+    snprintf(detail, sizeof(detail), "truncate %s, size %ld", ok_str(e), (long)segment_size(seg));
+    result((e != OP_STATE_SUCCESS) && (segment_size(seg) == TOTAL+10), "a grow that fails", detail);
+    drop_seg(seg, ex);
+}
+
 //** Write and read errors stay until an inspect that reads all the data finds nothing wrong
 static gop_op_generic_t *fail_read(lio_data_service_fn_t *ds, data_attr_t *attr, data_cap_t *rcap, ds_int_t off, tbx_tbuf_t *tb, ex_off_t boff, ex_off_t len, int timeout)
 {
@@ -841,6 +879,7 @@ static void more_checks(rs_query_t *rq)
     printf("block layout\n");
     layout_mode(rq, w);
     errors_mode(rq, w);
+    size_mode(rq, w);
 
     printf("empty reads and writes\n");
     seg = made_seg(rq, 1, BLOCK, TOTAL, w, &ex);
@@ -1025,7 +1064,7 @@ static int use_mode(const char *fname, ex_off_t size)
 
     printf("mk_linear's segment, %ld bytes\n", (long)size);
     snprintf(detail, sizeof(detail), "type %s, size %ld", seg->header.type, (long)segment_size(seg));
-    result((strcmp(seg->header.type, SEGMENT_TYPE_LINEAR) == 0) && (segment_size(seg) == 0), "a linear segment with nothing written", detail);
+    result((strcmp(seg->header.type, SEGMENT_TYPE_LINEAR) == 0) && (segment_size(seg) == size), "a linear segment of that size", detail);
 
     w = malloc(size); r = malloc(size);
     for (i=0; i<size; i++) w[i] = (char)(i*13 + 5);
@@ -1236,7 +1275,7 @@ finished:
                 ex_iovec_single(&m[0], 1000, 50);
                 e = rw(seg2, 1, 1, m, got, 50);
                 snprintf(detail, sizeof(detail), "op %s, size %ld", ok_str(e), (long)segment_size(seg2));
-                result((e != OP_STATE_SUCCESS) && (segment_size(seg2) == 0), "a write the depots fail leaves the size", detail);
+                result((e != OP_STATE_SUCCESS) && (segment_size(seg2) == TOTAL), "a write the depots fail leaves the size", detail);
                 e = inspect(seg2, INSPECT_WRITE_ERRORS, BLOCK).error_code;
                 snprintf(detail, sizeof(detail), "%d", e);
                 result(e == 1, "write errors counted for it", detail);
