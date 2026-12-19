@@ -237,7 +237,7 @@ net() {
 toolbox() {
     echo "=== toolbox code on its own"
     local t p o x
-    for t in range_stack_test que_test pigeon_test sl_test isl_test dnsc_test lru_model_test inip_test; do
+    for t in range_stack_test que_test pigeon_test sl_test isl_test dnsc_test lru_model_test inip_test varint_test; do
         p=$HT_BUILD/$t; o=$HT_OUT/$t.out
         if [ -x "$p" ]; then
             echo "$t: $(timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
