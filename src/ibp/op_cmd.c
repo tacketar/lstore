@@ -1403,19 +1403,25 @@ gop_op_status_t depot_version_command(gop_op_generic_t *gop, tbx_ns_t *ns)
     return(err);
 }
 
+//*************************************************************
+// depot_version_recv - Receives the depot's version information.  If it doesn't all fit in the buffer, what fits is
+//    kept, the rest is read and dropped so the connection can be reused, and it fails with IBP_E_WOULD_EXCEED_LIMIT.
+//*************************************************************
+
 gop_op_status_t depot_version_recv(gop_op_generic_t *gop, tbx_ns_t *ns)
 {
     ibp_op_t *op = ibp_get_iop(gop);
     char buffer[1024], *bstate;
     gop_op_status_t err;
-    int pos, nmax, status, fin;
+    int pos, n, nleft, too_big, status, fin;
     ibp_op_version_t *cmd;
 
     cmd = &(op->ops.ver_op);
 
     err = ibp_success_status;
     pos = 0;
-    cmd->buffer[0] = '\0';
+    too_big = 0;
+    if (cmd->buffer_size > 0) cmd->buffer[0] = '\0';
 
     tbx_ns_chksum_read_clear(ns);
 
@@ -1429,16 +1435,24 @@ gop_op_status_t depot_version_recv(gop_op_generic_t *gop, tbx_ns_t *ns)
 
         while (err.op_status == OP_STATE_SUCCESS)  {
             if (strcmp("END", buffer) == 0) {  //** Got the end so exit
+                if (too_big) _op_set_status(err, OP_STATE_FAILURE, IBP_E_WOULD_EXCEED_LIMIT);
                 return(err);
             }
 
-            //** Copy what we can **
-            nmax = cmd->buffer_size - pos - 2;
-            strncat(cmd->buffer, buffer, nmax);
-            strcat(cmd->buffer, "\n");
-            if ((int)strlen(buffer) + pos > cmd->buffer_size) {  //** Exit if we are out of space
-                _op_set_status(err, OP_STATE_FAILURE, IBP_E_WOULD_EXCEED_LIMIT);
-                return(err);
+            //** Copy what we can.  It needs room for the newline and the terminator
+            if (too_big == 0) {
+                n = strlen(buffer);
+                nleft = cmd->buffer_size - pos - 2;
+                if (n > nleft) {
+                    too_big = 1;
+                    n = nleft;
+                }
+                if (n >= 0) {
+                    memcpy(cmd->buffer + pos, buffer, n);
+                    pos += n;
+                    cmd->buffer[pos++] = '\n';
+                    cmd->buffer[pos] = '\0';
+                }
             }
 
             err = gop_readline_with_timeout(ns, buffer, sizeof(buffer), gop);
