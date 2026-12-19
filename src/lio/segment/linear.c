@@ -58,6 +58,10 @@
 // Forward declaration
 const lio_segment_vtable_t lio_seglin_vtable;
 
+#define SL_PLACEMENT_REBALANCE -103  //** Block status from segment_placement_check() when its RID is fine but has to lose some space
+#define SL_MAX_MOVES 32  //** About how many blocks a repair moves at the same time
+#define SL_MAX_FAILED_ROUNDS 25  //** A grow gives up after this many rounds in a row without making a block
+
 typedef struct {
     lio_data_block_t *data;    //** Data block
     ex_off_t cap_offset;  //** Starting location to use data in the cap
@@ -121,30 +125,295 @@ typedef struct {
     lio_resource_service_fn_t *rs;
     lio_data_service_fn_t *ds;
     tbx_stack_t *db_cleanup;
+    int inprogress_count;  //** Reads, writes and clones using the blocks' caps.  Nothing can free a block until they're done
 } seglin_priv_t;
+
+//***********************************************************************
+// _sl_wait_for_inprogress - Waits for the I/O using the blocks to finish.  Anything that frees or replaces a block
+//    has to call it first.
+//   **NOTE: Assumes the segment is locked. The lock is released while waiting.
+//***********************************************************************
+
+static void _sl_wait_for_inprogress(lio_segment_t *seg)
+{
+    seglin_priv_t *s = (seglin_priv_t *)seg->priv;
+
+    while (s->inprogress_count > 0) {
+        apr_thread_cond_wait(seg->cond, seg->lock);
+    }
+}
+
+//***********************************************************************
+// _sl_inprogress_done - Drops an I/O's hold on the blocks
+//   **NOTE: Assumes the segment is locked
+//***********************************************************************
+
+static void _sl_inprogress_done(lio_segment_t *seg)
+{
+    seglin_priv_t *s = (seglin_priv_t *)seg->priv;
+
+    s->inprogress_count--;
+    if (s->inprogress_count == 0) apr_thread_cond_broadcast(seg->cond);
+}
 
 
 //***********************************************************************
-// seglin_grow - Expands a linear segment
+// _sl_iov_empty - Returns 1 if none of the ranges have any bytes, so there's nothing to read or write
+//***********************************************************************
+
+static int _sl_iov_empty(int n_iov, ex_tbx_iovec_t *iov)
+{
+    int i;
+
+    for (i=0; i<n_iov; i++) {
+        if (iov[i].len != 0) return(0);
+    }
+    return(1);
+}
+
+//***********************************************************************
+// _sl_next_gap - Finds the next part of lo to hi that no block has.  Only a damaged exnode has one inside the
+//    segment's size.  Returns 1 and stores where it starts and ends, or 0 if the blocks cover all of it.
+//   **NOTE: Assumes the segment is locked
+//***********************************************************************
+
+static int _sl_next_gap(seglin_priv_t *s, ex_off_t lo, ex_off_t hi, ex_off_t *gap_lo, ex_off_t *gap_hi)
+{
+    tbx_isl_iter_t it;
+    seglin_slot_t *b;
+
+    if (lo > hi) return(0);
+
+    it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)&lo, (tbx_sl_key_t *)&hi);
+    while ((b = (seglin_slot_t *)tbx_isl_next(&it)) != NULL) {
+        if (b->seg_offset > lo) {
+            *gap_lo = lo;
+            *gap_hi = b->seg_offset - 1;
+            return(1);
+        }
+        if (b->seg_end >= hi) return(0);
+        if (b->seg_end >= lo) lo = b->seg_end + 1;
+    }
+
+    *gap_lo = lo;
+    *gap_hi = hi;
+    return(1);
+}
+
+//***********************************************************************
+// _sl_extend_block - Grows a block's allocation to new_len and writes its last byte.
+//    The slot isn't changed.  Returns OP_STATE_SUCCESS if the allocation can be used with the new length.
+//***********************************************************************
+
+static int _sl_extend_block(lio_segment_t *seg, data_attr_t *da, seglin_slot_t *b, ex_off_t new_len, int timeout)
+{
+    tbx_tbuf_t tbuf;
+    char c = 0;
+    int err;
+
+    log_printf(15, "sid=" XIDT " growing existing block seg_off=" XOT " currlen=" XOT " newlen=" XOT "\n", segment_id(seg), b->seg_offset, b->len, new_len);
+
+    err = gop_sync_exec(ds_truncate(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_MANAGE), b->cap_offset + new_len, timeout));
+    if (err != OP_STATE_SUCCESS) return(err);
+
+    tbx_tbuf_single(&tbuf, 1, &c);
+    return(gop_sync_exec(ds_write(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_WRITE), b->cap_offset + new_len - 1, &tbuf, 0, 1, timeout)));
+}
+
+//***********************************************************************
+// _sl_make_blocks - Makes the allocations for the new blocks and adds them to the segment.  Each needs its offsets and
+//    length set, and the segment owns them after the call.
+//    A block is good once it's allocated and its last byte is written.  If any fail the good ones are kept, the
+//    RIDs of the failed ones are excluded, and just the failed ones are tried again on other RIDs.  This goes on until
+//    they're all good, there are no RIDs left to try, or SL_MAX_FAILED_ROUNDS rounds in a row didn't make any, which
+//    means the problem isn't the RIDs.  The RIDs of the good ones are passed as fixed choices, up to n_rid_default-1 of
+//    them, so a query wanting unique RIDs doesn't pick them again.  If it gives up the new allocations are removed and the segment is left unchanged.
+//   **NOTE: Assumes the segment is locked
+//***********************************************************************
+
+static int _sl_make_blocks(lio_segment_t *seg, data_attr_t *da, seglin_slot_t **block, int n_blocks, int timeout)
+{
+    seglin_priv_t *s = (seglin_priv_t *)seg->priv;
+    seglin_slot_t *b;
+    lio_rs_request_t *req_list;
+    lio_rs_hints_t *hints_list;
+    data_cap_set_t **cap_list;
+    rs_query_t *rsq;
+    gop_op_generic_t *gop;
+    gop_opque_t *q;
+    tbx_tbuf_t tbuf;
+    int *missing, *good;
+    int i, j, k, n_missing, n_left, n_fixed, n_new, n_excluded, n_failed_rounds;
+    char c = 0;
+
+    if (n_blocks <= 0) return(OP_STATE_SUCCESS);
+
+    tbx_tbuf_single(&tbuf, 1, &c);
+    tbx_type_malloc_clear(req_list, lio_rs_request_t, n_blocks);
+    tbx_type_malloc_clear(cap_list, data_cap_set_t *, n_blocks);
+    tbx_type_malloc_clear(hints_list, lio_rs_hints_t, n_blocks);  //** At most 1 for each block
+    tbx_type_malloc_clear(missing, int, n_blocks);
+    tbx_type_malloc_clear(good, int, n_blocks);
+
+    for (i=0; i<n_blocks; i++) missing[i] = i;
+
+    log_printf(15, "sid=" XIDT " n_blocks=%d max_block_size=" XOT "\n", segment_id(seg), n_blocks, s->max_block_size);
+
+    rsq = rs_query_dup(s->rs, s->rsq);  //** The failed RIDs are only excluded for this grow
+    n_missing = n_blocks;
+    n_failed_rounds = 0;
+    while (rsq != NULL) {  //** With no query there's nowhere to put them
+        //** The RIDs already used by this grow.  Failed blocks have no data here
+        memset(hints_list, 0, sizeof(lio_rs_hints_t)*n_blocks);
+        n_fixed = 0;
+        for (i=0; (i<n_blocks) && (n_fixed < s->n_rid_default-1); i++) {
+            if (block[i]->data == NULL) continue;
+            for (k=0; (k<n_fixed) && (strcmp(hints_list[k].fixed_rid_key, block[i]->data->rid_key) != 0); k++) {}
+            if (k == n_fixed) hints_list[n_fixed++].fixed_rid_key = block[i]->data->rid_key;
+        }
+
+        //** Make the allocations
+        memset(req_list, 0, sizeof(lio_rs_request_t)*n_missing);
+        n_new = s->n_rid_default - n_fixed;
+        if (n_new > n_missing) n_new = n_missing;
+        for (j=0; j<n_missing; j++) {
+            b = block[missing[j]];
+            b->data = data_block_create(s->ds);
+            b->data->size = b->len;
+            b->data->max_size = b->len;
+            req_list[j].rid_index = n_fixed + j % n_new;
+            req_list[j].size = b->len;
+            cap_list[j] = b->data->cap;
+            good[j] = 0;
+        }
+        gop = rs_data_request(s->rs, da, rsq, cap_list, req_list, n_missing, hints_list, n_fixed, n_fixed + n_new, 1, timeout);  //** 1=ignore errors with the fixed RIDs
+        gop_waitall(gop);
+        gop_free(gop, OP_DESTROY);
+
+        //** Write the last byte of the ones that worked
+        q = gop_opque_new();
+        for (j=0; j<n_missing; j++) {
+            b = block[missing[j]];
+            b->data->rid_key = req_list[j].rid_key;
+            if (ds_get_cap(b->data->ds, b->data->cap, DS_CAP_READ) == NULL) continue;
+            gop = ds_write(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_WRITE), b->cap_offset + b->len - 1, &tbuf, 0, 1, timeout);
+            gop_set_myid(gop, j);
+            gop_opque_add(q, gop);
+        }
+        while ((gop = opque_waitany(q)) != NULL) {
+            if (gop_completed_successfully(gop)) good[gop_get_myid(gop)] = 1;
+            gop_free(gop, OP_DESTROY);
+        }
+        gop_opque_free(q, OP_DESTROY);
+
+        //** Exclude the RIDs that failed and set up the next round with just the failed blocks
+        n_left = 0;
+        n_excluded = 0;
+        for (j=0; j<n_missing; j++) {
+            if (good[j]) continue;
+            b = block[missing[j]];
+            if (b->data->rid_key != NULL) {
+                for (k=0; k<j; k++) {  //** See if another block already excluded it
+                    if ((good[k] == 0) && (req_list[k].rid_key != NULL) && (strcmp(req_list[k].rid_key, b->data->rid_key) == 0)) break;
+                }
+                if (k == j) {
+                    log_printf(1, "sid=" XIDT " Failed making a block. Excluding rid_key=%s\n", segment_id(seg), b->data->rid_key);
+                    rs_query_add(s->rs, &rsq, RSQ_BASE_OP_KV, "rid_key", RSQ_BASE_KV_EXACT, b->data->rid_key, RSQ_BASE_KV_EXACT);
+                    rs_query_add(s->rs, &rsq, RSQ_BASE_OP_NOT, NULL, 0, NULL, 0);
+                    rs_query_add(s->rs, &rsq, RSQ_BASE_OP_AND, NULL, 0, NULL, 0);
+                    n_excluded++;
+                }
+            }
+        }
+        for (j=0; j<n_missing; j++) {
+            if (good[j]) continue;
+            b = block[missing[j]];
+            if (ds_get_cap(b->data->ds, b->data->cap, DS_CAP_READ) != NULL) {  //** Allocated but can't be written
+                gop_sync_exec(ds_remove(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_MANAGE), timeout));
+            }
+            data_block_destroy(b->data);  //** This also frees the rid_key
+            b->data = NULL;
+            missing[n_left] = missing[j];
+            n_left++;
+        }
+        n_failed_rounds = (n_left < n_missing) ? 0 : n_failed_rounds + 1;
+        n_missing = n_left;
+        if ((n_missing == 0) || (n_failed_rounds >= SL_MAX_FAILED_ROUNDS)) break;
+        if (n_excluded == 0) break;  //** With nothing new to exclude the request itself failed: no RIDs left or a bad query
+    }
+    if (rsq != NULL) rs_query_destroy(s->rs, rsq);
+
+    if (n_missing == 0) {  //** Add them to the segment
+        for (i=0; i<n_blocks; i++) {
+            b = block[i];
+            tbx_atomic_inc(b->data->ref_count);
+            tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
+        }
+    } else {  //** Remove the ones that worked
+        log_printf(1, "sid=" XIDT " ERROR: Can't make %d of %d blocks\n", segment_id(seg), n_missing, n_blocks);
+        q = gop_opque_new();
+        for (i=0; i<n_blocks; i++) {
+            b = block[i];
+            if (b->data != NULL) gop_opque_add(q, ds_remove(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_MANAGE), timeout));
+        }
+        if (gop_opque_task_count(q) > 0) opque_waitall(q);
+        gop_opque_free(q, OP_DESTROY);
+        for (i=0; i<n_blocks; i++) {
+            data_block_destroy(block[i]->data);
+            tbx_free(block[i]);
+        }
+    }
+
+    tbx_free(good);
+    tbx_free(missing);
+    tbx_free(hints_list);
+    tbx_free(cap_list);
+    tbx_free(req_list);
+
+    return((n_missing == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE);
+}
+
+//***********************************************************************
+// _sl_add_blocks - Adds new blocks covering lo to new_size-1
+//***********************************************************************
+
+static int _sl_add_blocks(lio_segment_t *seg, data_attr_t *da, ex_off_t lo, ex_off_t new_size, int timeout)
+{
+    seglin_priv_t *s = (seglin_priv_t *)seg->priv;
+    seglin_slot_t *b, **block;
+    int i, n_blocks, err;
+
+    if (lo >= new_size) return(OP_STATE_SUCCESS);
+
+    n_blocks = (new_size - lo + s->max_block_size - 1) / s->max_block_size;
+    tbx_type_malloc_clear(block, seglin_slot_t *, n_blocks);
+    for (i=0; i<n_blocks; i++) {
+        tbx_type_malloc_clear(b, seglin_slot_t, 1);
+        b->seg_offset = lo + i*s->max_block_size;
+        b->len = s->max_block_size;
+        if ((b->seg_offset + b->len) > new_size) b->len = new_size - b->seg_offset;
+        b->seg_end = b->seg_offset + b->len - 1;
+        block[i] = b;
+    }
+
+    err = _sl_make_blocks(seg, da, block, n_blocks, timeout);
+    tbx_free(block);
+
+    return(err);
+}
+
+//***********************************************************************
+// _sl_grow - Expands a linear segment
+//    The last block is grown first if it's short.  If that fails it keeps its length and the new blocks start at its end.
+//    If the grow fails the segment is left unchanged.
 //***********************************************************************
 
 gop_op_status_t _sl_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_size_arg, int timeout)
 {
-    int i, err;
-    ex_off_t off, dsize;
     seglin_priv_t *s = (seglin_priv_t *)seg->priv;
     seglin_slot_t *b, *bexpand;
     tbx_isl_iter_t it;
-    gop_op_generic_t *gop1, *gop2;
-    gop_opque_t *q;
-    int n_blocks;
-    ex_off_t lo, hi, bex_end, bex_len, bstart, new_size;
-    lio_rs_request_t *req_list;
-    data_cap_set_t **cap_list;
-    seglin_slot_t **block;
-    tbx_tbuf_t tbuf;
-    gop_op_status_t status;
-    char c[1];
+    ex_off_t lo, hi, start, dsize, bex_len, new_size;
 
     new_size = new_size_arg;
     if (new_size_arg < 0) {  //** Got a space reservation call
@@ -158,154 +427,56 @@ gop_op_status_t _sl_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_size_
     if ((new_size % s->stripe_size) > 0) dsize += s->stripe_size;
     new_size = dsize;
 
-    //** Make the space
-    lo = s->total_size;
-    n_blocks = (new_size - s->total_size) / s->max_block_size + 1;
-    tbx_type_malloc_clear(req_list, lio_rs_request_t, n_blocks);
-    tbx_type_malloc_clear(cap_list, data_cap_set_t *, n_blocks);
-    tbx_type_malloc_clear(block, seglin_slot_t *, n_blocks);
+    log_printf(15, "sid=" XIDT " currused=" XOT " currmax=" XOT " newmax=" XOT "\n", segment_id(seg), s->used_size, s->total_size, new_size);
 
-    log_printf(15, "_sl_grow: sid=" XIDT " currused=" XOT " currmax=" XOT " newmax=" XOT "\n", segment_id(seg), s->used_size, s->total_size, new_size);
-
-    gop1 = NULL;
-    gop2 = NULL;
-    bexpand = NULL;
+    if (new_size <= s->total_size) return(gop_success_status);
 
     //** Find the last block and see if it needs expanding
-    bex_end = bex_len = 0;
+    start = s->total_size;
+    bexpand = NULL;
+    bex_len = 0;
     if (s->total_size > 0) {
         lo = s->total_size-1;
         hi = s->total_size;
         it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)&lo, (tbx_sl_key_t *)&hi);
         b = (seglin_slot_t *)tbx_isl_next(&it);
-        if (b->len < s->max_block_size) {
-            dsize = new_size - b->seg_offset;
-            if (dsize > s->max_block_size) dsize = s->max_block_size;
-            gop1 = ds_truncate(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_MANAGE), dsize, timeout);
-            log_printf(15, "_sl_grow: sid=" XIDT " gid=%d growing existing block seg_off=" XOT " currlen=" XOT " newlen=" XOT "\n", segment_id(seg), gop_id(gop1), b->seg_offset, b->len, dsize);
-            bexpand = b;  //** Keep track of it for later when updating
-            bex_len = dsize;
-            bex_end = b->seg_offset + dsize - 1;
-            lo = bex_end + 1;
-        } else {
-            lo = b->seg_end + 1;
+        if ((b != NULL) && (b->len < s->max_block_size)) {
+            bex_len = new_size - b->seg_offset;
+            if (bex_len > s->max_block_size) bex_len = s->max_block_size;
+            if (_sl_extend_block(seg, da, b, bex_len, timeout) == OP_STATE_SUCCESS) {
+                bexpand = b;
+                start = b->seg_offset + bex_len;
+            } else {
+                log_printf(1, "sid=" XIDT " Can't grow the last block. Adding a new one at " XOT "\n", segment_id(seg), start);
+            }
         }
     }
 
-    //** Create the additional caps and commands
-    n_blocks = 0;
-    for (off=lo; off<new_size; off = off + s->max_block_size) {
-        tbx_type_malloc_clear(b, seglin_slot_t, 1);
-        b->data = data_block_create(s->ds);
-        b->cap_offset = 0;
-        b->seg_offset = off;
-        b->len = s->max_block_size;
-        dsize = off + s->max_block_size;
-        if (dsize > new_size) b->len = new_size - off;
-        b->data->size = b->len;
-        b->data->max_size = b->len;
-        b->seg_end = b->seg_offset + b->len -1;
-
-        log_printf(15, "_sl_grow: sid=" XIDT " off=" XOT " b->len=" XOT "\n", segment_id(seg), off, b->len);
-
-        block[n_blocks] = b;
-        req_list[n_blocks].rid_index = n_blocks%s->n_rid_default;
-        req_list[n_blocks].size = b->len;
-        cap_list[n_blocks] = b->data->cap;
-        n_blocks++;
+    //** Add the new blocks
+    if (_sl_add_blocks(seg, da, start, new_size, timeout) != OP_STATE_SUCCESS) {
+        log_printf(1, "sid=" XIDT " ERROR: grow failed. currmax=" XOT " newmax=" XOT "\n", segment_id(seg), s->total_size, new_size);
+        return(gop_failure_status);
     }
 
-    log_printf(15, "_sl_grow: sid=" XIDT " n_blocks=%d max_block_size=" XOT "\n", segment_id(seg), n_blocks, s->max_block_size);
-    //** Generate the query
-    if (n_blocks > 0) {
-        i = (s->n_rid_default > n_blocks) ? n_blocks : s->n_rid_default;
-        gop2 = rs_data_request(s->rs, da, s->rsq, cap_list, req_list, n_blocks, NULL, 0, i, 0, timeout);
+    if (bexpand != NULL) { //** Update the expanded block
+        tbx_isl_remove(s->isl, (tbx_sl_key_t *)&(bexpand->seg_offset), (tbx_sl_key_t *)&(bexpand->seg_end), (tbx_sl_data_t *)bexpand);
+        bexpand->len = bex_len;
+        bexpand->seg_end = bexpand->seg_offset + bex_len - 1;
+        bexpand->data->size = bexpand->cap_offset + bex_len;
+        bexpand->data->max_size = bexpand->cap_offset + bex_len;
+        tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(bexpand->seg_offset), (tbx_sl_key_t *)&(bexpand->seg_end), (tbx_sl_data_t *)bexpand);
     }
 
-    log_printf(15, "_sl_grow: sid=" XIDT " before exec gop2=%p\n", segment_id(seg), gop2);
-    tbx_log_flush();
+    s->total_size = new_size;
+    log_printf(15, "sid=" XIDT " END used=" XOT " max=" XOT "\n", segment_id(seg), s->used_size, s->total_size);
 
-    //** Execute it(them)
-    if (gop1 == NULL) {
-        err = gop_waitall(gop2);
-        gop_free(gop2, OP_DESTROY);
-    } else {
-        if (gop2 == NULL) {
-            err = gop_waitall(gop1);
-            gop_free(gop1, OP_DESTROY);
-        } else {
-            q = gop_opque_new();
-            gop_opque_add(q, gop1);
-            gop_opque_add(q, gop2);
-            err = opque_waitall(q);
-            gop_opque_free(q, OP_DESTROY);
-        }
-    }
-    log_printf(15, "_sl_grow: sid=" XIDT " after exec err=%d\n", segment_id(seg), err);
-
-    //** and update the table
-    if (err == OP_STATE_SUCCESS) {
-        q = gop_opque_new();
-
-        c[0] = 0;
-        tbx_tbuf_single(&tbuf, 1, c);
-
-        if (bexpand != NULL) { //** Update the expanded block
-            tbx_isl_remove(s->isl, (tbx_sl_key_t *)&(bexpand->seg_offset), (tbx_sl_key_t *)&(bexpand->seg_end), (tbx_sl_data_t *)bexpand);
-            bexpand->len = bex_len;
-            bexpand->seg_end = bex_end;
-            bexpand->data->size = bex_len;
-            bexpand->data->max_size = bex_len;
-            tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(bexpand->seg_offset), (tbx_sl_key_t *)&(bexpand->seg_end), (tbx_sl_data_t *)bexpand);
-
-            bstart = bexpand->cap_offset + bexpand->data->max_size - 1;
-            gop1 = ds_write(bexpand->data->ds, da, ds_get_cap(bexpand->data->ds, bexpand->data->cap, DS_CAP_WRITE), bstart, &tbuf, 0, 1, timeout);
-            gop_opque_add(q, gop1);
-        }
-
-        for (i=0; i<n_blocks; i++) {  //** Add the new blocks
-            b = block[i];
-            b->data->rid_key = req_list[i].rid_key;
-            tbx_atomic_inc(b->data->ref_count);
-            tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
-
-            bstart = b->cap_offset + b->data->max_size - 1;
-            gop1 = ds_write(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_WRITE), bstart, &tbuf, 0, 1, timeout);
-            gop_opque_add(q, gop1);
-        }
-
-        err = opque_waitall(q);
-
-        if (gop_opque_tasks_failed(q) != 0) {
-            log_printf(15, "ERROR with end of buffer write\n");
-        }
-
-        gop_opque_free(q, OP_DESTROY);
-
-        s->total_size = new_size;
-    } else {
-        for (i=0; i<n_blocks; i++) {
-            b = block[i];
-            tbx_atomic_dec(b->data->ref_count);
-            data_block_destroy(b->data);
-            tbx_free(b);
-        }
-    }
-
-    log_printf(15, "_sl_grow: sid=" XIDT " END used=" XOT " max=" XOT "\n", segment_id(seg), s->used_size, s->total_size);
-
-    //** And cleanup
-    tbx_free(block);
-    tbx_free(req_list);
-    tbx_free(cap_list);
-
-    status = (err == OP_STATE_SUCCESS) ? gop_success_status : gop_failure_status;
-
-    return(status);
+    return(gop_success_status);
 }
 
 //***********************************************************************
-// seglin_shrink - Shrinks a linear segment
+// _sl_shrink - Shrinks a linear segment.  Emptying it always works, since nothing uses an allocation
+//    that couldn't be removed.  It's left to expire.
+//   **NOTE: Assumes the segment is locked and no I/O is using the blocks
 //***********************************************************************
 
 gop_op_status_t _sl_shrink(lio_segment_t *seg, data_attr_t *da, ex_off_t new_size, int timeout)
@@ -337,16 +508,23 @@ gop_op_status_t _sl_shrink(lio_segment_t *seg, data_attr_t *da, ex_off_t new_siz
     it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)&lo, (tbx_sl_key_t *)&hi);
     b = (seglin_slot_t *)tbx_isl_next(&it);
 
+    if (b == NULL) {  //** No block covers the part being dropped (damaged exnode), so just change the size
+        log_printf(0, "WARN: sid=" XIDT " No block found past the new size! total_size=" XOT " new_size=" XOT "\n", segment_id(seg), s->total_size, new_size);
+        start_b = NULL;
+        err1 = OP_STATE_SUCCESS;
+        goto resize;
+    }
+
     //** The 1st block maybe a partial removal
     dsize = new_size - b->seg_offset;
-    if (dsize == 0) {  //** Full removal
+    if (dsize <= 0) {  //** Full removal
         log_printf(15, "_sl_shrink: sid=" XIDT " removing bid=" XIDT " seg_off=" XOT "\n", segment_id(seg), data_block_id(b->data), b->seg_offset);
         gop = ds_remove(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_MANAGE), timeout);
         tbx_stack_push(stack, (void *)b);
         start_b = NULL;
     } else {
         log_printf(15, "_sl_shrink: sid=" XIDT " shrinking bid=" XIDT " seg_off=" XOT " to=" XOT "\n", segment_id(seg), data_block_id(b->data), b->seg_offset, dsize);
-        gop = ds_truncate(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_MANAGE), dsize, timeout);
+        gop = ds_truncate(b->data->ds, da, ds_get_cap(b->data->ds, b->data->cap, DS_CAP_MANAGE), b->cap_offset + dsize, timeout);
         start_b = b;
     }
 
@@ -379,6 +557,7 @@ gop_op_status_t _sl_shrink(lio_segment_t *seg, data_attr_t *da, ex_off_t new_siz
         tbx_free(b);
     }
 
+resize:
     tbx_stack_free(stack, 0);
 
     //** If needed tweak the initial block
@@ -387,6 +566,8 @@ gop_op_status_t _sl_shrink(lio_segment_t *seg, data_attr_t *da, ex_off_t new_siz
         tbx_isl_remove(s->isl, &(b->seg_offset), &(b->seg_end), b);
         b->seg_end = b->seg_offset + dsize - 1;
         b->len = dsize;
+        b->data->size = b->cap_offset + dsize;
+        b->data->max_size = b->cap_offset + dsize;
         tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
     }
 
@@ -399,6 +580,11 @@ gop_op_status_t _sl_shrink(lio_segment_t *seg, data_attr_t *da, ex_off_t new_siz
         s->hard_errors = 0;
         s->write_errors = 0;
         if (s->crypt_enabled > 0) crypt_regenkeys(&(s->cinfo));  //** Regen the keys if needed
+    }
+
+    if ((err1 != OP_STATE_SUCCESS) && (new_size == 0)) {
+        log_printf(1, "sid=" XIDT " Emptied, but some of its allocations couldn't be removed\n", segment_id(seg));
+        err1 = OP_STATE_SUCCESS;
     }
 
     status = (err1 == OP_STATE_SUCCESS) ? gop_success_status : gop_failure_status;
@@ -415,8 +601,13 @@ gop_op_status_t _sl_truncate(lio_segment_t *seg, data_attr_t *da, ex_off_t new_s
     gop_op_status_t err = gop_success_status;
 
     if (new_size < 0) {  //** Reserve space
-        err = _sl_grow(seg, da, new_size, timeout);
-    } else if (s->total_size > new_size) {
+        return(_sl_grow(seg, da, new_size, timeout));
+    }
+
+    //** A shrink frees blocks.  The size can change while waiting so it's checked again after
+    if (s->total_size > new_size) _sl_wait_for_inprogress(seg);
+
+    if (s->total_size > new_size) {
         err = _sl_shrink(seg, da, new_size, timeout);
     } else if (s->total_size < new_size) {
         err = _sl_grow(seg, da, new_size, timeout);
@@ -520,7 +711,9 @@ static void _seglin_crypt_ops_free(seglin_crypt_ops_t *co)
 }
 
 //***********************************************************************
-// seglin_read - Read from a linear segment
+// seglin_read_func - Reads from a linear segment.  The part of a range past the segment's size is left alone, and it
+//    only fails if every range is past it.  If no block has part of a range inside the segment it fails without reading.
+//    An empty range is skipped, and if they're all empty there's nothing to do and it works.
 //***********************************************************************
 
 gop_op_status_t seglin_read_func(void *arg, int id)
@@ -536,12 +729,26 @@ gop_op_status_t seglin_read_func(void *arg, int id)
     gop_opque_t *q;
     seglin_slot_t *b;
     tbx_isl_iter_t it;
-    ex_off_t lo, hi, start, end, blen, bpos, loff, rpos;
+    ex_off_t lo, hi, start, end, blen, bpos, loff, rpos, gap_lo, gap_hi;
     gop_op_status_t err;
     char *cbuffer;
     int i, j, nops, nops_before, flush_err;
 
+    if (_sl_iov_empty(sr->n_iov, sr->iov)) return(gop_success_status);
+
     segment_lock(sr->seg);
+
+    for (i=0; i<sr->n_iov; i++) {
+        lo = sr->iov[i].offset;
+        hi = lo + sr->iov[i].len - 1;
+        if (hi >= s->total_size) hi = s->total_size - 1;
+        if (_sl_next_gap(s, lo, hi, &gap_lo, &gap_hi)) {
+            log_printf(0, "ERROR: sid=" XIDT " no block has " XOT " to " XOT " so the read fails. total_size=" XOT "\n", segment_id(sr->seg), gap_lo, gap_hi, s->total_size);
+            s->hard_errors++;
+            segment_unlock(sr->seg);
+            return(gop_failure_status);
+        }
+    }
 
     memset(&co, 0, sizeof(co));
     if (s->crypt_enabled) _seglin_crypt_ops_new(s, sr->n_iov, sr->iov, &co);
@@ -553,6 +760,7 @@ gop_op_status_t seglin_read_func(void *arg, int id)
 
     j = 0;
     for (i=0; i<sr->n_iov; i++) {
+        if (sr->iov[i].len == 0) continue;
         lo = sr->iov[i].offset;
         hi = lo + sr->iov[i].len - 1;
         it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)&lo, (tbx_sl_key_t *)&hi);
@@ -607,6 +815,7 @@ gop_op_status_t seglin_read_func(void *arg, int id)
         }
         rpos += sr->iov[i].len;  //** The next range follows all of this one, even any part past the last block
     }
+    s->inprogress_count++;  //** The ops use the blocks' caps and the encryption keys
     segment_unlock(sr->seg);
 
     if (nops == 0) {
@@ -632,10 +841,12 @@ gop_op_status_t seglin_read_func(void *arg, int id)
         err = gop_success_status;
     } else {
         err = gop_failure_status;
-        segment_lock(sr->seg);
-        s->hard_errors++;
-        segment_unlock(sr->seg);
     }
+
+    segment_lock(sr->seg);
+    if ((err.op_status != OP_STATE_SUCCESS) && (nops > 0)) s->hard_errors++;  //** Reading past the end doesn't mean the data is bad
+    _sl_inprogress_done(sr->seg);
+    segment_unlock(sr->seg);
 
     _seglin_crypt_ops_free(&co);
 
@@ -677,7 +888,7 @@ gop_op_generic_t *seglin_read(lio_segment_t *seg, data_attr_t *da, lio_segment_r
 }
 
 //***********************************************************************
-// seglin_write_op - Writes to a linear segment
+// seglin_write_op - Writes to a linear segment.  It fails without writing anything if the blocks don't cover every range.
 //***********************************************************************
 
 int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t *rw_hints, int n_iov, ex_tbx_iovec_t *iov, tbx_tbuf_t *buffer, ex_off_t boff, int timeout)
@@ -692,11 +903,20 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
     ex_tbx_iovec_t *ex_iov;
     ex_off_t *lun_offset, *chunk_off;
     tbx_isl_iter_t it;
-    ex_off_t lo, hi, start, end, blen, bpos, loff, rpos;
+    ex_off_t lo, hi, start, end, blen, bpos, loff, rpos, gap_lo, gap_hi;
     char *cbuffer;
     int i, j, err, nops;
 
     segment_lock(seg);
+
+    for (i=0; i<n_iov; i++) {
+        if (_sl_next_gap(s, iov[i].offset, iov[i].offset + iov[i].len - 1, &gap_lo, &gap_hi)) {
+            log_printf(0, "ERROR: sid=" XIDT " no block has " XOT " to " XOT " so the write fails. total_size=" XOT "\n", segment_id(seg), gap_lo, gap_hi, s->total_size);
+            s->write_errors++;
+            segment_unlock(seg);
+            return(OP_STATE_FAILURE);
+        }
+    }
 
     memset(&co, 0, sizeof(co));
     if (s->crypt_enabled) _seglin_crypt_ops_new(s, n_iov, iov, &co);
@@ -708,6 +928,7 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
 
     j = 0;
     for (i=0; i<n_iov; i++) {
+        if (iov[i].len == 0) continue;
         lo = iov[i].offset;
         hi = lo + iov[i].len - 1;
         it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)&lo, (tbx_sl_key_t *)&hi);
@@ -783,6 +1004,7 @@ int seglin_write_op(lio_segment_t *seg, data_attr_t *da, lio_segment_rw_hints_t 
 //***********************************************************************
 //  seglin_write_func - Expands and writes to the segment.  If the segment can't be grown to hold the
 //     whole write, nothing is written and it fails.  Only a write that works extends the used size.
+//     Empty ranges are ignored, so they never grow it, and a write with nothing else works.
 //***********************************************************************
 
 gop_op_status_t seglin_write_func(void *arg, int id)
@@ -794,6 +1016,8 @@ gop_op_status_t seglin_write_func(void *arg, int id)
     ex_off_t new_size;
     ex_off_t pos, maxpos;
 
+    if (_sl_iov_empty(sw->n_iov, sw->iov)) return(gop_success_status);
+
     //** Grow the segment 1st
     log_printf(15, "seglin_write_func: sid=" XIDT " n_iov=%d off[0]=" XOT " len[0]=" XOT " max_size=" XOT " used_size=" XOT "\n",
                segment_id(sw->seg), sw->n_iov, sw->iov[0].offset, sw->iov[0].len, s->total_size, s->used_size);
@@ -801,32 +1025,30 @@ gop_op_status_t seglin_write_func(void *arg, int id)
     //** Find the max extent;
     maxpos = 0;
     for (i=0; i<sw->n_iov; i++) {
+        if (sw->iov[i].len == 0) continue;
         pos = sw->iov[i].offset + sw->iov[i].len - 1;
         if (pos > maxpos) maxpos = pos;
     }
 
+    segment_lock(sw->seg);
+    s->inprogress_count++;  //** Keeps the blocks, and the space just added, until the write is done
     if (maxpos >= s->total_size) { //** Need to grow it first
-        segment_lock(sw->seg);
         new_size = maxpos + s->excess_block_size;
         if (new_size <= maxpos) new_size = maxpos + 1;  //** Has to hold the last byte even with no excess
-        if (s->total_size < new_size) {  //** Check again within the lock
-            log_printf(15, " seg=" XIDT " GROWING  curr_used_size=" XOT " curr_total_size=" XOT " new_size=" XOT " requested maxpos=" XOT "\n",
-                       segment_id(sw->seg), s->used_size, s->total_size, new_size, maxpos);
-            status = _sl_truncate(sw->seg, sw->da, new_size, sw->timeout);
-            if (status.op_status != OP_STATE_SUCCESS) {
-                log_printf(0, "ERROR seg=" XIDT " grow failed. curr_total_size=" XOT " new_size=" XOT "\n", segment_id(sw->seg), s->total_size, new_size);
-            }
-        }
+        log_printf(15, " seg=" XIDT " GROWING  curr_used_size=" XOT " curr_total_size=" XOT " new_size=" XOT " requested maxpos=" XOT "\n",
+                   segment_id(sw->seg), s->used_size, s->total_size, new_size, maxpos);
+        status = _sl_grow(sw->seg, sw->da, new_size, sw->timeout);
 
-        //** A grow can fail and still add the blocks, if only the write of each new block's last byte failed.  So go by
-        //** the size.  If the write still doesn't fit, nothing is written and the used size stays the same.
-        if (maxpos >= s->total_size) {
-            log_printf(0, "ERROR seg=" XIDT " the write doesn't fit so it fails. curr_total_size=" XOT " requested maxpos=" XOT "\n", segment_id(sw->seg), s->total_size, maxpos);
+        //** If the write doesn't fit, nothing is written and the used size stays the same.
+        if (status.op_status != OP_STATE_SUCCESS) {
+            log_printf(0, "ERROR seg=" XIDT " the grow failed so the write fails. curr_total_size=" XOT " new_size=" XOT " requested maxpos=" XOT "\n",
+                       segment_id(sw->seg), s->total_size, new_size, maxpos);
+            _sl_inprogress_done(sw->seg);
             segment_unlock(sw->seg);
             return(gop_failure_status);
         }
-        segment_unlock(sw->seg);
     }
+    segment_unlock(sw->seg);
 
     //** Now do the actual write
     log_printf(15, "seglin_write_func: Before exec\n");
@@ -843,9 +1065,10 @@ gop_op_status_t seglin_write_func(void *arg, int id)
     if (err == OP_STATE_SUCCESS) {
         status = gop_success_status;
     } else {
-        status = gop_failure_status;
-        s->write_errors++;
+        status = gop_failure_status;  //** seglin_write_op() already counted the error
     }
+
+    _sl_inprogress_done(sw->seg);
 
     segment_unlock(sw->seg);
 
@@ -985,14 +1208,19 @@ int sli_read_data(seglin_inspect_t *op, int *block_status, seglin_slot_t **b_lis
     int i, j;
     ex_off_t off, bend, len, start, good, bad;
 
+    if (op->bufsize <= 0) {  //** Can't read anything with it
+        log_printf(0, "ERROR: Invalid buffer size! sid=" XIDT " bufsize=" XOT "\n", segment_id(op->seg), op->bufsize);
+        info_printf(op->fd, 1, XIDT ": ERROR: Invalid buffer size: " XOT "\n", segment_id(op->seg), op->bufsize);
+        return(1);
+    }
+
     tbx_type_malloc(buffer, char, op->bufsize);
     tbx_tbuf_single(&tbuf, op->bufsize, buffer);
 
     good = bad = 0;
     for (i=0; i<op->n; i++) {
         b = b_list[i];
-        off = b->seg_offset;
-        for (off = b->seg_offset; off < b->seg_end; off += op->bufsize) {
+        for (off = b->seg_offset; off <= b->seg_end; off += op->bufsize) {
             bend = off + op->bufsize;
             len = (bend > b->seg_end) ? b->seg_end - off + 1: op->bufsize;
             start = b->cap_offset + off - b->seg_offset;
@@ -1013,28 +1241,178 @@ int sli_read_data(seglin_inspect_t *op, int *block_status, seglin_slot_t **b_lis
 }
 
 //***********************************************************************
-// seglin_inspect_func - Does the inspect operation
+// sli_placement_check - Checks each block's RID against the query and sets bad[] for the ones it doesn't allow.  They're
+//    checked 1 at a time since a grow reuses RIDs, so a query wanting unique RIDs doesn't apply to the blocks as a group.
+//    Returns the number of bad blocks.
+//***********************************************************************
+
+int sli_placement_check(seglin_inspect_t *op, segment_block_inspect_t *block, int *block_status, int *bad)
+{
+    seglin_priv_t *s = (seglin_priv_t *)op->seg->priv;
+    int i, n_bad;
+
+    n_bad = 0;
+    for (i=0; i<op->n; i++) {
+        bad[i] = segment_placement_check(s->rs, op->da, block + i, block_status + i, 1, 0, op->args->query, op->args, op->timeout);
+        if (bad[i]) n_bad++;
+    }
+
+    return(n_bad);
+}
+
+//***********************************************************************
+// A group of blocks being moved together
+//***********************************************************************
+
+typedef struct {
+    seglin_inspect_t *op;
+    segment_block_inspect_t *block;  //** The segment's lists.  Each group only touches its own blocks
+    int *block_status;
+    int *index;                      //** Which blocks are in the group
+    int n;
+    tbx_stack_t *db_cleanup;         //** The data blocks that were replaced
+} sli_move_t;
+
+//***********************************************************************
+// sli_move_func - Moves a group of blocks
+//***********************************************************************
+
+gop_op_status_t sli_move_func(void *arg, int id)
+{
+    sli_move_t *m = (sli_move_t *)arg;
+    seglin_priv_t *s = (seglin_priv_t *)m->op->seg->priv;
+    segment_block_inspect_t *group;
+    int *status;
+    int i;
+
+    tbx_type_malloc_clear(group, segment_block_inspect_t, m->n);
+    tbx_type_malloc_clear(status, int, m->n);
+    for (i=0; i<m->n; i++) {
+        group[i] = m->block[m->index[i]];
+        status[i] = m->block_status[m->index[i]];
+    }
+
+    segment_placement_fix(s->rs, m->op->da, group, status, m->n, m->op->args, m->op->timeout, &(m->db_cleanup));
+
+    for (i=0; i<m->n; i++) {
+        m->block[m->index[i]] = group[i];
+        m->block_status[m->index[i]] = status[i];
+    }
+    tbx_free(status);
+    tbx_free(group);
+
+    return(gop_success_status);
+}
+
+//***********************************************************************
+// sli_placement_fix - Moves the bad blocks.  Like a grow they're done in groups of n_rid_default, and a query wanting
+//    unique RIDs applies to each group.  The groups run in parallel, with about SL_MAX_MOVES blocks at a time.
+//    Blocks that are just being moved to rebalance space are skipped if their RID has lost enough when their group is
+//    made.  The target is an estimate, so it's fine if the moves already running go past it.  They're also fine where
+//    they are if there's nowhere to put them.
+//    Returns the number of bad blocks that couldn't be moved, not counting the ones being rebalanced.
+//***********************************************************************
+
+int sli_placement_fix(seglin_inspect_t *op, segment_block_inspect_t *block, int *block_status, int *bad)
+{
+    seglin_priv_t *s = (seglin_priv_t *)op->seg->priv;
+    gop_op_generic_t *gop;
+    gop_opque_t *q;
+    lio_data_block_t *db;
+    sli_move_t *move, *m;
+    int *index;
+    int i, n_max, n_moves, n_running, max_running, n_left;
+
+    n_max = (s->n_rid_default < op->n) ? s->n_rid_default : op->n;
+    max_running = (n_max < SL_MAX_MOVES) ? SL_MAX_MOVES / n_max : 1;
+    tbx_type_malloc_clear(move, sli_move_t, op->n);  //** At most 1 group for each block
+    tbx_type_malloc_clear(index, int, op->n);
+
+    q = gop_opque_new();
+    opque_start_execution(q);
+    n_moves = 0;
+    n_running = 0;
+    m = move;
+    m->index = index;
+    for (i=0; i<op->n; i++) {
+        if (bad[i] && (block_status[i] == SL_PLACEMENT_REBALANCE)) {  //** See if it still has to lose some
+            block_status[i] = 0;
+            bad[i] = segment_placement_check(s->rs, op->da, block + i, block_status + i, 1, 0, op->args->query, op->args, op->timeout);
+        }
+        if (bad[i]) m->index[m->n++] = i;
+
+        if ((m->n == n_max) || ((i == op->n-1) && (m->n > 0))) {  //** The group is full or it's the last one
+            if (n_running == max_running) {
+                gop = opque_waitany(q);
+                gop_free(gop, OP_DESTROY);
+                n_running--;
+            }
+            m->op = op;
+            m->block = block;
+            m->block_status = block_status;
+            gop_opque_add(q, gop_tp_op_new(s->tpc, NULL, sli_move_func, (void *)m, NULL, 1));
+            n_running++;
+            n_moves++;
+            if (i < op->n-1) {
+                move[n_moves].index = m->index + m->n;
+                m = move + n_moves;
+            }
+        }
+    }
+    while ((gop = opque_waitany(q)) != NULL) gop_free(gop, OP_DESTROY);
+    gop_opque_free(q, OP_DESTROY);
+
+    //** Keep the replaced data blocks until the segment is destroyed.  Their caps are still needed
+    for (i=0; i<n_moves; i++) {
+        if (move[i].db_cleanup == NULL) continue;
+        if (s->db_cleanup == NULL) s->db_cleanup = tbx_stack_new();
+        while ((db = tbx_stack_pop(move[i].db_cleanup)) != NULL) tbx_stack_push(s->db_cleanup, db);
+        tbx_stack_free(move[i].db_cleanup, 0);
+    }
+
+    n_left = 0;
+    for (i=0; i<op->n; i++) {
+        if (bad[i] == 0) continue;
+        if (block_status[i] == SL_PLACEMENT_REBALANCE) block_status[i] = 0;
+        if (block_status[i] != 0) n_left++;
+    }
+
+    tbx_free(index);
+    tbx_free(move);
+
+    return(n_left);
+}
+
+//***********************************************************************
+// seglin_inspect_func - Does the inspect operation.  Earlier write errors make a quick one fail.  The others read all
+//    the data, so if they find nothing wrong they clear the error counts and return INSPECT_RESULT_FULL_CHECK.
 //***********************************************************************
 
 gop_op_status_t seglin_inspect_func(void *arg, int id)
 {
     seglin_inspect_t *op = (seglin_inspect_t *)arg;
     seglin_priv_t *s = (seglin_priv_t *)op->seg->priv;
-    int n, i, err, err1, err2;
+    int n, i, err, err1, err2, n_layout, full;
+    ex_off_t pos, gap_lo, gap_hi;
     gop_op_status_t status;
-    int *block_status;
+    int *block_status, *bad;
     seglin_slot_t **b_list;
     segment_block_inspect_t *block;
     seglin_slot_t *b;
-    rs_query_t *query;
+    rs_query_t *query = NULL;
     tbx_isl_iter_t it;
     lio_inspect_args_t args;
     lio_ex3_inspect_command_t cmd = INSPECT_COMMAND_BITS & op->mode;
+
+    //** A repair replaces blocks and the checks use their caps, so nothing else can be using or changing them
+    segment_lock(op->seg);
+    _sl_wait_for_inprogress(op->seg);
 
     n = tbx_isl_count(s->isl);
     op->n = n;
 
     block_status = NULL;
+    bad = NULL;
     b_list = NULL;
     block = NULL;
 
@@ -1042,14 +1420,31 @@ gop_op_status_t seglin_inspect_func(void *arg, int id)
     info_printf(op->fd, 1, XIDT ": linear segment information: n_blocks=%d n_rid_default=%d  crypt_enabled=%d  stripe_size=" XOT "  write_errors=%d used_size=" XOT "  total_size=" XOT "  max_block_size=" XOT "\n",
         segment_id(op->seg), op->n, s->n_rid_default, s->crypt_enabled, s->stripe_size, s->write_errors, s->used_size, s->total_size, s->max_block_size);
 
+    //** See if any blocks are missing or overlap
+    n_layout = 0;
+    for (pos=0; _sl_next_gap(s, pos, s->total_size-1, &gap_lo, &gap_hi); pos = gap_hi + 1) {
+        info_printf(op->fd, 1, XIDT ": ERROR: No block has range=(" XOT ", " XOT ")\n", segment_id(op->seg), gap_lo, gap_hi);
+        n_layout++;
+    }
+    pos = 0;  //** The end of the blocks so far.  They're sorted by where they start
+    it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)NULL, (tbx_sl_key_t *)NULL);
+    while ((b = (seglin_slot_t *)tbx_isl_next(&it)) != NULL) {
+        if (b->seg_offset < pos) {
+            info_printf(op->fd, 1, XIDT ": ERROR: More than 1 block has range=(" XOT ", " XOT ")\n", segment_id(op->seg), b->seg_offset, ((b->seg_end < pos) ? b->seg_end : pos-1));
+            n_layout++;
+        }
+        if (b->seg_end >= pos) pos = b->seg_end + 1;
+    }
+
     //** If nothing to check kick out
     if (n == 0) {
-        err = 0;
+        err = n_layout;
         goto finished;
     }
 
     //** Make our working space
     tbx_type_malloc_clear(block_status, int, n);
+    tbx_type_malloc_clear(bad, int, n);
     tbx_type_malloc_clear(b_list, seglin_slot_t *, n);
     tbx_type_malloc_clear(block, segment_block_inspect_t, n);
 
@@ -1076,7 +1471,7 @@ gop_op_status_t seglin_inspect_func(void *arg, int id)
     err1 = sli_block_check(op, block_status, b_list);
 
     //** Also check the data placement is good
-    err2 = segment_placement_check(s->rs, op->da, block, block_status, n, 0, op->args->query, op->args, op->timeout);
+    err2 = sli_placement_check(op, block, block_status, bad);
 
     //** Print a summary of the status
     for (i=0; i<n; i++) {
@@ -1088,7 +1483,7 @@ gop_op_status_t seglin_inspect_func(void *arg, int id)
     //**  Check if we need to move some allocations
     if (err2) {
         if ((cmd == INSPECT_QUICK_REPAIR) || (cmd == INSPECT_SCAN_REPAIR) || (cmd == INSPECT_FULL_REPAIR)) {
-              err2 = segment_placement_fix(s->rs, op->da, block, block_status, n, op->args, op->timeout, &(s->db_cleanup));
+              err2 = sli_placement_fix(op, block, block_status, bad);
               for (i=0; i<n; i++) {
                     if (b_list[i]->data != block[i].data) {
                         info_printf(op->fd, 2, XIDT ":    dev=%i moved to rcap=%s\n", segment_id(op->seg), i, (char *)ds_get_cap(s->ds, block[i].data->cap, DS_CAP_READ));
@@ -1098,8 +1493,15 @@ gop_op_status_t seglin_inspect_func(void *arg, int id)
         }
     }
 
+    //** Use the moved blocks from here on
+    for (i=0; i<n; i++) {
+        b_list[i]->data = block[i].data;
+        b_list[i]->cap_offset = block[i].cap_offset;
+        b_list[i]->len = block[i].block_len;
+    }
+
     //** See if we kick out
-    err = err1+err2;
+    err = err1+err2+n_layout;
     if ((cmd == INSPECT_QUICK_CHECK) || (cmd == INSPECT_QUICK_REPAIR)) {
         goto finished;
     }
@@ -1108,25 +1510,31 @@ gop_op_status_t seglin_inspect_func(void *arg, int id)
     err += sli_read_data(op, block_status, b_list);
 
 finished:
+    full = ((cmd == INSPECT_QUICK_CHECK) || (cmd == INSPECT_QUICK_REPAIR)) ? 0 : 1;
+    if ((err == 0) && (full)) {
+        if ((s->write_errors > 0) || (s->hard_errors > 0)) {
+            info_printf(op->fd, 1, XIDT ": All the blocks are good so clearing write_errors=%d hard_errors=%d\n", segment_id(op->seg), s->write_errors, s->hard_errors);
+        }
+        s->write_errors = 0;
+        s->hard_errors = 0;
+    }
+
     if ((err == 0) && (s->write_errors == 0)) {
         status = gop_success_status;
+        if (full) status.error_code |= INSPECT_RESULT_FULL_CHECK;
         info_printf(op->fd, 1, XIDT ": status: SUCCESS\n", segment_id(op->seg));
     } else {
         status = gop_failure_status;
         info_printf(op->fd, 1, XIDT ": status: FAILURE\n", segment_id(op->seg));
     }
 
-    //** Copy the updated block back
-    for (i=0; i<n; i++) {
-        b_list[i]->data = block[i].data;
-        b_list[i]->cap_offset = block[i].cap_offset;
-        b_list[i]->len = block[i].block_len;
-    }
-
     if (b_list) tbx_free(b_list);
     if (block) tbx_free(block);
     if (block_status) tbx_free(block_status);
-    rs_query_destroy(s->rs, query);
+    if (bad) tbx_free(bad);
+    if (query != NULL) rs_query_destroy(s->rs, query);
+
+    segment_unlock(op->seg);
 
     return(status);
 }
@@ -1200,7 +1608,24 @@ gop_op_generic_t *seglin_flush(lio_segment_t *seg, data_attr_t *da, ex_off_t lo,
 }
 
 //***********************************************************************
-// segline_clone_func - Clone data from the segment
+// _sl_copy_crypt_keys - Gives the destination the source's encryption keys
+//***********************************************************************
+
+static void _sl_copy_crypt_keys(seglin_priv_t *ss, seglin_priv_t *sd)
+{
+    if (!sd->cinfo.crypt_key) {
+        tbx_type_malloc_clear(sd->cinfo.crypt_key, char, SEGMENT_CRYPT_KEY_LEN);
+    }
+    memcpy(sd->cinfo.crypt_key, ss->cinfo.crypt_key, SEGMENT_CRYPT_KEY_LEN);
+    if (!sd->cinfo.crypt_nonce) {
+        tbx_type_malloc_clear(sd->cinfo.crypt_nonce, char, SEGMENT_CRYPT_NONCE_LEN);
+    }
+    memcpy(sd->cinfo.crypt_nonce, ss->cinfo.crypt_nonce, SEGMENT_CRYPT_NONCE_LEN);
+}
+
+//***********************************************************************
+// seglin_clone_func - Clone data from the segment.  The blocks are copied as they are, so an encrypted clone
+//    has to have the source's keys.
 //***********************************************************************
 
 gop_op_status_t seglin_clone_func(void *arg, int id)
@@ -1209,113 +1634,92 @@ gop_op_status_t seglin_clone_func(void *arg, int id)
     seglin_priv_t *ss = (seglin_priv_t *)slc->sseg->priv;
     seglin_priv_t *sd = (seglin_priv_t *)slc->dseg->priv;
     tbx_isl_iter_t it;
-    seglin_slot_t *bd, *bs;
-    int n_blocks, dir, i;
-    lio_rs_request_t *req_list;
-    data_cap_set_t **cap_list;
+    seglin_slot_t *bd, *bs, *src;
     seglin_slot_t **block;
+    int n_blocks, dir, i, err;
+    ex_off_t total_size, used_size;
     gop_opque_t *q;
-    gop_op_generic_t *gop = NULL;
+    gop_op_generic_t *gop;
     gop_op_status_t status;
 
-    //** SEe if we are using an old seg.  If so we need to trunc it first
-    if (slc->trunc == 1) {
-        gop_sync_exec(lio_segment_truncate(slc->dseg, slc->da, 0, slc->timeout));
-    }
-
-    //** Determine the number of intervals
+    //** Get the source's blocks.  They're copied since a grow can still change a slot.  The in progress flag keeps their caps
+    segment_lock(slc->sseg);
+    ss->inprogress_count++;
+    total_size = ss->total_size;
+    used_size = ss->used_size;
     n_blocks = tbx_isl_count(ss->isl);
-
-    //** and make the space to store things
-    tbx_type_malloc_clear(req_list, lio_rs_request_t, n_blocks);
-    tbx_type_malloc_clear(cap_list, data_cap_set_t *, n_blocks);
-    tbx_type_malloc_clear(block, seglin_slot_t *, 2*n_blocks);
-
-    //** Allocate the space
+    tbx_type_malloc_clear(src, seglin_slot_t, n_blocks + 1);
+    tbx_type_malloc_clear(block, seglin_slot_t *, n_blocks + 1);
     it = tbx_isl_iter_search(ss->isl, (tbx_sl_key_t *)NULL, (tbx_sl_key_t *)NULL);
-    i = 0;
-    while ((bs = (seglin_slot_t *)tbx_isl_next(&it)) != NULL) {
+    for (i=0; i<n_blocks; i++) {
+        bs = (seglin_slot_t *)tbx_isl_next(&it);
+        src[i] = *bs;
         tbx_type_malloc_clear(bd, seglin_slot_t, 1);
-        bd->data = data_block_create(sd->ds);
-        bd->cap_offset = 0;
         bd->seg_offset = bs->seg_offset;
-        bd->len = bs->len;
-        bd->data->size = bs->len;
-        bd->data->max_size = bs->len;
         bd->seg_end = bs->seg_end;
-
+        bd->len = bs->len;
         block[i] = bd;
-        block[i+n_blocks] = bs;
-        req_list[i].rid_index = i%sd->n_rid_default;
-        req_list[i].size = bd->len;
-        cap_list[i] = bd->data->cap;
-        i++;
     }
+    segment_unlock(slc->sseg);
 
-    //** Generate the query
-    if (n_blocks > 0) {
-        i = (sd->n_rid_default > n_blocks) ? n_blocks : sd->n_rid_default;
-        gop = rs_data_request(sd->rs, slc->da, sd->rsq, cap_list, req_list, n_blocks, NULL, 0, i, 0, slc->timeout);
+    //** Make the destination's blocks.  If it's an old segment it's emptied first
+    segment_lock(slc->dseg);
+    if (slc->trunc == 1) {
+        _sl_truncate(slc->dseg, slc->da, 0, slc->timeout);
+        if (sd->crypt_enabled) _sl_copy_crypt_keys(ss, sd);  //** Emptying it made new ones
     }
-
-    //** Wait for block creation to complete
-    gop_waitall(gop);
-    if (!gop_completed_successfully(gop)) {  //** Error so clean up and return
+    err = _sl_make_blocks(slc->dseg, slc->da, block, n_blocks, slc->timeout);
+    if (err != OP_STATE_SUCCESS) {
         log_printf(0, " ERROR: failed creating blocks! sid=" XIDT "\n", segment_id(slc->dseg));
-        for (i=0; i<n_blocks; i++) {
-            data_block_destroy(block[i]->data);
-            tbx_free(block[i]);
-            if (req_list[i].rid_key) tbx_free(req_list[i].rid_key);
-        }
-
-        //** And cleanup
-        tbx_free(block);
-        tbx_free(req_list);
-        tbx_free(cap_list);
-        gop_free(gop, OP_DESTROY);
-        return(gop_failure_status);
+        segment_unlock(slc->dseg);
+        status = gop_failure_status;
+        goto finished;
     }
+    sd->total_size = total_size;
+    sd->inprogress_count++;
 
-    gop_free(gop, OP_DESTROY);
-
-    //** Add them to the segment  and generate the copy list
+    //** Generate the copy list
     q = gop_opque_new();
     dir = ((slc->mode & DS_PULL) > 0) ? DS_PULL : DS_PUSH;
-
     for (i=0; i<n_blocks; i++) {
         bd = block[i];
-        bs = block[i+n_blocks];
-        tbx_atomic_inc(bd->data->ref_count);
-        tbx_isl_insert(sd->isl, (tbx_sl_key_t *)&(bd->seg_offset), (tbx_sl_key_t *)&(bd->seg_end), (tbx_sl_data_t *)bd);
+        bs = &(src[i]);
         data_block_auto_warm(bd->data);  //** Add it to be auto-warmed
-        bd->data->rid_key = req_list[i].rid_key;
-
         gop = ds_copy(bd->data->ds, slc->da, dir, NS_TYPE_SOCK, "",
                       ds_get_cap(bs->data->ds, bs->data->cap, DS_CAP_READ), bs->cap_offset,
                       ds_get_cap(bd->data->ds, bd->data->cap, DS_CAP_WRITE), bd->cap_offset,
                       bs->len, slc->timeout);
         gop_opque_add(q, gop);
     }
+    segment_unlock(slc->dseg);
 
     //** Wait for the copying to finish
-    opque_waitall(q);
-    status = (gop_opque_tasks_failed(q) == 0) ? gop_success_status : gop_failure_status;
-
-    tbx_free(block);
-    tbx_free(req_list);
-    tbx_free(cap_list);
-
+    status = gop_success_status;
+    if (n_blocks > 0) {
+        opque_waitall(q);
+        if (gop_opque_tasks_failed(q) != 0) status = gop_failure_status;
+    }
     gop_opque_free(q, OP_DESTROY);
 
-    sd->total_size = ss->total_size;
-    sd->used_size = ss->used_size;
+    segment_lock(slc->dseg);
+    if (used_size > sd->used_size) sd->used_size = used_size;
+    _sl_inprogress_done(slc->dseg);
+    segment_unlock(slc->dseg);
+
+finished:
+    segment_lock(slc->sseg);
+    _sl_inprogress_done(slc->sseg);
+    segment_unlock(slc->sseg);
+
+    tbx_free(block);
+    tbx_free(src);
 
     return(status);
 }
 
 
 //***********************************************************************
-// segline_clone - Clones a segment
+// seglin_clone - Clones a segment
 //***********************************************************************
 
 gop_op_generic_t *seglin_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_t **clone_seg, int mode, void *attr, int timeout)
@@ -1326,6 +1730,11 @@ gop_op_generic_t *seglin_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_
     gop_op_generic_t *gop;
     seglin_clone_t *slc;
     int use_existing = (*clone_seg != NULL) ? 1 : 0;
+
+    if (*clone_seg == seg) {  //** Emptying the clone would drop the data
+        log_printf(0, "ERROR: Can't clone a segment onto itself! sid=" XIDT "\n", segment_id(seg));
+        return(gop_dummy(gop_failure_status));
+    }
 
     //** Make the base segment
     if (use_existing == 0) *clone_seg = segment_linear_create(seg->ess);
@@ -1357,15 +1766,8 @@ gop_op_generic_t *seglin_clone(lio_segment_t *seg, data_attr_t *da, lio_segment_
         sd->cinfo.stripe_size = ss->cinfo.stripe_size;
         sd->cinfo.crypt_chunk_scale = ss->cinfo.crypt_chunk_scale;
         if (mode != CLONE_STRUCTURE) {
-            if (!sd->cinfo.crypt_key) {
-                tbx_type_malloc_clear(sd->cinfo.crypt_key, char, SEGMENT_CRYPT_KEY_LEN);
-            }
-            memcpy(sd->cinfo.crypt_key, ss->cinfo.crypt_key, SEGMENT_CRYPT_KEY_LEN);
-            if (!sd->cinfo.crypt_nonce) {
-                tbx_type_malloc_clear(sd->cinfo.crypt_nonce, char, SEGMENT_CRYPT_NONCE_LEN);
-            }
-            memcpy(sd->cinfo.crypt_nonce, ss->cinfo.crypt_nonce, SEGMENT_CRYPT_NONCE_LEN);
-        } else if (use_existing == 0) {
+            _sl_copy_crypt_keys(ss, sd);  //** With an existing clone they're copied again after it's emptied
+        } else if ((use_existing == 0) || (!sd->cinfo.crypt_key) || (!sd->cinfo.crypt_nonce)) {
             crypt_regenkeys(&(sd->cinfo));
         }
     }
@@ -1433,54 +1835,55 @@ gop_op_generic_t *seglin_tool(lio_segment_t *seg, data_attr_t *da, ex_id_t sid, 
 int seglin_serialize_text(lio_segment_t *seg, lio_exnode_exchange_t *exp)
 {
     seglin_priv_t *s = (seglin_priv_t *)seg->priv;
-    int bufsize=10*1024;
-    char segbuf[bufsize];
+    char *segbuf = NULL;
     char *ext, *etext;
-    int sused;
+    int sused, bufsize;
     seglin_slot_t *b;
     lio_exnode_exchange_t *cap_exp;
     tbx_isl_iter_t it;
 
-    segbuf[0] = 0;
     cap_exp = lio_exnode_exchange_create(EX_TEXT);
 
-    sused = 0;
+    sused = bufsize = 0;  //** The buffer is allocated and grown as it's filled
+
+    //** Hold the lock so a truncate or inspect can't change the blocks or the keys
+    segment_lock(seg);
 
     //** Store the segment header
-    tbx_append_printf(segbuf, &sused, bufsize, "[segment-" XIDT "]\n", seg->header.id);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "[segment-" XIDT "]\n", seg->header.id);
     if ((seg->header.name != NULL) && (strcmp(seg->header.name, "") != 0)) {
         etext = tbx_stk_escape_text("=", '\\', seg->header.name);
-        tbx_append_printf(segbuf, &sused, bufsize, "name=%s\n", etext);
+        tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "name=%s\n", etext);
         tbx_free(etext);
     }
-    tbx_append_printf(segbuf, &sused, bufsize, "type=%s\n", SEGMENT_TYPE_LINEAR);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "type=%s\n", SEGMENT_TYPE_LINEAR);
 
     //** default resource query
     if (s->rsq != NULL) {
         ext = rs_query_print(s->rs, s->rsq);
         etext = tbx_stk_escape_text("=", '\\', ext);
-        tbx_append_printf(segbuf, &sused, bufsize, "query_default=%s\n", etext);
+        tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "query_default=%s\n", etext);
         tbx_free(etext);
         tbx_free(ext);
     }
-    tbx_append_printf(segbuf, &sused, bufsize, "n_rid_default=%d\n", s->n_rid_default);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "n_rid_default=%d\n", s->n_rid_default);
 
     //** Basic size info
-    tbx_append_printf(segbuf, &sused, bufsize, "max_block_size=" XOT "\n", s->max_block_size);
-    tbx_append_printf(segbuf, &sused, bufsize, "excess_block_size=" XOT "\n", s->excess_block_size);
-    tbx_append_printf(segbuf, &sused, bufsize, "max_size=" XOT "\n", s->total_size);
-    tbx_append_printf(segbuf, &sused, bufsize, "used_size=" XOT "\n", s->used_size);
-    tbx_append_printf(segbuf, &sused, bufsize, "stripe_size=" XOT "\n", s->stripe_size);
-    tbx_append_printf(segbuf, &sused, bufsize, "write_errors=%d\n", s->write_errors);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "max_block_size=" XOT "\n", s->max_block_size);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "excess_block_size=" XOT "\n", s->excess_block_size);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "max_size=" XOT "\n", s->total_size);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "used_size=" XOT "\n", s->used_size);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "stripe_size=" XOT "\n", s->stripe_size);
+    tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "write_errors=%d\n", s->write_errors);
 
     //** Add the encryption stuff if enabled
     if (s->crypt_enabled > 0) {
-        tbx_append_printf(segbuf, &sused, bufsize, "crypt_enabled=%d\n", s->crypt_enabled);
+        tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "crypt_enabled=%d\n", s->crypt_enabled);
         if (s->total_size > 0) {   //** Only dump the keys if the file has data
             etext = crypt_bin2etext(s->cinfo.crypt_key, SEGMENT_CRYPT_KEY_LEN);
-            tbx_append_printf(segbuf, &sused, bufsize, "crypt_key=%s\n", etext); tbx_free(etext);
+            tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "crypt_key=%s\n", etext); tbx_free(etext);
             etext = crypt_bin2etext(s->cinfo.crypt_nonce, SEGMENT_CRYPT_NONCE_LEN);
-            tbx_append_printf(segbuf, &sused, bufsize, "crypt_nonce=%s\n", etext); tbx_free(etext);
+            tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "crypt_nonce=%s\n", etext); tbx_free(etext);
         }
     }
 
@@ -1491,15 +1894,16 @@ int seglin_serialize_text(lio_segment_t *seg, lio_exnode_exchange_t *exp)
         data_block_serialize(b->data, cap_exp);
 
         //** Add the segment block
-        tbx_append_printf(segbuf, &sused, bufsize, "block=" XIDT ":" XOT ":" XOT ":" XOT ":" XOT "\n",
+        tbx_alloc_append_printf(&segbuf, &sused, &bufsize, "block=" XIDT ":" XOT ":" XOT ":" XOT ":" XOT "\n",
                       b->data->id, b->seg_offset, b->cap_offset, b->seg_end, b->len);
     }
-
+    segment_unlock(seg);
 
     //** Merge everything together and return it
     exnode_exchange_append(exp, cap_exp);
     lio_exnode_exchange_destroy(cap_exp);
     exnode_exchange_append_text(exp, segbuf);
+    tbx_free(segbuf);
 
     return(0);
 }
@@ -1548,6 +1952,27 @@ int seglin_signature(lio_segment_t *seg, char *buffer, int *used, int bufsize)
 }
 
 //***********************************************************************
+// _sl_next_off/_sl_next_id - Parse the next ':' separated field from a block line.  Returns 0 on success
+//    and 1 if the field is missing or bad.  The tokenizer returns "" when it's out of fields.
+//***********************************************************************
+
+static int _sl_next_off(char *str, char **bstate, ex_off_t *val)
+{
+    int fin;
+    char *t = tbx_stk_escape_string_token(str, ":", '\\', 0, bstate, &fin);
+    if ((t == NULL) || (t[0] == '\0')) return(1);
+    return((sscanf(t, XOT, val) == 1) ? 0 : 1);
+}
+
+static int _sl_next_id(char *str, char **bstate, ex_id_t *val)
+{
+    int fin;
+    char *t = tbx_stk_escape_string_token(str, ":", '\\', 0, bstate, &fin);
+    if ((t == NULL) || (t[0] == '\0')) return(1);
+    return((sscanf(t, XIDT, val) == 1) ? 0 : 1);
+}
+
+//***********************************************************************
 // seglin_deserialize_text -Read the text based segment
 //***********************************************************************
 
@@ -1557,12 +1982,13 @@ int seglin_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
     int bufsize=1024;
     char seggrp[bufsize];
     char *text, *etext, *token, *bstate, *key, *value;
-    int fin, fail;
+    int fail, bad;
+    ex_id_t bid;
     seglin_slot_t *b;
     tbx_inip_file_t *fd;
     tbx_inip_group_t *g;
     tbx_inip_element_t *ele;
-
+    tbx_isl_iter_t it;
 
     fail = 0;
 
@@ -1581,7 +2007,9 @@ int seglin_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
     //** Get the segment header info
     seg->header.id = id;
     seg->header.type = SEGMENT_TYPE_LINEAR;
-    seg->header.name = tbx_inip_get_string(fd, seggrp, "name", "");
+    etext = tbx_inip_get_string(fd, seggrp, "name", "");
+    seg->header.name = tbx_stk_unescape_text('\\', etext);
+    tbx_free(etext);
 
     //** default resource query
     etext = tbx_inip_get_string(fd, seggrp, "query_default", "");
@@ -1596,11 +2024,21 @@ int seglin_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
     s->excess_block_size = tbx_inip_get_integer(fd, seggrp, "excess_block_size", s->max_block_size/4);
     s->total_size = tbx_inip_get_integer(fd, seggrp, "max_size", 0);
     s->used_size = tbx_inip_get_integer(fd, seggrp, "used_size", 0);
+    if (s->total_size < 0) s->total_size = 0;
     s->write_errors = tbx_inip_get_integer(fd, seggrp, "write_errors", 0);
 
     //** Fetch the encrtption if used
     s->crypt_enabled = tbx_inip_get_integer(fd, seggrp, "crypt_enabled", 0);
     s->stripe_size = tbx_inip_get_integer(fd, seggrp, "stripe_size", ((s->crypt_enabled > 0) ? 64*1024 : 1));
+
+    //** Sanity check the geometry.  These are used as divisors and sizes everywhere.
+    if ((s->n_rid_default <= 0) || (s->stripe_size <= 0) || (s->max_block_size <= 0)) {
+        log_printf(0, "ERROR: Invalid linear geometry! sid=" XIDT " n_rid_default=%d stripe_size=" XOT " max_block_size=" XOT "\n",
+            segment_id(seg), s->n_rid_default, s->stripe_size, s->max_block_size);
+        s->crypt_enabled = 0;  //** No keys were loaded
+        return(1);
+    }
+
     if (s->crypt_enabled) {
         if (crypt_loadkeys(&(s->cinfo), fd, seggrp, ((s->total_size > 0) ? 0 : 1), s->stripe_size, s->stripe_size) != 0) {
             log_printf(0, "ERROR: Missing cyrpt key or nonce and size > 0! sid=" XIDT "\n", segment_id(seg));
@@ -1624,17 +2062,25 @@ int seglin_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
             //** Parse the segment line
             value = tbx_inip_ele_get_value(ele);
             token = tbx_stk_strdup(value);
-            sscanf(tbx_stk_escape_string_token(token, ":", '\\', 0, &bstate, &fin), XIDT, &id);
-            sscanf(tbx_stk_escape_string_token(NULL, ":", '\\', 0, &bstate, &fin), XOT, &(b->seg_offset));
-            sscanf(tbx_stk_escape_string_token(NULL, ":", '\\', 0, &bstate, &fin), XOT, &(b->cap_offset));
-            sscanf(tbx_stk_escape_string_token(NULL, ":", '\\', 0, &bstate, &fin), XOT, &(b->seg_end));
-            sscanf(tbx_stk_escape_string_token(NULL, ":", '\\', 0, &bstate, &fin), XOT, &(b->len));
+            bad = _sl_next_id(token, &bstate, &bid);
+            bad |= _sl_next_off(NULL, &bstate, &(b->seg_offset));
+            bad |= _sl_next_off(NULL, &bstate, &(b->cap_offset));
+            bad |= _sl_next_off(NULL, &bstate, &(b->seg_end));
+            bad |= _sl_next_off(NULL, &bstate, &(b->len));
+            if ((bad == 0) && ((b->seg_offset < 0) || (b->cap_offset < 0) || (b->len <= 0) || (b->seg_end - b->seg_offset != b->len - 1))) bad = 1;
             tbx_free(token);
+            if (bad) {  //** Don't add a garbled block.  Just flag the failure.
+                log_printf(0, "ERROR: Bad block! sid=" XIDT " block=%s\n", segment_id(seg), value);
+                tbx_free(b);
+                fail = 1;
+                ele = tbx_inip_ele_next(ele);
+                continue;
+            }
 
             //** Find the cooresponding cap
-            b->data = data_block_deserialize(seg->ess, id, exp);
+            b->data = data_block_deserialize(seg->ess, bid, exp);
             if (b->data == NULL) {
-                log_printf(0, "Missing data block!  block id=" XIDT " seg=" XIDT "\n", id, segment_id(seg));
+                log_printf(0, "Missing data block!  block id=" XIDT " seg=" XIDT "\n", bid, segment_id(seg));
                 tbx_free(b);
                 fail = 1;
             } else {
@@ -1647,6 +2093,19 @@ int seglin_deserialize_text(lio_segment_t *seg, ex_id_t id, lio_exnode_exchange_
 
         ele = tbx_inip_ele_next(ele);
     }
+
+    //** The size has to cover all the blocks.  Otherwise a grow would add new ones on top of them
+    it = tbx_isl_iter_search(s->isl, (tbx_sl_key_t *)NULL, (tbx_sl_key_t *)NULL);
+    while ((b = (seglin_slot_t *)tbx_isl_next(&it)) != NULL) {
+        if (b->seg_end >= s->total_size) {
+            log_printf(0, "WARN: Block past the segment's size! Increasing it. sid=" XIDT " max_size=" XOT " block end=" XOT "\n", segment_id(seg), s->total_size, b->seg_end);
+            s->total_size = b->seg_end + 1;
+        }
+    }
+
+    //** Sanity check the used size
+    if (s->used_size > s->total_size) s->used_size = s->total_size;
+    if (s->used_size < 0) s->used_size = 0;
 
     return(fail);
 }
@@ -1718,7 +2177,7 @@ void seglin_destroy(tbx_ref_t *ref)
         tbx_stack_free(s->db_cleanup, 0);
     }
 
-    if (s->crypt_enabled) crypt_destroykeys(&(s->cinfo));
+    crypt_destroykeys(&(s->cinfo));  //** A clone can turn encryption off and leave the old keys
     if (s->rsq != NULL) rs_query_destroy(s->rs, s->rsq);
     tbx_free(s);
 
@@ -1741,6 +2200,11 @@ void seglin_destroy(tbx_ref_t *ref)
 gop_op_generic_t *lio_segment_linear_make_gop(lio_segment_t *seg, data_attr_t *da, rs_query_t *rsq, int n_rid, ex_off_t block_size, ex_off_t total_size, int timeout)
 {
     seglin_priv_t *s = (seglin_priv_t *)seg->priv;
+
+    if ((n_rid <= 0) || (block_size <= 0)) {
+        log_printf(0, "ERROR: Invalid linear geometry! sid=" XIDT " n_rid=%d block_size=" XOT "\n", segment_id(seg), n_rid, block_size);
+        return(gop_dummy(gop_failure_status));
+    }
 
     s->n_rid_default = n_rid;
     s->max_block_size = block_size;
