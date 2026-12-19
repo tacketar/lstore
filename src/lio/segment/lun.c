@@ -801,15 +801,83 @@ oops:
 }
 
 //***********************************************************************
+// _slun_row_free - Frees a row that is not in the ISL
+//***********************************************************************
+
+static void _slun_row_free(lio_seglun_priv_t *s, seglun_row_t *b)
+{
+    int i, cnt;
+
+    for (i=0; i<s->n_devices; i++) {
+        if (b->block[i].data != NULL) {
+            cnt = tbx_atomic_get(b->block[i].data->ref_count);
+            if (cnt > 0) tbx_atomic_dec(b->block[i].data->ref_count);
+            data_block_destroy(b->block[i].data);
+        }
+    }
+    tbx_free(b->block);
+    tbx_free(b);
+}
+
+//***********************************************************************
+// _slun_grow_undo - Undoes a failed grow.  The new rows and any allocations they have are removed,
+//    and the last row goes back to its old length if it was extended (ext_row != NULL).
+//    Its allocations stay at their new size, which the next grow can use.
+//   **NOTE: Assumes the segment is locked
+//***********************************************************************
+
+static void _slun_grow_undo(lio_segment_t *seg, data_attr_t *da, tbx_stack_t *new_rows, seglun_row_t *ext_row, ex_off_t ext_old_len, int timeout)
+{
+    lio_seglun_priv_t *s = (lio_seglun_priv_t *)seg->priv;
+    lio_data_block_t *db;
+    seglun_row_t *b;
+    gop_opque_t *q;
+    int i, n;
+
+    q = gop_opque_new();
+    n = 0;
+    tbx_stack_move_to_top(new_rows);
+    while ((b = (seglun_row_t *)tbx_stack_get_current_data(new_rows)) != NULL) {
+        tbx_isl_remove(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
+        for (i=0; i<s->n_devices; i++) {
+            db = b->block[i].data;
+            if (db == NULL) continue;  //** Never allocated
+            gop_opque_add(q, ds_remove(db->ds, da, ds_get_cap(db->ds, db->cap, DS_CAP_MANAGE), timeout));
+            n++;
+        }
+        tbx_stack_move_down(new_rows);
+    }
+
+    if ((n > 0) && (opque_waitall(q) != OP_STATE_SUCCESS)) {  //** They'll expire
+        log_printf(1, "sid=" XIDT " Failed removing some of the %d new allocations\n", segment_id(seg), n);
+    }
+    gop_opque_free(q, OP_DESTROY);
+
+    //** The remove ops use the caps so the rows can only be freed now
+    while ((b = (seglun_row_t *)tbx_stack_pop(new_rows)) != NULL) _slun_row_free(s, b);
+
+    if (ext_row) {
+        b = ext_row;
+        tbx_isl_remove(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
+        b->block_len = ext_old_len;
+        b->row_len = ext_old_len * s->n_devices;
+        b->seg_end = b->seg_offset + b->row_len - 1;
+        tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
+    }
+}
+
+//***********************************************************************
 // seglun_grow - Expands a linear segment
 //***********************************************************************
 
 gop_op_status_t _seglun_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_size_arg, int timeout)
 {
-    int i, err, cnt;
+    int i, err;
     ex_off_t off, dsize, old_len;
     lio_seglun_priv_t *s = (lio_seglun_priv_t *)seg->priv;
     seglun_row_t *b;
+    seglun_row_t *ext_row;
+    tbx_stack_t *new_rows;
     seglun_block_t *block;
     tbx_isl_iter_t it;
     ex_off_t lo, hi, berr, new_size;
@@ -826,6 +894,8 @@ gop_op_status_t _seglun_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_s
         if (new_size < s->total_size) return(gop_success_status);  //** Already have enough space reserved
     }
 
+    ext_row = NULL;
+    old_len = 0;
     memset(&args, 0, sizeof(args));
     args.query = s->rsq;
 
@@ -887,6 +957,8 @@ gop_op_status_t _seglun_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_s
                     b->block[i].data->max_size = old_len;
                     b->block[i].data->size = old_len;
                 }
+            } else {
+                ext_row = b;   //** Have to undo this if adding a row fails
             }
 
             tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
@@ -902,6 +974,7 @@ gop_op_status_t _seglun_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_s
 
     //** Create the additional caps and commands
     err = 0;
+    new_rows = tbx_stack_new();
     for (off=lo; off<new_size; off = off + s->max_row_size) {
         tbx_type_malloc_clear(b, seglun_row_t, 1);
         tbx_type_malloc_clear(block, seglun_block_t, s->n_devices);
@@ -928,26 +1001,19 @@ gop_op_status_t _seglun_grow(lio_segment_t *seg, data_attr_t *da, ex_off_t new_s
         for (i=0; i < s->n_devices; i++) block_status[i] = 1;
         err = err + slun_row_replace_fix(seg, da, b, block_status, s->n_devices, &args, timeout);
 
-        if (err == 0) {
-            tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
-        } else {  //** Got an error so clean up and kick out
-            for (i=0; i<s->n_devices; i++) {
-                if (block[i].data != NULL) {
-                    cnt = tbx_atomic_get(block[i].data->ref_count);
-                    if ( cnt > 0) tbx_atomic_dec(block[i].data->ref_count);
-                    data_block_destroy(block[i].data);
-                }
-            }
-            tbx_free(block);
-            tbx_free(b);
-            goto oops;
+        tbx_isl_insert(s->isl, (tbx_sl_key_t *)&(b->seg_offset), (tbx_sl_key_t *)&(b->seg_end), (tbx_sl_data_t *)b);
+        tbx_stack_push(new_rows, b);
+        if (err != 0) {  //** Got an error so undo everything and kick out
+            _slun_grow_undo(seg, da, new_rows, ext_row, old_len, timeout);
+            break;
         }
 
         log_printf(15, "sid=" XIDT " off=" XOT " b->row_len=" XOT " err=%d\n", segment_id(seg), b->seg_offset, b->row_len, err);
 
     }
 
-oops:
+    tbx_stack_free(new_rows, 0);
+
     now = apr_time_now() - now;
     s->grow_time += now;
     s->grow_count++;
@@ -3039,25 +3105,6 @@ static int _slun_next_id(char *str, char **bstate, ex_id_t *val)
     char *t = tbx_stk_escape_string_token(str, ":", '\\', 0, bstate, &fin);
     if ((t == NULL) || (t[0] == '\0')) return(1);
     return((sscanf(t, XIDT, val) == 1) ? 0 : 1);
-}
-
-//***********************************************************************
-// _slun_row_free - Frees a row that was never added to the ISL
-//***********************************************************************
-
-static void _slun_row_free(lio_seglun_priv_t *s, seglun_row_t *b)
-{
-    int i, cnt;
-
-    for (i=0; i<s->n_devices; i++) {
-        if (b->block[i].data != NULL) {
-            cnt = tbx_atomic_get(b->block[i].data->ref_count);
-            if (cnt > 0) tbx_atomic_dec(b->block[i].data->ref_count);
-            data_block_destroy(b->block[i].data);
-        }
-    }
-    tbx_free(b->block);
-    tbx_free(b);
 }
 
 //***********************************************************************
