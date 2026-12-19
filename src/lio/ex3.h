@@ -66,7 +66,7 @@ typedef struct {
 
 struct lio_segment_rw_hints_t {     //** Structure for contaiing hints to the various segment drivers
     int lun_max_blacklist;  //** Max number of devs to blacklist per stripe for performance
-    int number_blacklisted;
+    int number_blacklisted; //** Set by the LUN to the max number of devs it skipped in a stripe because they were blacklisted
     int direct_io;          //** Use direct I/O for the operation bypassing going through the cache 1st
     int log_write_update;   //** 0=Normal log write adding a new transaction, 1=Don't add a new transaction just update the exsiting ones
     segment_hints_t shints;  //** Segment hints table
