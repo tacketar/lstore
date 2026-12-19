@@ -471,7 +471,9 @@ kick_out:
 //                the FD is null. On success ts set to the time of the object
 //                returned.  If the object doesn't exist the time is set to 0.
 //                On entry if ts=0 the object will always be loaded.  Otherwise
-//                it will be loaded if the object is newer.
+//                it will be loaded if the object has changed.  A local file
+//                changed in the last second is loaded again on the next call
+//                since it could still be changing.
 //***********************************************************************
 
 tbx_inip_file_t *lio_fetch_config(gop_mq_context_t *mqc, lio_creds_t *creds, const char *config_name, char **obj_name, time_t *ts)
@@ -512,7 +514,9 @@ tbx_inip_file_t *lio_fetch_config(gop_mq_context_t *mqc, lio_creds_t *creds, con
         *ts = 0;
     } else if (*ts != st.st_mtime) {  //** File changed so reload it
         *ts = st.st_mtime;
+        if (st.st_mtime >= time(NULL)-1) *ts = st.st_mtime - 1;  //** It could change again and have the same time
         ifd = tbx_inip_file_read(local, 1);
+        if (ifd == NULL) *ts = 0;  //** Couldn't read it so try again next time
     }
 
     return(ifd);

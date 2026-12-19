@@ -313,6 +313,10 @@ struct lio_cp_file_t {
     ex_off_t bufsize;
     int enable_local;
     lio_copy_hint_t cp_hints;
+    int n_create;             //** If 1 an LStore destination the copy makes gets this attribute
+    int create_size;
+    const char *create_attr;
+    char create_val[64];
 };
 
 struct lio_cp_path_t {

@@ -866,6 +866,10 @@ typedef struct {
     lio_fd_t **fd;
     int max_wait;
     int mode;
+    const char **attr_extra;  //** Attributes to add if the file's created
+    const char **val_extra;
+    int *v_size_extra;
+    int n_extra;
 } lio_fd_op_t;
 
 //*************************************************************************
@@ -1756,7 +1760,7 @@ look_again:  //** Someone else made it while we were.  See below
             } else {
                 dtype = OS_OBJECT_FILE_FLAG;
             }
-            status = gop_sync_exec_status(lio_create_inode_gop(lc, op->creds, op->path, dtype|exec_flag, NULL, op->id, &ino, NULL, NULL, NULL, 0));
+            status = gop_sync_exec_status(lio_create_inode_gop(lc, op->creds, op->path, dtype|exec_flag, NULL, op->id, &ino, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
             if ((status.op_status != OP_STATE_SUCCESS) && (status.error_code == EEXIST) && ((op->mode & LIO_EXCL_MODE) == 0) && (create_tries < max_tries)) {
                 //** Someone else made it after we looked.  Without O_EXCL we open theirs, like open().  Only one of us
                 //** gets to make it, so otherwise everyone else racing to open it would fail.
@@ -2087,6 +2091,16 @@ no_realpath:  //** Kick out since we can't map the file.  err has the errno
 
 gop_op_generic_t *lio_open_gop(lio_config_t *lc, lio_creds_t *creds, char *path, int mode, char *id, lio_fd_t **fd, int max_wait)
 {
+    return(lio_open_attrs_gop(lc, creds, path, mode, id, fd, max_wait, NULL, NULL, NULL, 0));
+}
+
+//*************************************************************************
+// lio_open_attrs_gop - Same as lio_open_gop() but if the file's created it's made with the extra attributes.
+//    They aren't used if it already exists.  The arrays have to be kept until the gop completes.
+//*************************************************************************
+
+gop_op_generic_t *lio_open_attrs_gop(lio_config_t *lc, lio_creds_t *creds, char *path, int mode, char *id, lio_fd_t **fd, int max_wait, const char **attr_extra, const char **val_extra, int *v_size_extra, int n_extra)
+{
     lio_fd_op_t *op;
 
     tbx_type_malloc_clear(op, lio_fd_op_t, 1);
@@ -2098,6 +2112,10 @@ gop_op_generic_t *lio_open_gop(lio_config_t *lc, lio_creds_t *creds, char *path,
     op->path = tbx_stk_strdup(path);
     op->fd = fd;
     op->max_wait = max_wait;
+    op->attr_extra = attr_extra;
+    op->val_extra = val_extra;
+    op->v_size_extra = v_size_extra;
+    op->n_extra = n_extra;
 
     return(gop_tp_op_new(lc->tpc_unlimited, NULL, lio_myopen_fn, (void *)op, tbx_free, 1));
 }
@@ -4050,11 +4068,12 @@ static lio_fd_t *_cp_lio_dest_open(lio_cp_file_t *cp, int *already_exists, int *
 {
     lio_path_tuple_t *dest = &(cp->dest_tuple);
     lio_fd_t *fd = NULL;
+    const char *val[1] = { cp->create_val };
 
     *created = 0;
     *same = 0;
     if (*already_exists == 0) {
-        gop_sync_exec(lio_open_gop(dest->lc, dest->creds, dest->path, lio_fopen_flags("wx"), NULL, &fd, 60));
+        gop_sync_exec(lio_open_attrs_gop(dest->lc, dest->creds, dest->path, lio_fopen_flags("wx"), NULL, &fd, 60, &(cp->create_attr), val, &(cp->create_size), cp->n_create));
         if (fd) {
             *created = 1;
             return(fd);
@@ -4065,7 +4084,7 @@ static lio_fd_t *_cp_lio_dest_open(lio_cp_file_t *cp, int *already_exists, int *
 
     *same = _cp_same_dest(cp);
     if (*same) return(NULL);
-    gop_sync_exec(lio_open_gop(dest->lc, dest->creds, dest->path, lio_fopen_flags("w"), NULL, &fd, 60));
+    gop_sync_exec(lio_open_attrs_gop(dest->lc, dest->creds, dest->path, lio_fopen_flags("w"), NULL, &fd, 60, &(cp->create_attr), val, &(cp->create_size), cp->n_create));
     return(fd);
 }
 

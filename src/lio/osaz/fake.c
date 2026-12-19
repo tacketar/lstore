@@ -70,7 +70,6 @@ void osaz_fake_ug_hint_set(lio_os_authz_t *osa, lio_creds_t *c, lio_os_authz_loc
 
 int osaz_fake_ug_hint_get(lio_os_authz_t *osa, lio_creds_t *c, lio_os_authz_local_t *ug)
 {
-    ug->hint_counter = 0;
     ug->hint = NULL;
     return(0);
 }

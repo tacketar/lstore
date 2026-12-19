@@ -272,6 +272,7 @@ struct lio_fs_t {
     int n_merge;
     int enable_security_attr_checks;
     int _inode_key_size;
+    int acl_key_start;   //** Index in stat_keys of the attributes the OSAZ added
     int enable_fifo;
     int enable_socket;
     int readdir_prefetch_size;
@@ -359,7 +360,7 @@ oops:
 
     //** If we made it here then no hint exists so we have to make it
     //** we're using the all the groups the user is a member of
-    if (getpwuid_r(uid, &pwd, buf, blen, &result) != 0) {
+    if ((getpwuid_r(uid, &pwd, buf, blen, &result) != 0) || (result == NULL)) {
         goto oops;  //** Buffer was to small or the UID wasn't found so do the fallback
     }
     ug->n_gid = OS_AUTHZ_MAX_GID;
@@ -1201,16 +1202,108 @@ int lio_fs_readdir(lio_fs_dir_iter_t *dit, char **dentry, struct stat *stat, cha
 
 
 //*************************************************************************
-// fs_modify_perms - Helper to modify the uid/gid/mode if supported by the OSAZ
+// _fs_in_group - Returns 1 if the user's in the group.  The ug may just have the primary GID so this checks all of them
+//*************************************************************************
+
+static int _fs_in_group(lio_os_authz_local_t *ug, gid_t gid)
+{
+    struct passwd pwd, *result;
+    char buf[32*1024];
+    gid_t *list;
+    int i, n, max, found;
+
+    if (ug->gid[0] == gid) return(1);
+    for (i=0; (i<ug->n_gid) && (i<OS_AUTHZ_MAX_GID); i++) {
+        if (ug->gid[i] == gid) return(1);
+    }
+
+    if ((getpwuid_r(ug->uid, &pwd, buf, sizeof(buf), &result) != 0) || (result == NULL)) return(0);
+
+    found = 0;
+    for (max=256; max<=64*1024; max=4*max) {
+        n = max;
+        tbx_type_malloc(list, gid_t, max);
+        if (getgrouplist(result->pw_name, result->pw_gid, list, &n) >= 0) {
+            for (i=0; i<n; i++) {
+                if (list[i] == gid) found = 1;
+            }
+            max = 64*1024;  //** Got them all so kick out
+        }
+        tbx_free(list);
+    }
+
+    return(found);
+}
+
+//*************************************************************************
+// _fs_chmod_check - Checks if the caller can change the mode the way Linux does.  It has to be the owner or root.
+//    Anyone else can only clear the setuid and setgid bits, since the kernel does that for whoever writes to the file.
+//    The setgid bit is dropped if the owner isn't in the file's group.  Returns 0 if it's allowed or -errno
+//*************************************************************************
+
+static int _fs_chmod_check(lio_os_authz_local_t *ug, uid_t owner, gid_t group, mode_t old, mode_t *mode)
+{
+    mode_t sbits = S_ISUID|S_ISGID;
+
+    if (ug->uid == 0) return(0);
+
+    if (ug->uid != owner) {
+        if ((*mode != old) && ((*mode & ~old) == 0) && ((*mode | sbits) == (old | sbits))) return(0);
+        return(-EPERM);
+    }
+
+    if ((*mode & S_ISGID) && (!_fs_in_group(ug, group))) *mode &= ~S_ISGID;
+    return(0);
+}
+
+//*************************************************************************
+// _fs_chown_check - Checks if the caller can change the owner and group the way Linux does.  Only root can change the
+//    owner.  The owner can change the group to one it's in.  Returns 0 if it's allowed or -errno
+//*************************************************************************
+
+static int _fs_chown_check(lio_os_authz_local_t *ug, uid_t owner, gid_t group, uid_t new_owner, gid_t new_group)
+{
+    if (ug->uid == 0) return(0);
+    if ((ug->uid != owner) || (new_owner != owner)) return(-EPERM);
+    if ((new_group != group) && (!_fs_in_group(ug, new_group))) return(-EPERM);
+    return(0);
+}
+
+//*************************************************************************
+// _fs_perms_attr_denied - Returns 1 if it's the attribute with the owner and mode and the caller isn't root.  Changing
+//    it directly would get around what chmod and chown allow.  It applies to every path since the object could be moved
+//    to where it's used.
+//*************************************************************************
+
+static int _fs_perms_attr_denied(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *name)
+{
+    lio_os_authz_local_t dug, *ug_used;
+    char *attr;
+    int denied;
+
+    attr = osaz_perms_attr(fs->osaz, NULL);
+    if ((attr == NULL) || (strcmp(attr, name) != 0)) return(0);
+
+    ug_used = _fs_get_ug(fs, ug, &dug);
+    denied = (ug_used->uid != 0) ? 1 : 0;
+    _fs_release_ug(fs, ug_used, &dug);
+    return(denied);
+}
+
+//*************************************************************************
+// fs_modify_perms - Helper to modify the uid/gid/mode if supported by the OSAZ.  Either the mode or the uid and gid are
+//    given.  Returns 0 on success, 1 if it's not supported for the object, and -errno otherwise
 //*************************************************************************
 
 int fs_modify_perms(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, uid_t *uid, gid_t *gid, mode_t *mode)
 {
-    uid_t _uid;
-    gid_t _gid;
+    lio_os_authz_local_t dug, *ug_used;
+    char rpath[OS_PATH_MAX];
+    uid_t _uid, new_uid;
+    gid_t _gid, new_gid;
     uid_t _u_keep = -1;   //** These are special values passed the chown which mean no change
     gid_t _g_keep = -1;
-    mode_t _mode;
+    mode_t _mode, new_mode;
     int err, ftype, n;
     int v_size[2];
     char *val[2];
@@ -1219,35 +1312,63 @@ int fs_modify_perms(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, u
     char perms[64];
     int no_cache_stat_if_file = 0;  //NOTE: Setting this to 0 can lead to stale MD when using os_timecache
 
-    attr = osaz_perms_attr(fs->osaz, fname);
-    if (attr == NULL) return(1);  //** Not supported
+    if (osaz_perms_attr(fs->osaz, NULL) == NULL) return(1);  //** Not supported
+
+    //** chown isn't supposed to follow a symlink and a symlink doesn't have an owner of its own
+    if ((mode == NULL) && (lio_fs_exists(fs, fname) & OS_OBJECT_SYMLINK_FLAG)) return(1);
+
+    if (lio_fs_realpath(fs, fname, rpath) != 0) return(-ENOENT);
+    attr = osaz_perms_attr(fs->osaz, rpath);
+    if (attr == NULL) return(1);  //** Not supported for this path
 
     keys[0] = attr;
     keys[1] = "os.type";
     val[0] = val[1] = NULL;
     v_size[0] = v_size[1] = -fs->lc->max_attr;
 
-    err = lio_get_multiple_attrs(fs->lc, fs->lc->creds, (char *)fname, fs->id, keys, (void **)&val, v_size, 2, no_cache_stat_if_file);
+    err = lio_get_multiple_attrs(fs->lc, fs->lc->creds, rpath, fs->id, keys, (void **)&val, v_size, 2, no_cache_stat_if_file);
     ftype = 0;
-    if (v_size[1] > 0) {
-        sscanf(val[1], "%d", &ftype);
+    if (val[1]) {
+        if (v_size[1] > 0) sscanf(val[1], "%d", &ftype);
         tbx_free(val[1]);
+    }
+    if ((err != OP_STATE_SUCCESS) || (ftype == 0)) {  //** We don't know who the owner is
+        if (val[0]) tbx_free(val[0]);
+        return(-EREMOTEIO);
     }
 
     _mode = ftype_lio2posix(ftype);  //** Initialize the file type bits in the mode
     _uid = _gid = 0;
-    if (osaz_perms_decode(fs->osaz, fname, ftype, val[0], v_size[0], &_uid, &_gid, &_mode) == 0) {  //** Returns 0 on success and -1 if it doesn't exists
-        //** Override what's in the attr based on what's supplied
-        if ((uid) && (*uid != _u_keep)) _uid = *uid;
-        if ((gid) && (*gid != _g_keep)) _gid = *gid;
-        if (mode) _mode = *mode;
-    }
-
+    osaz_perms_decode(fs->osaz, rpath, ftype, val[0], v_size[0], &_uid, &_gid, &_mode);
     if (val[0]) tbx_free(val[0]);
 
+    //** Make the change if it's allowed
+    ug_used = _fs_get_ug(fs, ug, &dug);
+    new_uid = _uid;
+    new_gid = _gid;
+    new_mode = _mode;
+    if (mode) {
+        new_mode = (_mode & S_IFMT) | (*mode & 07777);
+        err = _fs_chmod_check(ug_used, _uid, _gid, _mode, &new_mode);
+    } else {
+        if ((uid) && (*uid != _u_keep)) new_uid = *uid;
+        if ((gid) && (*gid != _g_keep)) new_gid = *gid;
+        if ((ug_used->uid != 0) && (!fs_osaz_object_access(fs, ug_used, rpath, OS_MODE_WRITE_IMMEDIATE))) {
+            err = -EACCES;
+        } else {
+            err = _fs_chown_check(ug_used, _uid, _gid, new_uid, new_gid);
+        }
+        if (!S_ISDIR(_mode)) {  //** Linux clears these even for root
+            new_mode &= ~S_ISUID;
+            if (_mode & S_IXGRP) new_mode &= ~S_ISGID;
+        }
+    }
+    _fs_release_ug(fs, ug_used, &dug);
+    if (err != 0) return(err);
+
     //** Store it back
-    n = osaz_perms_encode(fs->osaz, fname, ftype, perms, sizeof(perms), _uid, _gid, _mode);
-    err = lio_setattr(fs->lc, fs->lc->creds, (char *)fname, fs->id, (char *)attr, (void *)perms, n);
+    n = osaz_perms_encode(fs->osaz, rpath, ftype, perms, sizeof(perms), new_uid, new_gid, new_mode);
+    err = lio_setattr(fs->lc, fs->lc->creds, rpath, fs->id, (char *)attr, (void *)perms, n);
     if (err != OP_STATE_SUCCESS) {
         return(-EREMOTEIO);
     }
@@ -1269,6 +1390,7 @@ int lio_fs_object_create(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
     char *a_array[1];
     char val[64];
     int n_extra;
+    lio_os_authz_local_t dug, *ug_used;
     int os_mode = lio_mode2os_flags(mode);
 
     FS_MON_OBJ_CREATE("FS_OBJECT_CREATE: fname=%s mode=%d", fname, mode);
@@ -1302,7 +1424,9 @@ int lio_fs_object_create(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
     a_array[0] = NULL;
     n_extra = 0;
     if (attr) {
-        v_size[0] = osaz_perms_encode(fs->osaz, fname, os_mode, val, v_size[0], ug->uid, ug->gid[0], mode);
+        ug_used = _fs_get_ug(fs, ug, &dug);
+        v_size[0] = osaz_perms_encode(fs->osaz, fname, os_mode, val, sizeof(val), ug_used->uid, ug_used->gid[0], mode);
+        _fs_release_ug(fs, ug_used, &dug);
         v_array[0] = val;
         a_array[0] = (char *)attr;
         n_extra = 1;
@@ -1358,7 +1482,8 @@ int lio_fs_mknod(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, mode
 }
 
 //*************************************************************************
-// lio_fs_chmod - Currently this only changes the exec bit for a FILE
+// lio_fs_chmod - Changes the exec bit for a FILE.  If the OSAZ keeps the mode for the object then all of it's changed,
+//     and only the owner or root can do that.  Either way the caller needs write access.
 //*************************************************************************
 
 int lio_fs_chmod(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, mode_t mode)
@@ -1379,7 +1504,15 @@ int lio_fs_chmod(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, mode
     }
 
     //** See if we support changing the perms
-    fs_modify_perms(fs, ug, fname, NULL, NULL, &mode);
+    err = fs_modify_perms(fs, ug, fname, NULL, NULL, &mode);
+    if (err < 0) {
+        log_printf(5, "Can't change the mode: path=%s err=%d\n", fname, err);
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ERROR=%d", -err);
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_CHMOD].finished);
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_CHMOD].errors);
+        return(err);
+    }
+    err = 0;
 
     exec_mode = ((S_IXUSR|S_IXGRP|S_IXOTH) & mode) ? 1 : 0;
     status = gop_sync_exec_status(os_object_exec_modify(fs->lc->os, fs->lc->creds, (char *)fname, exec_mode));
@@ -1396,9 +1529,9 @@ int lio_fs_chmod(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, mode
 }
 
 //*************************************************************************
-// lio_fs_chown - Changing the owner of a file isn't currently supported
-//     on the client so instead we just throw an error determined by the
-//     config file.
+// lio_fs_chown - Changes the owner and group if the OSAZ keeps them for the
+//     object.  See _fs_chown_check() for who can.  Otherwise, or if it's a
+//     symlink, we just throw an error determined by the config file.
 //*************************************************************************
 
 int lio_fs_chown(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,  uid_t owner, gid_t group)
@@ -1412,6 +1545,8 @@ int lio_fs_chown(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,  uid
     TBX_STATS_INC(fs->stats.op[FS_SLOT_CHOWN].finished);
     if (err == 1) {
         err = -fs->chown_errno;
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_CHOWN].errors);
+    } else if (err != 0) {
         TBX_STATS_INC(fs->stats.op[FS_SLOT_CHOWN].errors);
     }
 
@@ -2031,11 +2166,44 @@ static int _fs_open_denied_errno(lio_fs_t *fs, const char *fname, int create)
     return(EACCES);
 }
 
+//*************************************************************************
+// _fs_open_perms - Gets the owner and mode to store if the open makes the file.  If new_mode is NULL the mode's what
+//    would be reported without it, plus the exec bits if they were asked for.
+//    Returns the number of attributes, which is 0 if they aren't kept for the path.  val should be 64 bytes or more
+//*************************************************************************
+
+static int _fs_open_perms(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *rpath, int lflags, const mode_t *new_mode, const char **attr, char *val, int *v_size)
+{
+    lio_os_authz_local_t dug, *ug_used;
+    uid_t uid;
+    gid_t gid;
+    mode_t mode;
+    int ftype;
+
+    *attr = osaz_perms_attr(fs->osaz, rpath);
+    if (*attr == NULL) return(0);
+
+    ftype = (lflags & LIO_FIFO_MODE) ? OS_OBJECT_FIFO_FLAG : ((lflags & LIO_SOCKET_MODE) ? OS_OBJECT_SOCKET_FLAG : OS_OBJECT_FILE_FLAG);
+    if (lflags & LIO_EXEC_MODE) ftype |= OS_OBJECT_EXEC_FLAG;
+
+    uid = gid = 0;
+    mode = ftype_lio2posix(ftype);
+    osaz_perms_decode(fs->osaz, rpath, ftype, NULL, 0, &uid, &gid, &mode);
+    mode |= S_IRUSR|S_IWUSR;  //** Whoever makes it can use it
+    if (lflags & LIO_EXEC_MODE) mode |= (mode & (S_IRUSR|S_IRGRP|S_IROTH)) >> 2;  //** Whoever can read it can run it
+    if (new_mode) mode = (mode & S_IFMT) | (*new_mode & 07777);
+
+    ug_used = _fs_get_ug(fs, ug, &dug);
+    *v_size = osaz_perms_encode(fs->osaz, rpath, ftype, val, 64, ug_used->uid, ug_used->gid[0], mode);
+    _fs_release_ug(fs, ug_used, &dug);
+    return(1);
+}
+
 //*****************************************************************
 // lio_fs_open - Opens a file for I/O
 //*****************************************************************
 
-lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int lflags)
+static lio_fd_t *_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int lflags, const mode_t *new_mode)
 {
     lio_fd_t *fd;
     fs_open_file_t *fop;
@@ -2044,7 +2212,10 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     char *opening[2], *rpath;
     char target[OS_PATH_MAX], lpath[OS_PATH_MAX];
     gop_op_status_t status;
-    int os_mode, again, err, ftype, oflags, recheck, n_checks, is_there, acls_enforced, submitted, links;
+    int os_mode, again, err, ftype, oflags, recheck, n_checks, is_there, separate_create, submitted, links, n_extra;
+    const char *attr_extra[1], *val_extra[1];
+    int v_size_extra[1];
+    char perms[64];
     const int max_checks = 10;  //** For when what we're opening keeps being made and removed while we check it
     const int max_links = 40;   //** Broken links followed before it's ELOOP, like Linux
 
@@ -2065,7 +2236,8 @@ lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname,
     n_checks = 0;
     submitted = 0;
     is_there = 0;  //** With O_CREAT we start by assuming it's being made.  That's the usual case and saves a lookup
-    acls_enforced = ((fs->fs_checks_acls != 0) && (fs->osaz_allows_all == 0)) ? 1 : 0;  //** Otherwise every check passes
+    //** If the checks matter, or the owner's stored for new files, we need to know if the open's going to make it.
+    separate_create = (((fs->fs_checks_acls != 0) && (fs->osaz_allows_all == 0)) || (osaz_perms_attr(fs->osaz, NULL) != NULL)) ? 1 : 0;
     name = fname;  //** What's checked and opened.  If it's a broken link this switches to what it points to.  See below
     links = 0;
 
@@ -2073,7 +2245,8 @@ check_again:
     //** Make sure we can access it.  O_CREAT without O_EXCL on a file that's there just opens it, like open(), so
     //** then it's the file's own access that's checked.  Otherwise it's the create access for its directory.  The open
     //** is told which it is, so if someone else makes or removes it in between, the open fails instead of doing the
-    //** other, and we check again.  oflags has what the open is given.  If every check passes none of that's needed.
+    //** other, and we check again.  oflags has what the open is given.  If every check passes, and the owner isn't stored,
+    //** none of that's needed.
     //** A broken link is like open(), where O_CREAT makes what it points to and it's ENOENT otherwise.  The open does that
     //** itself.  But with O_EXCL added the open fails on the link, and it's what it points to that needs checking.  So
     //** when a check or the open fails, and it's because it's a broken link, we switch to what it points to.  That's
@@ -2098,7 +2271,7 @@ check_again:
             err = _fs_open_denied_errno(fs, name, 1);
             goto denied;
         }
-        if (((lflags & LIO_EXCL_MODE) == 0) && (acls_enforced)) oflags |= LIO_EXCL_MODE;  //** Don't open one someone else made
+        if (((lflags & LIO_EXCL_MODE) == 0) && (separate_create)) oflags |= LIO_EXCL_MODE;  //** Don't open one someone else made
     } else {
         if (!fs_osaz_object_access(fs, ug, name, os_mode)) {
             if (lio_fs_exists(fs, name) & OS_OBJECT_BROKEN_LINK_FLAG) goto follow_link;  //** The link's own access doesn't matter
@@ -2111,7 +2284,7 @@ check_again:
             log_printf(0, "Invalid access: path=%s\n", name);
             goto denied;
         }
-        if ((lflags & LIO_CREATE_MODE) && (acls_enforced)) oflags &= ~LIO_CREATE_MODE;  //** Don't make one if someone removes it
+        if ((lflags & LIO_CREATE_MODE) && (separate_create)) oflags &= ~LIO_CREATE_MODE;  //** Don't make one if someone removes it
     }
 
     //** Ok we can access the file if we made it here
@@ -2124,7 +2297,12 @@ check_again:
         rpath = fs_open_start(fs, name, opening);  //** This keeps it from being moved until it's added to the open files
         if (rpath == NULL) break;
 
-        status = gop_sync_exec_status(lio_open_gop(fs->lc, fs->lc->creds, rpath, oflags, fs->id, &fd, fs->internal_locks_max_wait));
+        n_extra = 0;
+        if (oflags & LIO_CREATE_MODE) {  //** Store who owns it if that's kept
+            n_extra = _fs_open_perms(fs, ug, rpath, oflags, new_mode, &attr_extra[0], perms, &v_size_extra[0]);
+            val_extra[0] = perms;
+        }
+        status = gop_sync_exec_status(lio_open_attrs_gop(fs->lc, fs->lc->creds, rpath, oflags, fs->id, &fd, fs->internal_locks_max_wait, attr_extra, val_extra, v_size_extra, n_extra));
         log_printf(2, "fname=%s name=%s rpath=%s fd=%p\n", fname, name, rpath, fd);
         if (fd == NULL) {
             again = fs_open_changed(fs, name, rpath);
@@ -2245,6 +2423,27 @@ denied:  //** Failed an access check.  err has the errno
     FS_MON_OBJ_DESTROY_MESSAGE_ERROR("denied errno=%d", err);
     errno = err;
     return(NULL);
+}
+
+//*************************************************************************
+
+lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int lflags)
+{
+    return(_fs_open(fs, ug, fname, lflags, NULL));
+}
+
+//*************************************************************************
+// lio_fs_open_mode - Same as lio_fs_open() but with the mode for a file it makes, like open().  It's used as is, so
+//    the caller applies its umask.  If the OSAZ doesn't keep the mode for the path only the exec bit matters.
+//*************************************************************************
+
+lio_fd_t *lio_fs_open_mode(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int lflags, mode_t mode)
+{
+    if (lflags & LIO_CREATE_MODE) {
+        lflags &= ~LIO_EXEC_MODE;
+        if (mode & (S_IXUSR|S_IXGRP|S_IXOTH)) lflags |= LIO_EXEC_MODE;
+    }
+    return(_fs_open(fs, ug, fname, lflags, &mode));
 }
 
 //*****************************************************************
@@ -3315,6 +3514,34 @@ int lio_fs_copy_lio2lio(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *src_
 }
 
 //*****************************************************************
+// _fs_copy_perms - Sets the owner and mode to store if the copy makes the destination, if they're kept for it.
+//    It's owned by the caller and has the source's rwx bits.
+//*****************************************************************
+
+static void _fs_copy_perms(lio_fs_t *fs, lio_os_authz_local_t *ug, lio_cp_file_t *cp)
+{
+    char rpath[OS_PATH_MAX];
+    const char *dest;
+    struct stat sbuf;
+    mode_t mode;
+    int err;
+
+    if (osaz_perms_attr(fs->osaz, NULL) == NULL) return;  //** Not used so skip the lookups
+
+    dest = (lio_realpath(fs->lc, fs->lc->creds, cp->dest_tuple.path, rpath) == 0) ? rpath : cp->dest_tuple.path;
+    if (osaz_perms_attr(fs->osaz, dest) == NULL) return;
+
+    memset(&sbuf, 0, sizeof(sbuf));
+    if (cp->src_tuple.is_lio) {
+        err = lio_fs_stat(fs, ug, cp->src_tuple.path, &sbuf, NULL, 0, 0);
+    } else {
+        err = stat(cp->src_tuple.path, &sbuf);
+    }
+    mode = sbuf.st_mode & 0777;
+    cp->n_create = _fs_open_perms(fs, ug, dest, LIO_FILE_MODE, (err == 0) ? &mode : NULL, &(cp->create_attr), cp->create_val, &(cp->create_size));
+}
+
+//*****************************************************************
 // lio_fs_copy_gop - Copy file operation
 //*****************************************************************
 
@@ -3352,6 +3579,7 @@ gop_op_generic_t *lio_fs_copy_gop(lio_fs_t *fs, lio_os_authz_local_t *ug, int sr
     cp->enable_local = enable_local2local;
     cp->cp_hints = cp_hints;
     cp->rw_hints = rw_hints;
+    if (dest_is_lio) _fs_copy_perms(fs, ug, cp);
     gop = gop_tp_op_new(fs->lc->tpc_unlimited, NULL, lio_file_copy_op, (void *)cp, tbx_free, 1);  //** The op doesn't free it
 
     return(gop);
@@ -3638,11 +3866,12 @@ int lio_fs_listxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
 
     if (size == 0) {
         log_printf(15, "SIZE bpos=%d buf=%s\n", bpos, buf);
-    } else if ((int)size > bpos) {
+    } else if (size >= (size_t)bpos) {
         log_printf(15, "FULL bpos=%d buf=%s\n", bpos, buf);
         memcpy(list, buf, bpos);
     } else {
         log_printf(15, "ERANGE bpos=%d buf=%s\n", bpos, buf);
+        bpos = -ERANGE;
     }
     tbx_free(buf);
     TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_LISTXATTR].finished);
@@ -3654,21 +3883,21 @@ int lio_fs_listxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
 }
 
 //*****************************************************************
-// lio_fs_set_tape_attr - Disburse the tape attribute
+// lio_fs_set_tape_attr - Disburse the tape attribute.  Returns 0 on success and -errno otherwise
 //*****************************************************************
 
-void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const char *mytape_val, int tape_size)
+int lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const char *mytape_val, int tape_size)
 {
     char *val[_tape_key_size], *tape_val, *bstate, *tmp;
     int v_size[_tape_key_size];
-    int n, i, fin, ex_key, err, ftype, nkeys;;
+    int n, i, fin, ex_key, err, ftype, nkeys, left;
     lio_exnode_exchange_t *exp;
     lio_exnode_t *ex, *cex;
 
     //** Make sure we can access it
     if (!fs_osaz_object_access(fs, ug, fname, OS_MODE_WRITE_IMMEDIATE)) {
         log_printf(5, "Can't access! fname=%s\n", fname);
-        return;
+        return(-EACCES);
     }
 
     tbx_type_malloc(tape_val, char, tape_size+1);
@@ -3681,7 +3910,8 @@ void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
     ftype = lio_fs_exists(fs, fname);
     if (ftype <= 0) {
         log_printf(15, "Failed retrieving inode info!  path=%s\n", fname);
-        return;
+        tbx_free(tape_val);
+        return(-ENOENT);
     }
 
     nkeys = (ftype & OS_OBJECT_SYMLINK_FLAG) ? 1 : _tape_key_size;
@@ -3692,7 +3922,7 @@ void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
         log_printf(0, "ERROR parsing tape attribute! Missing n_keys! fname=%s\n", fname);
         log_printf(0, "Tape attribute follows:\n%s\n", mytape_val);
         tbx_free(tape_val);
-        return;
+        return(-EINVAL);
     }
 
     n = -1;
@@ -3702,7 +3932,7 @@ void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
         log_printf(0, "ERROR parsing n_keys size fname=%s\n", fname);
         log_printf(0, "Tape attribute follows:\n%s\n", mytape_val);
         tbx_free(tape_val);
-        return;
+        return(-EINVAL);
     }
 
     log_printf(15, "nkeys=%d fname=%s ftype=%d\n", nkeys, fname, ftype);
@@ -3716,19 +3946,29 @@ void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
     for (i=0; i<nkeys; i++) {
         tmp = tbx_stk_string_token(NULL, "=\n", &bstate, &fin);
         if (strcmp(tmp, _tape_keys[i]) == 0) {
-            sscanf(tbx_stk_string_token(NULL, "=\n", &bstate, &fin), "%d", &(v_size[i]));
-            if (v_size[i] < 0) {
+            if ((sscanf(tbx_stk_string_token(NULL, "=\n", &bstate, &fin), "%d", &(v_size[i])) != 1) || (v_size[i] < 0)) {
                 log_printf(0, "ERROR parsing key=%s size=%d fname=%s\n", tmp, v_size[i], fname);
                 log_printf(0, "Tape attribute follows:\n%s\n", mytape_val);
                 tbx_free(tape_val);
-                return;
+                return(-EINVAL);
             }
         } else {
             log_printf(0, "ERROR Missing key=%s\n", _tape_keys[i]);
             log_printf(0, "Tape attribute follows:\n%s\n", mytape_val);
             tbx_free(tape_val);
-            return;
+            return(-EINVAL);
         }
+    }
+
+    //** The sizes come from the user so make sure the values are all there
+    left = tape_val + tape_size - bstate;
+    for (i=0; i<nkeys; i++) {
+        if (v_size[i] > left) {
+            log_printf(0, "ERROR The tape attribute is missing data! key=%s size=%d left=%d fname=%s\n", _tape_keys[i], v_size[i], left, fname);
+            tbx_free(tape_val);
+            return(-EINVAL);
+        }
+        left -= v_size[i];
     }
 
     //** Split out the attributes
@@ -3752,21 +3992,28 @@ void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
         //** same segment being serialized/deserialized.
         //** Deserialize it
         exp = lio_exnode_exchange_text_parse(val[ex_key]);
+        if (exp == NULL) {
+            log_printf(1, "ERROR parsing the exnode text fname=%s\n", fname);
+            err = -EINVAL;
+            goto finished;
+        }
+        val[ex_key] = NULL;  //** It's freed with the exchange
         ex = lio_exnode_create();
+        cex = NULL;
         err = lio_exnode_deserialize(ex, exp, fs->lc->ess_nocache);
         exnode_exchange_free(exp);
-        val[ex_key] = NULL;
-
         if (err != 0) {
             log_printf(1, "ERROR parsing parent exnode fname=%s\n", fname);
+            err = -EINVAL;
+        } else if (gop_sync_exec(lio_exnode_clone_gop(fs->lc->tpc_unlimited, ex, fs->lc->da, &cex, NULL, CLONE_STRUCTURE, fs->lc->timeout)) != OP_STATE_SUCCESS) {
+            log_printf(15, "ERROR cloning parent fname=%s\n", fname);
+            err = -EREMOTEIO;
+        }
+        if (err != 0) {
             lio_exnode_exchange_destroy(exp);
             lio_exnode_destroy(ex);
-        }
-
-        //** Execute the clone operation
-        err = gop_sync_exec(lio_exnode_clone_gop(fs->lc->tpc_unlimited, ex, fs->lc->da, &cex, NULL, CLONE_STRUCTURE, fs->lc->timeout));
-        if (err != OP_STATE_SUCCESS) {
-            log_printf(15, "ERROR cloning parent fname=%s\n", fname);
+            if (cex) lio_exnode_destroy(cex);
+            goto finished;
         }
 
         //** Serialize it for storage
@@ -3783,20 +4030,25 @@ void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
     err = lio_multiple_setattr_op(fs->lc, fs->lc->creds, (char *)fname, fs->id, _tape_keys, (void **)val, v_size, nkeys);
     if (err != OP_STATE_SUCCESS) {
         log_printf(0, "ERROR updating exnode! fname=%s\n", fname);
+        err = -EREMOTEIO;
+    } else {
+        err = 0;
     }
 
+finished:
     //** Clean up
     tbx_free(tape_val);
     for (i=0; i<nkeys; i++) {
         if (val[i] != NULL) tbx_free(val[i]);
     }
 
-    return;
+    return(err);
 }
 
 
 //*****************************************************************
-// lio_fs_get_tape_attr - Retreives the tape attribute
+// lio_fs_get_tape_attr - Retreives the tape attribute.  tape_size is -1 if it can't be.  It only has the
+//    exnode's read caps if that's all the user can get from the exnode itself
 //*****************************************************************
 
 void lio_fs_get_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, char **tape_val, int *tape_size)
@@ -3804,16 +4056,17 @@ void lio_fs_get_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
     char *val[_tape_key_size];
     int v_size[_tape_key_size];
     int n, i, j, used, ftype, nkeys;
+    osaz_attr_filter_t filter;
     int hmax= 1024;
     char *buffer, header[hmax];
 
     *tape_val = NULL;
-    *tape_size = 0;
+    *tape_size = -1;
 
     log_printf(15, "START fname=%s\n", fname);
 
-    //** Make sure we can access it
-    if (!fs_osaz_object_access(fs, ug, fname, OS_MODE_READ_IMMEDIATE)) {
+    //** Make sure we can access it.  The exnode's in it so the same rules apply
+    if (!fs_osaz_attr_access(fs, ug, fname, "system.exnode", OS_MODE_READ_IMMEDIATE, &filter)) {
         log_printf(5, "Can't access. fname=%s\n",fname);
         return;
     }
@@ -3836,6 +4089,8 @@ void lio_fs_get_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
         log_printf(15, "Failed retrieving file info!  path=%s\n", fname);
         return;
     }
+
+    if ((nkeys > 1) && (v_size[1] > 0)) fs_osaz_attr_filter_apply(fs, _tape_keys[1], OS_MODE_READ_IMMEDIATE, &val[1], &v_size[1], filter);
 
     //** Figure out how much space we need
     n = 0;
@@ -3917,7 +4172,52 @@ void lio_fs_get_usr1(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
 
 
 //*****************************************************************
-// lio_fs_getxattr - Gets an extended attribute
+// _fs_get_acl - Gets the object's POSIX or NFSv4 ACL from the OSAZ, along with
+//    any attributes it wants for overriding it.
+//    Returns the ACL's size, which can be bigger than the buffer, or -errno
+//*****************************************************************
+
+static int _fs_get_acl(lio_fs_t *fs, const char *fname, char *buf, size_t size, int get_nfs4)
+{
+    char *val[fs->_inode_key_size];   //** The OSAZ expects its attributes in the same slots as a stat
+    char *use_instead;
+    int v_size[fs->_inode_key_size];
+    int i, n, start, ftype, err;
+
+    ftype = lio_fs_exists(fs, (char *)fname);
+    if (ftype <= 0) {
+        log_printf(15, "Failed retrieving inode info!  path=%s\n", fname);
+        return(-ENODATA);
+    }
+
+    use_instead = NULL;
+    start = fs->acl_key_start;
+    n = fs->_inode_key_size - start;
+    if (n == 0) return(osaz_get_acl(fs->osaz, fs->lc->creds, NULL, NULL, fname, ftype, buf, size, NULL, NULL, NULL, get_nfs4, &use_instead));
+
+    for (i=0; i<fs->_inode_key_size; i++) {
+        val[i] = NULL;
+        v_size[i] = -fs->lc->max_attr;
+    }
+
+    err = lio_get_multiple_attrs(fs->lc, fs->lc->creds, fname, fs->id, fs->stat_keys + start, (void **)(val + start), v_size + start, n, 0);
+    if (err == OP_STATE_SUCCESS) {
+        err = osaz_get_acl(fs->osaz, fs->lc->creds, val, v_size, fname, ftype, buf, size, NULL, NULL, NULL, get_nfs4, &use_instead);
+    } else {  //** Don't use the rule's ACL since there could be an override
+        log_printf(1, "ERROR: Failed getting the ACL attributes! fname=%s\n", fname);
+        err = -EREMOTEIO;
+    }
+
+    for (i=start; i<fs->_inode_key_size; i++) {
+        if (val[i]) tbx_free(val[i]);
+    }
+
+    return(err);
+}
+
+//*****************************************************************
+// lio_fs_getxattr - Gets an extended attribute.  Returns its size, or -errno.  If size is 0 nothing's copied.
+//   Otherwise it's -ERANGE if the buffer's too small, like getxattr().
 //   NOTE: We don't want to record most of the security ACL checks since they are always NULL
 //*****************************************************************
 
@@ -3929,8 +4229,8 @@ int lio_fs_getxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
     lio_file_handle_t *fh;
     char *val[2];
     char *attrs[2];
-    char *use_instead, *rname;
-    int v_size[2], err, ftype, na, vs;
+    char *rname;
+    int v_size[2], err, get_nfs4, na, vs;
     ex_id_t ino;
     gop_op_status_t status;
     int n_readers, n_writers;
@@ -3940,37 +4240,29 @@ int lio_fs_getxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].submitted);
 
-    use_instead = NULL;
-
     if (fs->enable_osaz_acl_mappings) {
+        get_nfs4 = -1;
         if (strcmp("system.posix_acl_access", name) == 0) {
-            ftype = lio_fs_exists(fs, (char *)fname);
-            if (ftype <= 0) {
-                log_printf(15, "Failed retrieving inode info!  path=%s\n", fname);
-                TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
-                FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ENODATA");
-                return(-ENODATA);
-            }
-            err = osaz_get_acl(fs->osaz, fs->lc->creds, NULL, NULL, fname, ftype, buf, size, NULL, NULL, NULL, 0, &use_instead);
-            if (use_instead) goto use_alternate;
+            get_nfs4 = 0;
+        } else if ((fs->enable_nfs4) && (strcmp("system.nfs4_acl", name) == 0)) {  //** If NFS4 isn't enabled it's a normal attr
+            get_nfs4 = 1;
+        }
+
+        if (get_nfs4 != -1) {
+            err = _fs_get_acl(fs, fname, buf, size, get_nfs4);
+            if ((size > 0) && (err > 0) && ((size_t)err > size)) err = -ERANGE;
             TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
-            FS_MON_OBJ_DESTROY();
-            return(err);
-        } else if (fs->enable_nfs4) {   //** We have NFS4 enabled otherwise return the value from the attr
-            if (strcmp("system.nfs4_acl", name) == 0) {  //** So return the value from the OSAZ
-                ftype = lio_fs_exists(fs, (char *)fname);
-                if (ftype <= 0) {
-                    log_printf(15, "Failed retrieving inode info!  path=%s\n", fname);
-                    TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
-                    FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ENODATA");
-                    return(-ENODATA);
-                }
-                err = osaz_get_acl(fs->osaz, fs->lc->creds, NULL, NULL, fname, ftype, buf, size, NULL, NULL, NULL, 1, &use_instead);
-                if (use_instead) goto use_alternate;
-                TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
+            if (err == -EREMOTEIO) {
+                TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].errors);
+                FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EREMOTEIO");
+            } else if (err == -ERANGE) {
+                FS_MON_OBJ_DESTROY_MESSAGE("ERANGE");
+            } else if (err < 0) {
+                FS_MON_OBJ_DESTROY_MESSAGE("ENODATA");
+            } else {
                 FS_MON_OBJ_DESTROY();
-                return(err);
             }
+            return(err);
         }
     }
 
@@ -3995,24 +4287,22 @@ int lio_fs_getxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
         lio_fs_get_usr1(fs, ug, name, buf, &vs);
         FS_MON_OBJ_DESTROY();
         TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
-        return(vs);
+        return(((size > 0) && ((size_t)vs > size)) ? -ERANGE : vs);
     }
 
-use_alternate:
     na = 1;
-    v_size[0] = (size == 0) ? -fs->lc->max_attr : -(int)size;
-    attrs[0] = (use_instead) ? use_instead : (char *)name;
+    v_size[0] = -fs->lc->max_attr;  //** Get all of it.  A smaller limit would cut it short without telling us
+    attrs[0] = (char *)name;
     val[0] = NULL;
     if ((fs->enable_tape == 1) && (strcmp(name, LIO_FS_TAPE_ATTR) == 0)) {  //** Want the tape backup attr
         //** Make sure we can access it
-        if (fs_osaz_attr_access(fs, ug, fname, name, OS_MODE_READ_IMMEDIATE, &filter)) {
+        if (!fs_osaz_attr_access(fs, ug, fname, "system.exnode", OS_MODE_READ_IMMEDIATE, &filter)) {  //** It has the exnode in it
             FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
             TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].errors);
             TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
             return(-EACCES);
         }
         lio_fs_get_tape_attr(fs, ug, fname, &val[0], &v_size[0]);
-        fs_osaz_attr_filter_apply(fs, name, LIO_READ_MODE, &val[0], &v_size[0], filter);
     } else {
         //** Short circuit the Linux Security ACLs we don't support
         if ((strcmp(name, "security.capability") == 0) || (strcmp(name, "security.selinux") == 0)) {
@@ -4053,8 +4343,9 @@ use_alternate:
                     }
                 }
                 lio_unlock(fs->lc);
+            } else {
+                fs_unlock(fs);
             }
-            fs_unlock(fs);
 
             //** No errors from a possibly open file so check the attribute
             na = 2;
@@ -4083,13 +4374,13 @@ use_alternate:
 
 already_have_a_lock:
         err = lio_get_multiple_attrs(fs->lc, fs->lc->creds, (char *)fname, fs->id, attrs, (void **)val, v_size, na, 0);
+        if (ofd) gop_sync_exec(os_close_object(fs->lc->os, ofd));  //** Close it if needed
         if (err != OP_STATE_SUCCESS) {
             FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ENODATA");
             TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].errors);
             TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
             return(-ENODATA);
         }
-        if (ofd) gop_sync_exec(os_close_object(fs->lc->os, ofd));  //** Close it if needed
 
         if ((na>1) && (v_size[1] > 0)) { //** We have hard errors so throw an error
             tbx_free(val[1]);
@@ -4110,11 +4401,13 @@ already_have_a_lock:
 
     if (size == 0) {
         log_printf(2, "SIZE bpos=%d buf=%.*s\n", v_size[0], v_size[0], val[0]);
-    } else if ((int)size >= v_size[0]) {
+    } else if (size >= (size_t)v_size[0]) {
         log_printf(2, "FULL bpos=%d buf=%.*s\n",v_size[0], v_size[0], val[0]);
-        memcpy(buf, val[0], v_size[0]);
+        if (v_size[0] > 0) memcpy(buf, val[0], v_size[0]);
     } else {
         log_printf(2, "ERANGE bpos=%d buf=%.*s\n", v_size[0], v_size[0], val[0]);
+        v_size[0] = 0;
+        err = -ERANGE;
     }
 
     FS_MON_OBJ_DESTROY();
@@ -4146,6 +4439,13 @@ int lio_fs_setxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
     FS_MON_OBJ_CREATE("FS_SETXATTR: fname=%s aname=%s", fname, name);
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].submitted);
+
+    if (_fs_perms_attr_denied(fs, ug, name)) {
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EPERM");
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].errors);
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].finished);
+        return(-EPERM);
+    }
 
     //** If needed get a read lock
     ofd = NULL;
@@ -4196,21 +4496,29 @@ already_have_a_lock:
     //** See if we are trying to dump state
     if (strcmp("lfs.usr1", name) == 0) {
         lio_fs_set_usr1(fs, ug, name, fval, v_size);
+        if (ofd) gop_sync_exec(os_close_object(fs->lc->os, ofd));  //** Close it if needed
         FS_MON_OBJ_DESTROY();
         TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].finished);
         return(0);
     } else if ((fs->enable_tape == 1) && (strcmp(name, LIO_FS_TAPE_ATTR) == 0)) {  //** Got the tape attribute
         //** Make sure we can access it
-        if (fs_osaz_attr_access(fs, ug, fname, name, OS_MODE_WRITE_IMMEDIATE, &filter)) {
+        if (!fs_osaz_attr_access(fs, ug, fname, name, OS_MODE_WRITE_IMMEDIATE, &filter)) {
             if (ofd) gop_sync_exec(os_close_object(fs->lc->os, ofd));  //** Close it if needed
             FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
             TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].errors);
             TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].finished);
             return(-EACCES);
         }
-        lio_fs_set_tape_attr(fs, ug, fname, fval, v_size);
+        err = lio_fs_set_tape_attr(fs, ug, fname, fval, v_size);
+        if (ofd) gop_sync_exec(os_close_object(fs->lc->os, ofd));  //** Close it if needed
         TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].finished);
-        return(0);
+        if (err != 0) {
+            TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].errors);
+            FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ERROR=%d", -err);
+        } else {
+            FS_MON_OBJ_DESTROY();
+        }
+        return(err);
     } else {
         //** Make sure we can access it
         if (!fs_osaz_attr_access(fs, ug, fname, name, OS_MODE_WRITE_IMMEDIATE, &filter)) {
@@ -4260,6 +4568,11 @@ int lio_fs_removexattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname
         return(-EACCES);
     }
 
+    if (_fs_perms_attr_denied(fs, ug, name)) {
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EPERM");
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].errors);
+        return(-EPERM);
+    }
 
     if ((fs->enable_tape == 1) && (strcmp(name, LIO_FS_TAPE_ATTR) == 0)) {
         FS_MON_OBJ_DESTROY();
@@ -4641,6 +4954,7 @@ lio_fs_t *lio_fs_create(tbx_inip_file_t *fd, const char *fs_section, lio_config_
     tbx_type_malloc_clear(fs->stat_keys, char *, fs->_inode_key_size+n);
     for (i=0; i<fs->_inode_key_size; i++) fs->stat_keys[i] = _inode_keys[i];
     i = fs->_inode_key_size;
+    fs->acl_key_start = i;
     fs->_inode_key_size = fs->_inode_key_size + n;
     osaz_ns_acl_add(fs->osaz, i, &(fs->_inode_key_size), fs->stat_keys);
 

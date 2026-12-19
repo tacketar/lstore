@@ -41,6 +41,7 @@
 #include <dlfcn.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <unistd.h>
@@ -1600,6 +1601,32 @@ static FILE *stream_new(int fd, const char *mode)
 }
 
 //***********************************************************************
+// apply_umask - Returns the mode with the process's umask applied.  umask() can only get it by changing it, which other
+//    threads making files would see, so it's read from /proc.  The raw system calls keep it out of the wrapper
+//***********************************************************************
+
+static mode_t apply_umask(mode_t mode)
+{
+    char buf[512], *s;
+    unsigned int mask;
+    int fd, n, err;
+
+    err = errno;
+    n = 0;
+    fd = syscall(SYS_openat, AT_FDCWD, "/proc/self/status", O_RDONLY|O_CLOEXEC, 0);
+    if (fd >= 0) {
+        n = syscall(SYS_read, fd, buf, sizeof(buf)-1);  //** It's the 2nd line
+        syscall(SYS_close, fd);
+    }
+    errno = err;
+    buf[(n > 0) ? n : 0] = '\0';
+
+    s = strstr(buf, "\nUmask:");
+    if ((s == NULL) || (sscanf(s+7, "%o", &mask) != 1)) mask = 022;  //** Not available so use the normal one
+    return(mode & ~mask);
+}
+
+//***********************************************************************
 // fopen_lio_fd - Opens an LStore file with an fopen() mode and returns its descriptor, or -1 with errno set
 //***********************************************************************
 
@@ -1615,7 +1642,7 @@ static int fopen_lio_fd(lio_fs_t *fs, const char *fname, int index, const char *
         return(-1);
     }
 
-    lfd = lio_fs_open(fs, NULL, fname, lflags);
+    lfd = lio_fs_open_mode(fs, NULL, fname, lflags, ((lflags & LIO_CREATE_MODE) ? apply_umask(0666) : 0));
     if (lfd == NULL) return(-1);
 
     slot = get_free_slot(-1, corefd_new(FD_MODE_LIO, oflags & ~O_CLOEXEC, -1, NULL, lfd, NULL, NULL, fs), 0);
@@ -2009,7 +2036,8 @@ int vopenat64(int dirfd, const char *pathname, int flags, va_list ap)
 
 
     //** It's a LIO file
-    lfd = lio_fs_open(fs, NULL, fname + len, lio_open_flags(flags, mode));
+    if (flags & O_CREAT) mode = apply_umask(mode);  //** This keeps the type since it can be used to make a FIFO or socket
+    lfd = lio_fs_open_mode(fs, NULL, fname + len, lio_open_flags(flags, mode), mode);
     FPRINTF("vopenat64. lio fname=%s lfd=%p\n", fname + len, lfd);
     if (lfd) {
         cfd = corefd_new(FD_MODE_LIO, flags & ~O_CLOEXEC, -1, NULL, lfd, NULL, NULL, fs);
@@ -2230,7 +2258,7 @@ int WRAPPER_PREFIX(mkdirat)(int dirfd, const char *pathname, mode_t mode)
         return(mkdirat_stdio(dirfd, fullpath, mode));
     }
 
-    return(lio_io_status(lio_fs_mkdir(fs, NULL, fname + len, mode)));
+    return(lio_io_status(lio_fs_mkdir(fs, NULL, fname + len, apply_umask(mode))));
 }
 
 //***********************************************************************

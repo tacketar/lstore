@@ -72,6 +72,7 @@ LIO_API int lio_fs_unlink(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
 LIO_API int lio_fs_rmdir(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname);
 LIO_API int lio_fs_flock(lio_fs_t *fs, lio_fd_t *fd, int lock_type);
 LIO_API lio_fd_t *lio_fs_open(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int lflags);
+LIO_API lio_fd_t *lio_fs_open_mode(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int lflags, mode_t mode);
 LIO_API int lio_fs_close(lio_fs_t *fs, lio_fd_t *fd);
 LIO_API off_t lio_fs_seek(lio_fs_t *fs, lio_fd_t *fd, off_t offset, int whence);
 LIO_API off_t lio_fs_tell(lio_fs_t *fs, lio_fd_t *fd);
@@ -97,7 +98,7 @@ LIO_API int lio_fs_ftruncate(lio_fs_t *fs, lio_fd_t *fd, off_t new_size);
 LIO_API int lio_fs_utimens(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const struct timespec tv[2]);
 LIO_API int lio_fs_futimens(lio_fs_t *fs, lio_os_authz_local_t *ug, lio_fd_t *fd, const struct timespec tv[2]);
 LIO_API int lio_fs_listxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, char *list, size_t size);
-LIO_API void lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const char *mytape_val, int tape_size);
+LIO_API int lio_fs_set_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const char *mytape_val, int tape_size);
 LIO_API void lio_fs_get_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, char **tape_val, int *tape_size);
 LIO_API int lio_fs_getxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const char *name, char *buf, size_t size);
 LIO_API int lio_fs_setxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, const char *name, const char *fval, size_t size, int flags);

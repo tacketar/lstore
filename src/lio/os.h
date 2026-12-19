@@ -110,7 +110,6 @@ struct lio_os_authz_local_t {
     gid_t gid[OS_AUTHZ_MAX_GID];
     int n_gid;
     lio_creds_t *creds;
-    apr_time_t hint_counter;
     void *hint;
 };
 

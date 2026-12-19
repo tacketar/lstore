@@ -64,6 +64,7 @@ typedef struct {
     int check_interval;
     int nfs4_enable;
     int shutdown;
+    int started;    //** Set once the override settings have been used to pick the attributes
     time_t modify_time;
 } osaz_pacl_t;
 
@@ -82,7 +83,8 @@ int os2pacl_mode(int os_mode)
 }
 
 //*************************************************************************
-// _get_perms - PArses the perms attribute
+// _get_perms - Parses the perms attribute.  If there isn't one, or it isn't valid, they come from the PACL.
+//    NOTE: Should be protected by the lock
 //*************************************************************************
 
 int _get_perms(lio_os_authz_t *osa, const char *fname, int ftype, unsigned char *val, int v_size, uid_t *uid, gid_t *gid, mode_t *mode)
@@ -94,8 +96,18 @@ int _get_perms(lio_os_authz_t *osa, const char *fname, int ftype, unsigned char 
     mode_t m;
     int override_mode;
     void *data;
+    char text[64];
 
-    if (v_size <= 0) { //** No attribute so get if from the PACL.  If it doesn't have one what's passed in is left as is
+    n = 0;
+    if (v_size > 0) {  //** Parse the string
+        n = (v_size < (int)sizeof(text)) ? v_size : (int)sizeof(text)-1;
+        memcpy(text, val, n);
+        text[n] = '\0';
+        n = sscanf(text, "%u:%u:o%o", &u, &g, &m);
+        if (n != 3) log_printf(0, "ERROR: The perms attribute isn't valid so using the path ACL's. fname=%s\n", fname);
+    }
+
+    if (n != 3) { //** No attribute so get it from the PACL.  If it doesn't have one what's passed in is left as is
         m = (mode) ? *mode : 0;
         u = (uid) ? *uid : 0;
         g = (gid) ? *gid : 0;
@@ -106,11 +118,9 @@ int _get_perms(lio_os_authz_t *osa, const char *fname, int ftype, unsigned char 
         return(0);
     }
 
-    //** Parse the string.
-    sscanf((char *)val, "%u:%u:o%o", &u, &g, &m);
     if (uid) *uid = u;
     if (gid) *gid = g;
-    if (mode) *mode = m;
+    if (mode) *mode = (*mode & S_IFMT) ? ((*mode & S_IFMT) | (m & ~S_IFMT)) : m;  //** What type of object it is doesn't change
 
     return(0);
 }
@@ -130,98 +140,39 @@ int _store_perms(lio_os_authz_t *osa, const char *fname, int ftype, unsigned cha
 }
 
 //*************************************************************************
-// map_line - Takes the current string position and find the start and end of the line
-//*************************************************************************
-
-void map_line(char *string_start, char *string_end, char *match, char **start, char **end)
-{
-    char *curr;
-
-    //** Move backward
-    curr = match;
-    while (string_start != curr) {
-        if (*curr == '\n') {
-            *start = curr + 1;
-            break;
-        }
-        curr--;
-    }
-    if (string_start == curr) *start = string_start;
-
-    //** Now find the end
-    curr = match;
-    while (string_end != curr) {
-        if (*curr == '\n') {
-            *end = curr;
-            break;
-        }
-        curr++;
-    }
-    if (string_end == curr) *end = string_end;
-}
-
-//*************************************************************************
-// exnode_ro_filter - function to filter the Write and Maange caps from
-//    an exnode to enforce read only access
+// osaz_pacl_exnode_ro_filter - Filters the write and manage caps from
+//    an exnode to enforce read only access.  The lines with them are dropped
 //*************************************************************************
 
 void osaz_pacl_exnode_ro_filter(lio_os_authz_t *osa, char *key, int mode, void *v_in, int len_in, void **v_out, int *len_out)
 {
     int n, k;
-    char *exnode_in = v_in;
-    char *exnode_in_end = exnode_in + len_in;
-    char *ex, *curr, *next, *start, *end, *match;
+    char *ex, *curr, *end, *nl;
 
-    if (len_in == 0) {
+    if (len_in <= 0) {
         *len_out = 0;
         *v_out = NULL;
         return;
     }
 
     tbx_type_malloc(ex, char, len_in+1);
-    ex[len_in] = '\0';
 
     n = 0;
-    curr = next = exnode_in;
-    while ((match = strstr(next, "_cap")) != NULL) {
-        k = match-exnode_in+1;
-        if (k >= 6) {
-            if (strncmp(match-6, "manage", 6) == 0) { //**Got a match
-                map_line(exnode_in, exnode_in_end, match, &start, &end);
-                k = start - curr;
-                memcpy(ex + n, curr, k);
-                n += k;
-                curr = end + 1;
-                next = curr;
-                continue;
-            }
+    curr = v_in;
+    end = curr + len_in;
+    while (curr < end) {
+        nl = memchr(curr, '\n', end - curr);
+        k = (nl) ? nl - curr + 1 : end - curr;  //** The last line may not have a newline
+        if ((memmem(curr, k, "manage_cap", 10) == NULL) && (memmem(curr, k, "write_cap", 9) == NULL)) {
+            memcpy(ex + n, curr, k);
+            n += k;
         }
-        if (k >= 5) {
-            if (strncmp(match-5, "write", 5) == 0) { //**Got a match
-                map_line(exnode_in, exnode_in_end, match, &start, &end);
-                k = start - curr;
-                memcpy(ex + n, curr, k);
-                n += k;
-                curr = end + 1;
-                next = curr;
-                continue;
-            }
-        }
-
-        next = match + 1;
-    }
-
-    if (*curr != '\0') {
-        k = exnode_in + len_in - 1 - curr + 1;
-        memcpy(ex + n, curr, k);
-        n += k;
+        curr += k;
     }
 
     ex[n] = '\0';
     *v_out = ex;
     *len_out = n;
-
-    return;
 }
 
 //*************************************************************************
@@ -292,7 +243,8 @@ int osaz_pacl_ug_hint_get(lio_os_authz_t *osa, lio_creds_t *c, lio_os_authz_loca
 }
 
 //*************************************************************************
-// osaz_pacl_perms_attr - Returns the perms attr for the fname
+// osaz_pacl_perms_attr - Returns the perms attr for the fname or NULL if it doesn't use one.  If fname is NULL it's
+//     the attribute used by any path that does
 //*************************************************************************
 
 char *osaz_pacl_perms_attr(lio_os_authz_t *osa, const char *fname)
@@ -303,8 +255,12 @@ char *osaz_pacl_perms_attr(lio_os_authz_t *osa, const char *fname)
 
     if ((osaz->override.override_mode & PACL_MODE_PERMS) == 0) return(NULL);  //** We may have this option disabled
 
+    if (fname == NULL) return(osaz->override.attrs[osaz->override.perms_slot]);
+
     //** Fetch the prefix ACL's override_mode. We don't care about anything else
+    apr_thread_mutex_lock(osaz->lock);
     pacl_lfs_get_acl(osaz->pa, (char *)fname, OS_OBJECT_FILE_FLAG, NULL, NULL, NULL, NULL, &pacl_mode, 0, &override_mode);
+    apr_thread_mutex_unlock(osaz->lock);
 
     //** See if there is anything to do
     if ((override_mode & PACL_MODE_PERMS) == 0) return(NULL);
@@ -327,7 +283,13 @@ int osaz_pacl_perms_encode(lio_os_authz_t *osa, const char *fname, int ftype, ch
 
 int osaz_pacl_perms_decode(lio_os_authz_t *osa, const char *fname, int ftype, char *val, int v_size, uid_t *uid, gid_t *gid, mode_t *mode)
 {
-    return(_get_perms(osa, fname, ftype, (unsigned char *)val, v_size, uid, gid, mode));
+    osaz_pacl_t *osaz = osa->priv;
+    int err;
+
+    apr_thread_mutex_lock(osaz->lock);
+    err = _get_perms(osa, fname, ftype, (unsigned char *)val, v_size, uid, gid, mode);
+    apr_thread_mutex_unlock(osaz->lock);
+    return(err);
 }
 
 //*************************************************************************
@@ -351,6 +313,7 @@ void osaz_pacl_print_running_config(lio_os_authz_t *osa, FILE *fd, int print_sec
     } else {
         fprintf(fd, "# lfs_temp=NULL  # LFS POSIX ACL mode is disabled\n");
     }
+    fprintf(fd, "enable_nfs4=%d\n", osaz->nfs4_enable);
     fprintf(fd, "check_interval=%d\n", osaz->check_interval);
     fprintf(fd, "\n");
 
@@ -411,17 +374,25 @@ int osaz_pacl_attr_create_remove(lio_os_authz_t *osa, lio_creds_t *c, lio_os_aut
 }
 
 //***********************************************************************
-// osaz_pacl_acl_get - Returns the requested ACL
+// osaz_pacl_get_acl - Returns the requested ACL.  If the path's rule allows it the attributes from
+//     osaz_pacl_ns_acl_add(), in val and v_size, are used instead of what's made from the rule.
+//     val can be NULL if there aren't any.
 //     NOTE:  use_instead for doing redirects is NOT implemeted!!!!!!
 //***********************************************************************
 
 int osaz_pacl_get_acl(lio_os_authz_t *osa, lio_creds_t *c, char **val, int *v_size, const char *path, int lio_ftype, char *value, size_t size, uid_t *uid, gid_t *gid, mode_t *mode, int get_nfs4, char **use_instead)
 {
     osaz_pacl_t *osaz = osa->priv;
-    int n, err, override_mode, slot, k;
+    int n, err, override_mode, slot;
     void *data;
 
-    err = pacl_lfs_get_acl(osaz->pa, (char *)path, lio_ftype, &data, &n, uid, gid, mode, get_nfs4, &override_mode);
+    data = NULL;
+    n = 0;
+
+    apr_thread_mutex_lock(osaz->lock);  //** The ACL returned is the PACL's so it's needed until it's copied
+
+    //** If the path doesn't have an ACL these are left as is.  There could still be an attribute to use
+    pacl_lfs_get_acl(osaz->pa, (char *)path, lio_ftype, &data, &n, uid, gid, mode, get_nfs4, &override_mode);
 
     //** See if we are supposed to filter out the constructed xattr
     if (((get_nfs4 == 0) && (override_mode & PACL_MODE_NOPOSIX)) ||
@@ -431,13 +402,11 @@ int osaz_pacl_get_acl(lio_os_authz_t *osa, lio_creds_t *c, char **val, int *v_si
     }
 
     if (osaz->override.override_mode && val) {
+        override_mode &= osaz->override.override_mode;  //** The rest don't have a slot.  See _pacl_load()
         if (override_mode & PACL_MODE_PERMS) {
             slot = osaz->override.n_start+osaz->override.perms_slot;
             if (v_size[slot]>0) { //** We have attributes
-                k = _get_perms(osa, path, lio_ftype, (unsigned char *)val[slot], v_size[slot], uid, gid, mode);
-                if (k) {
-                     return(-ENODATA);
-                }
+                _get_perms(osa, path, lio_ftype, (unsigned char *)val[slot], v_size[slot], uid, gid, mode);
             }
         }
 
@@ -460,16 +429,14 @@ int osaz_pacl_get_acl(lio_os_authz_t *osa, lio_creds_t *c, char **val, int *v_si
         }
     }
 
-    if (err == 0) {
-        if (n == 0) {
-            err = -ENODATA;
-        } else {
-            if (n <= (int)size) memcpy(value, data, n);
-            err = n;
-        }
-    } else {
+    if (n == 0) {
         err = -ENODATA;
+    } else {
+        if (n <= (int)size) memcpy(value, data, n);
+        err = n;
     }
+
+    apr_thread_mutex_unlock(osaz->lock);
 
     return(err);
 }
@@ -528,7 +495,9 @@ int osaz_pacl_attr_access(lio_os_authz_t *osa, lio_creds_t *c, lio_os_authz_loca
 }
 
 //***********************************************************************
-// _pacl_load - Loads the Path ACLs
+// _pacl_load - Loads the Path ACLs.  The lock isn't held while loading, just to switch to the new ones.
+//    The attributes used to override the ACLs are picked at startup, so a
+//    reload can turn those overrides off but can't add one.
 //***********************************************************************
 
 void _pacl_load(lio_os_authz_t *az)
@@ -537,7 +506,7 @@ void _pacl_load(lio_os_authz_t *az)
     char *obj_name = NULL;
     tbx_inip_file_t *ifd;
     lio_creds_t *creds;
-    path_acl_context_t *pa;
+    path_acl_context_t *pa, *old;
     int n;
 
     log_printf(20, "Loading config. pa_file=%s lio_gc=%p\n", osaz->pa_file, lio_gc);
@@ -554,9 +523,18 @@ void _pacl_load(lio_os_authz_t *az)
         tbx_monitor_thread_message(MON_MY_THREAD, "Reloading");
         pa = pacl_create(ifd, osaz->lfs_tmp_prefix, osaz->nfs4_enable);
         if (pa) {
-            if (osaz->pa) pacl_destroy(osaz->pa);
+            if ((osaz->started) && (osaz->acl_ns) && ((pacl_override_settings(pa) & ~osaz->override.override_mode) != 0)) {
+                log_printf(0, "WARNING: %s turns on an override that wasn't used at startup.  Restart to use it\n", osaz->pa_file); tbx_log_flush();
+                fprintf(stderr, "WARNING: %s turns on an override that wasn't used at startup.  Restart to use it\n", osaz->pa_file); fflush(stderr);
+            }
+
+            apr_thread_mutex_lock(osaz->lock);
+            old = osaz->pa;
             osaz->pa = pa;
+            pacl_destroy(old);  //** This is under the lock since it changes the hints in use
+            apr_thread_mutex_unlock(osaz->lock);
         } else {
+            osaz->modify_time = 0;  //** Try it again on the next check, since it may not be the file that has the problem
             log_printf(5, "ERROR: Failed to reload data: %s\n", osaz->pa_file); tbx_log_flush();
             fprintf(stderr, "ERROR: Failed to reload data: %s\n", osaz->pa_file); fflush(stderr);
             fprintf(stdout, "ERROR: Failed to reload data: %s\n", osaz->pa_file); fflush(stdout);
@@ -579,18 +557,20 @@ void *pacl_check_thread(apr_thread_t *th, void *data)
     lio_os_authz_t *az = data;
     osaz_pacl_t *osaz = az->priv;
     apr_time_t dt;
+    int shutdown;
 
     tbx_monitor_thread_create(MON_MY_THREAD, "pacl_check_thread: Monitoring file=%s", osaz->pa_file);
     dt = apr_time_from_sec(osaz->check_interval);
 
-    apr_thread_mutex_lock(osaz->lock);
     do {
         log_printf(5, "LOOP START check_interval=%d\n", osaz->check_interval);
         _pacl_load(az);  //** Do a quick check and see if the file has changed
 
+        apr_thread_mutex_lock(osaz->lock);
         if (osaz->shutdown == 0) apr_thread_cond_timedwait(osaz->cond, osaz->lock, dt);
-    } while (osaz->shutdown == 0);
-    apr_thread_mutex_unlock(osaz->lock);
+        shutdown = osaz->shutdown;
+        apr_thread_mutex_unlock(osaz->lock);
+    } while (shutdown == 0);
 
     tbx_monitor_thread_destroy(MON_MY_THREAD);
     return(NULL);
@@ -677,6 +657,10 @@ lio_os_authz_t *osaz_path_acl_create(lio_service_manager_t *ess, tbx_inip_file_t
     opa->lfs_tmp_prefix = tbx_inip_get_string(ifd, section, "lfs_temp", NULL);
     opa->acl_ns = tbx_inip_get_string(ifd, section, "acl_namespace", NULL);
     opa->check_interval = tbx_inip_get_integer(ifd, section, "check_interval", 60);
+    if (opa->check_interval < 1) {
+        log_printf(0, "WARNING: section=%s check_interval=%d is too small.  Using 1 second\n", section, opa->check_interval);
+        opa->check_interval = 1;
+    }
     opa->nfs4_enable = tbx_inip_get_integer(ifd, section, "enable_nfs4", 0);
     opa->mqc = lio_lookup_service(ess, ESS_RUNNING, ESS_MQ); FATAL_UNLESS(opa->mqc != NULL);
 
@@ -695,21 +679,26 @@ lio_os_authz_t *osaz_path_acl_create(lio_service_manager_t *ess, tbx_inip_file_t
         if (or->override_mode) { //** Got something so process the attr list
             if (or->override_mode & PACL_MODE_PERMS) {
                 snprintf(attr, sizeof(attr)-1, "%s.perms", opa->acl_ns);
+                or->perms_slot = or->n_override;
                 or->attrs[or->n_override] = tbx_stk_strdup(attr);
                 or->n_override++;
             }
             if (or->override_mode & PACL_MODE_POSIX) {
                 snprintf(attr, sizeof(attr)-1, "%s.posix_acl_access", opa->acl_ns);
+                or->posix_slot = or->n_override;
                 or->attrs[or->n_override] = tbx_stk_strdup(attr);
                 or->n_override++;
             }
             if (or->override_mode & PACL_MODE_NFS4) {
                 snprintf(attr, sizeof(attr)-1, "%s.nfs4_acl", opa->acl_ns);
+                or->nfs4_slot = or->n_override;
                 or->attrs[or->n_override] = tbx_stk_strdup(attr);
                 or->n_override++;
             }
         }
     }
+
+    opa->started = 1;
 
     //** Launch the check thread
     tbx_thread_create_assert(&(opa->check_thread), NULL, pacl_check_thread, (void *)osaz, opa->mpool);

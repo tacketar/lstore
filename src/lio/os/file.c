@@ -5820,7 +5820,7 @@ gop_op_status_t osfile_copy_multiple_attrs_fn(void *arg, int id)
     for (i=0; i<op->n; i++) {
         log_printf(15, " fsrc=%s fdest=%s  n=%d i=%d key_src=%s key_dest=%s\n", op->fd_src->opath, op->fd_dest->opath, op->n, i, op->key_src[i], op->key_dest[i]);
         if ((osaz_attr_access(osf->osaz, op->creds, NULL, op->fd_src->realpath, op->key_src[i], OS_MODE_READ_IMMEDIATE, &filter) != 0) &&
-                (osaz_attr_create(osf->osaz, op->creds, NULL, op->fd_src->realpath, op->key_dest[i]) == 1)) {
+                (osaz_attr_create(osf->osaz, op->creds, NULL, op->fd_dest->realpath, op->key_dest[i]) == 1)) {
 
             v_size = -osf->max_copy;
             val = NULL;

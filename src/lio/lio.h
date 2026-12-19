@@ -170,6 +170,7 @@ int stream_drop(lio_fd_t *fd);
 extern tbx_sl_compare_t ex_id_compare;
 
 mode_t ftype_lio2posix(int ftype);
+gop_op_generic_t *lio_open_attrs_gop(lio_config_t *lc, lio_creds_t *creds, char *path, int mode, char *id, lio_fd_t **fd, int max_wait, const char **attr_extra, const char **val_extra, int *v_size_extra, int n_extra);
 void lio_parse_stat_vals(char *fname, struct stat *stat, char **val, int *v_size, char **flink, int *lio_ftype);
 int lio_get_symlink_inode(lio_config_t *lc, lio_creds_t *creds, const char *fname, char *rpath, int fetch_realpath, ex_id_t *ino);
 
