@@ -1138,6 +1138,7 @@ int segment_placement_fix(lio_resource_service_fn_t *rs, data_attr_t *da, segmen
                 }
             }
             rid_pending[i] = rid;
+            if ((rid == NULL) && (block_status[i] == -103)) block_status[i] = 0;  //** Its RID has lost enough so leave it there
 
             if ((block_status[i] == 0) && (rid == NULL)) {
                 j = ngood;
@@ -1211,13 +1212,13 @@ int segment_placement_fix(lio_resource_service_fn_t *rs, data_attr_t *da, segmen
                     cleanup_index++;
                     rs_query_add(rs, &rsq, RSQ_BASE_OP_NOT, NULL, 0, NULL, 0);
                     rs_query_add(rs, &rsq, RSQ_BASE_OP_AND, NULL, 0, NULL, 0);
-                } else if (block_status[i] == -103) {  //** Can't move the allocation so unflag it
-                    if (rid_pending[i] != NULL) {
-                        apr_thread_mutex_lock(rid_lock);
-                        rid_pending[i]->rid->delta -= block[i].block_len;  //** This is the original allocation
-                        rid_pending[i]->rid->state = ((llabs(rid_pending[i]->rid->delta) <= rid_pending[i]->rid->tolerance) || (rid_pending[i]->rid->tolerance == 0)) ? 1 : 0;
-                        apr_thread_mutex_unlock(rid_lock);
-                    }
+                }
+
+                if (rid_pending[i] != NULL) {  //** It didn't move so its RID still has to lose the space
+                    apr_thread_mutex_lock(rid_lock);
+                    rid_pending[i]->rid->delta -= block[i].block_len;  //** This is the original allocation
+                    rid_pending[i]->rid->state = ((llabs(rid_pending[i]->rid->delta) <= rid_pending[i]->rid->tolerance) || (rid_pending[i]->rid->tolerance == 0)) ? 1 : 0;
+                    apr_thread_mutex_unlock(rid_lock);
                 }
             }
             log_printf(15, "after rs query block_status[%d]=%d block_len=" XOT "\n", i, block_status[i], block[i].block_len);
