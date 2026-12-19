@@ -29,7 +29,7 @@
 #**             open
 #**   append    append_test: appends, readv, writev, appends racing truncates, reopening
 #**   open      open_test: opening with truncate while it's open or not, failed I/O; cpself.sh in both areas (also through FUSE, failed copies, and directories that can't be made); tools.sh
-#**             (the LIO tools with no paths or bad input)
+#**             (the LIO tools with no paths or bad input); local_io.sh (lio_get and lio_put of local files)
 #**   wrapper   posix_test, wrap_test and wfifo_test through the LD_PRELOAD wrapper, posix_test position and wfifo_test
 #**             also with the work queue
 #**   fuse      posix_test on both FUSE APIs
@@ -155,6 +155,7 @@ open() {
     ht_lio lio_rm $OT $OE > /dev/null 2>&1
     echo "=== lio_cp onto itself, also through FUSE, copies that fail part way, and directories that can't be made"; "$H/cpself.sh" normal; "$H/cpself.sh" encrypted
     echo "=== the LIO tools with no paths, only options, an option missing its value, or bad input"; "$H/tools.sh"
+    echo "=== lio_get and lio_put of local files"; "$H/local_io.sh"
 }
 wrapper() {
     echo "=== wrapper"
@@ -237,7 +238,7 @@ net() {
 toolbox() {
     echo "=== toolbox code on its own"
     local t p o x
-    for t in range_stack_test que_test pigeon_test sl_test isl_test dnsc_test lru_model_test inip_test varint_test; do
+    for t in range_stack_test que_test pigeon_test sl_test isl_test dnsc_test lru_model_test inip_test varint_test direct_io_test; do
         p=$HT_BUILD/$t; o=$HT_OUT/$t.out
         if [ -x "$p" ]; then
             echo "$t: $(timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
