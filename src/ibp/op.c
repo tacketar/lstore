@@ -451,6 +451,7 @@ void set_ibp_rw_gop(ibp_op_t *op, int rw_type, ibp_cap_t *cap, ibp_off_t offset,
 
     cmd->cap = cap;
     cmd->size = len; //** This is the total size
+    gop->op->cmd.io_bytes = len;
 
     rwbuf = &(cmd->buf_single);
     cmd->bs_ptr = rwbuf;
