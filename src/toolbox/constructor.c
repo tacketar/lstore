@@ -26,6 +26,7 @@
 #include "tbx/constructor.h"
 
 void _log_init();
+void _dio_init();
 
 #ifdef ACCRE_CONSTRUCTOR_PREPRAGMA_ARGS
 #pragma ACCRE_CONSTRUCTOR_PREPRAGMA_ARGS(tbx_construct_fn)
@@ -54,6 +55,7 @@ static void tbx_construct_fn() {
     FATAL_UNLESS(sodium_init() >= 0);
 
     _log_init();
+    _dio_init();
 }
 
 //** This is a dummy routine to trigger loading the constructor when using a static library
