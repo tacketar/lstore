@@ -365,6 +365,7 @@ int ibp_rw_coalesce(gop_op_generic_t *gop1)
     cmd1->n_tbx_iovec_total = iov_sum;
     cmd1->size = workload;
     gop1->op->cmd.workload = cmd_workload;
+    gop1->op->cmd.io_bytes = workload;
 
     if (tbx_stack_count(&(rwc->list_stack)) == 0) {  //** Nothing left so free it
         tbx_list_remove(ic->coalesced_ops, cmd1->cap, NULL);
