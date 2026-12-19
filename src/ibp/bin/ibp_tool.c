@@ -622,7 +622,7 @@ int cmd_modify_alloc(char **argv, int argc)
 int cmd_version(char **argv, int argc)
 {
     ibp_depot_t depot;
-    char buffer[4096];
+    static char buffer[1024*1024];  //** A depot with a lot of RIDs has a long reply
     int timeout;
     gop_op_status_t status;
 
