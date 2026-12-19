@@ -1528,7 +1528,7 @@ gop_op_status_t rid_bulk_warm_command(gop_op_generic_t *gop, tbx_ns_t *ns)
 
     //** Add the manage caps
     for (i=0; i<cmd->n_caps; i++) {
-        if (used >= (bufsize-100)) {
+        if (used >= (bufsize - (int)(sizeof(key) + sizeof(typekey) + 100))) {  //** Room for the biggest cap and the timeout
             bufsize = bufsize * 1.5;
             if (buffer == stackbuffer) {
                 tbx_type_malloc(buffer, char, bufsize);
