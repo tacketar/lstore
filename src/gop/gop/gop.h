@@ -107,6 +107,7 @@ GOP_API gop_op_generic_t *gop_waitany(gop_op_generic_t *gop);
 GOP_API gop_op_generic_t *gop_waitany_timed(gop_op_generic_t *g, int dt);
 GOP_API apr_time_t gop_time_start(gop_op_generic_t *gop);
 GOP_API apr_time_t gop_time_end(gop_op_generic_t *gop);
+GOP_API int64_t gop_time_bytes(gop_op_generic_t *gop);
 GOP_API apr_time_t gop_time_exec(gop_op_generic_t *gop);
 
 // Preprocessor constants
@@ -147,8 +148,7 @@ struct gop_op_common_t {
     gop_callback_t *cb;        //** Optional callback
     gop_opque_t *parent_q;     //** Parent que attached to
     gop_op_status_t status;    //** Command result
-    gop_fm_t failure_mode;      //** Used via the callbacks to force a failure, even on success
-    int retries;           //** Upon failure how many times we've retried
+    gop_fm_t failure_mode; //** OP_FM_GET_END if gop_get_next_finished() has returned the op
     int id;                //** Op's global id.  Can be changed by use but generally should use my_id
     int my_id;             //** User/Application settable id.  Defaults to id.
     tbx_mon_object_t mo;   //** Monitoring object
@@ -187,6 +187,7 @@ struct gop_command_op_t {   //** Command operation
     tbx_atomic_int_t on_top;
     apr_time_t start_time;
     apr_time_t end_time;
+    int64_t io_bytes;   //** Bytes moved between start_time and end_time.  For coalesced ops it's the total for all of them
 };
 
 struct gop_op_data_t {
