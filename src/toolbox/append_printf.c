@@ -24,11 +24,11 @@
 #include "tbx/type_malloc.h"
 
 //***************************************************************************
-// append_printf_valist - Appends data to the end of a string and also updates the
-//     length.
+// append_printf_valist - Does the work for tbx_append_printf(), which describes
+//     the return value and how *used changes.
 //***************************************************************************
 
-int append_printf_valist(char *buffer, int *used, int nbytes, const char *fmt, va_list args)
+static int append_printf_valist(char *buffer, int *used, int nbytes, const char *fmt, va_list args)
 {
     int n, nleft;
 
@@ -36,6 +36,10 @@ int append_printf_valist(char *buffer, int *used, int nbytes, const char *fmt, v
     if (nleft <= 0) return(-1);
 
     n = vsnprintf(&(buffer[*used]), nleft, fmt, args);
+    if (n < 0) {  //** Bad format so drop anything it added
+        buffer[*used] = '\0';
+        return(n);
+    }
 
     *used = *used + n;
 
@@ -46,7 +50,12 @@ int append_printf_valist(char *buffer, int *used, int nbytes, const char *fmt, v
 
 //***************************************************************************
 // tbx_append_printf - Appends data to the end of a string and also updates the
-//     length.
+//     length.  Returns the number of characters appended.  If it doesn't all
+//     fit in the nbytes buffer it's cut off, still NULL terminated, and a
+//     negative value is returned.  *used still counts all of it, so it ends up
+//     at nbytes or more and later appends do nothing and return -1.  Check for
+//     *used >= nbytes before using *used as the length.  If the format fails a
+//     negative value is returned and the string and *used don't change.
 //***************************************************************************
 
 int tbx_append_printf(char *buffer, int *used, int nbytes, const char *fmt, ...)
