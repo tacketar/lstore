@@ -6162,6 +6162,7 @@ lio_segment_t *segment_cache_create(void *arg)
     s->partial_pages = tbx_list_create(0, &skiplist_compare_ex_off, NULL, NULL, NULL);
 
     s->n_ppages = 0;
+    s->ppage_max = -1;  //** No partial pages
 
     if (s->c != NULL) { //** If no cache backend skip this  only used for temporary deseril/serial
         cache_lock(s->c);
