@@ -1897,7 +1897,11 @@ look_again:  //** Someone else made it while we were.  See below
         *op->fd = NULL;
         tbx_free(op->path);
         if (data) tbx_free(data);
-        lio_exnode_exchange_destroy(exp);
+        if (exp) {
+            lio_exnode_exchange_destroy(exp);
+        } else if (exnode) {  //** It didn't parse so we still have the text
+            tbx_free(exnode);
+        }
         _op_set_status(status, OP_STATE_FAILURE, -EIO);
         return(status);
     }

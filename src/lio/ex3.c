@@ -276,6 +276,8 @@ gop_op_generic_t *lio_exnode_clone_gop(gop_thread_pool_context_t *tpc, lio_exnod
 
 void exnode_exchange_free(lio_exnode_exchange_t *exp)
 {
+    if (exp == NULL) return;
+
     if (exp->text.text != NULL) {
         tbx_free(exp->text.text);
         exp->text.text= NULL;
@@ -293,6 +295,8 @@ void exnode_exchange_free(lio_exnode_exchange_t *exp)
 
 void lio_exnode_exchange_destroy(lio_exnode_exchange_t *exp)
 {
+    if (exp == NULL) return;
+
     exnode_exchange_free(exp);
     tbx_free(exp);
 }
@@ -327,6 +331,7 @@ lio_exnode_exchange_t *lio_exnode_exchange_create(int type)
 
 ex_id_t exnode_exchange_get_default_view_id(lio_exnode_exchange_t *exp)
 {
+    if (exp == NULL) return(0);  //** The text didn't parse
     return(tbx_inip_get_integer(exp->text.fd, "view", "default", 0));
 }
 
@@ -530,6 +535,8 @@ int lio_exnode_deserialize_proto(lio_exnode_t *ex, lio_exnode_exchange_t *exp, l
 
 int lio_exnode_deserialize(lio_exnode_t *ex, lio_exnode_exchange_t *exp, lio_service_manager_t *ess)
 {
+    if (exp == NULL) return(-1);  //** The text didn't parse
+
     if (exp->type == EX_TEXT) {
         return(lio_exnode_deserialize_text(ex, exp, ess));
     } else if (exp->type == EX_PROTOCOL_BUFFERS) {
