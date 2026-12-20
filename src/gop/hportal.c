@@ -55,6 +55,8 @@ typedef struct hportal_t hportal_t;
 #define CONN_GOP_RETRY     9   //** GOP should be retried (from conn)
 #define CONN_GOP_DONE     10   //** GOP has been processed (from conn)
 
+#define HC_INCOMING_SIZE 1000  //** Max number of commands waiting on a connection's incoming que
+
 static char *hc_reasons[4] = { "GOP_ERR  ", "IDLE     ", "CLOSE_REQ", "FAIL_CONN" };
 
 typedef struct {
@@ -314,6 +316,8 @@ void submit_shutdown(gop_portal_context_t *hpc)
 
 //************************************************************************
 //  find_conn_to_close - Find a connection to close
+//     This is called while looping over the hosts so it can't use the
+//     hash's built in iterator.
 //************************************************************************
 
 hconn_t *find_conn_to_close(gop_portal_context_t *hpc)
@@ -322,12 +326,15 @@ hconn_t *find_conn_to_close(gop_portal_context_t *hpc)
     hportal_t *hp;
     hconn_t *best_hc, *hc;
     int64_t best_workload;
-    int64_t least_busy, hp_busy;;
+    int64_t least_busy, hp_busy;
+    apr_pool_t *pool;
+
+    assert_result(tbx_apr_pool_create(&pool, NULL), APR_SUCCESS);
 
     least_busy = -1;
     best_hc = NULL;
     best_workload = -1;
-    for (hi=apr_hash_first(NULL, hpc->hp); hi != NULL; hi = apr_hash_next(hi)) {
+    for (hi=apr_hash_first(pool, hpc->hp); hi != NULL; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, NULL, NULL, (void **)&hp);
         hp_busy = tbx_stack_count(hp->pending);
 	    for (hc = tbx_stack_top_first(hp->conn_list); hc != NULL; hc = tbx_stack_next_down(hp->conn_list)) {
@@ -340,6 +347,8 @@ hconn_t *find_conn_to_close(gop_portal_context_t *hpc)
             }
         }
     }
+
+    tbx_apr_pool_destroy(pool);
 
     return(best_hc);
 }
@@ -881,7 +890,24 @@ void hp_fail_all_tasks(hportal_t *hp, gop_op_status_t err_code)
 }
 
 //*************************************************************************
+// hp_fail_current_task - Fails the gop, which must be the current one on the
+//     pending stack, because it's out of retries and there's no connection.
+//*************************************************************************
+
+static void hp_fail_current_task(hportal_t *hp, gop_op_generic_t *gop)
+{
+    hp->cmds_submitted++;
+    hp->cmds_processed++;
+    hp->workload_pending -= gop->op->cmd.workload;
+    if (gop->op->cmd.on_drop) gop->op->cmd.on_drop(gop);  //** It uses the stack element so do this 1st
+    tbx_stack_delete_current(hp->pending, 1, 0);
+    gop_mark_completed(gop, gop_failure_status);
+}
+
+//*************************************************************************
 //  hp_gop_retry - Either retries the GOP or fails it if needed
+//    If it was sent and is now failing it gets its actual end time.  For a retry the
+//    times are cleared since it could fail later without being sent again.
 //*************************************************************************
 
 void hp_gop_retry(hconn_t *hc, gop_op_generic_t *gop, int count)
@@ -895,6 +921,7 @@ void hp_gop_retry(hconn_t *hc, gop_op_generic_t *gop, int count)
         cmd.hc = hc;
         cmd.ptr = NULL;
         cmd.cmd = CONN_GOP_DONE;
+        if (gop->op->cmd.start_time > 0) gop->op->cmd.end_time = apr_time_now();
         gop_mark_completed(gop, gop_failure_status);
         tbx_que_put(hc->outgoing, &cmd, TBX_QUE_BLOCK);
     } else {  //** Got a retry
@@ -902,6 +929,8 @@ void hp_gop_retry(hconn_t *hc, gop_op_generic_t *gop, int count)
         cmd.hc = hc;
         cmd.ptr = gop;
         cmd.cmd = CONN_GOP_RETRY;
+        gop->op->cmd.start_time = 0;
+        gop->op->cmd.end_time = 0;
         tbx_que_put(hc->outgoing, &cmd, TBX_QUE_BLOCK);
     }
 }
@@ -980,13 +1009,7 @@ log_printf(15, "hp=%s c=%p\n", hp->skey, c);
             gop = tbx_stack_get_current_data(hp->pending);
             if (gop) {
                 gop->op->cmd.retry_count--;
-                if (gop->op->cmd.retry_count <= 0) {  //** No more retries left so fail the gop
-                    hp->cmds_submitted++;
-                    hp->cmds_processed++;
-                    hp->workload_pending -= gop->op->cmd.workload;
-                    tbx_stack_delete_current(hp->pending, 1, 0);
-                    gop_mark_completed(gop, gop_failure_status);
-                }
+                if (gop->op->cmd.retry_count <= 0) hp_fail_current_task(hp, gop);  //** No more retries left so fail the gop
             }
         }
         return(tbx_stack_count(hp->pending));
@@ -996,6 +1019,10 @@ log_printf(15, "hp=%s c=%p\n", hp->skey, c);
     tbx_stack_move_to_bottom(hp->pending);
     while ((gop = tbx_stack_get_current_data(hp->pending)) != NULL) {
         if (c->workload < hpc->max_workload) {
+            //** Make sure there's room before coalescing since that can't be undone.  Nothing else adds to the que
+            //** so the put below can't block.  If it's full we're called again as the connection finishes tasks.
+            if (tbx_que_count(c->incoming) >= HC_INCOMING_SIZE) break;
+
             //** Check if we need to to some command coalescing
             if (gop->op->cmd.before_exec != NULL) {
                 n = gop->op->cmd.before_exec(gop);
@@ -1008,7 +1035,7 @@ log_printf(15, "hp=%s c=%p\n", hp->skey, c);
 log_printf(15, "incoming: hp=%s CONN_GOP_SUBMIT gid=%d\n", hp->skey, gid);
             cmd.ptr = gop;
             workload = gop->op->cmd.workload;  //** Snag this because the gop could complete before we finish using it
-            if (tbx_que_put(c->incoming, &cmd, apr_time_from_sec(1)) != 0) break;
+            tbx_que_put(c->incoming, &cmd, TBX_QUE_BLOCK);
 
             //** Managed to push the task so update counters
             c->workload += workload;
@@ -1029,13 +1056,7 @@ log_printf(15, "hpc=%s hp=%s c=NULL\n", hpc->name, hp->skey);
                 //** Check if we have essentially a dead connection and need to start failing GOPs
                 if ((hp->stable_conn == 0) && (tbx_stack_count(hp->conn_list) == 0)) {
                     gop->op->cmd.retry_count--;
-                    if (gop->op->cmd.retry_count <= 0) {  //** No more retries left so fail the gop
-                        hp->cmds_submitted++;
-                        hp->cmds_processed++;
-                        hp->workload_pending -= gop->op->cmd.workload;
-                        tbx_stack_delete_current(hp->pending, 1, 0);
-                        gop_mark_completed(gop, gop_failure_status);
-                    }
+                    if (gop->op->cmd.retry_count <= 0) hp_fail_current_task(hp, gop);  //** No more retries left so fail the gop
                 }
                 break;
             }
@@ -1221,6 +1242,7 @@ void depot_health_check(gop_portal_context_t *hpc)
         apr_hash_this(hi, NULL, NULL, (void **)&hp);
         if ((hp->dead != 0) || (hp->avg_bw >= min_bw) ||
             (tbx_stack_count(hp->conn_list) <= hp->limbo_conn)) continue;  //** Nothing to do
+        if (hp->avg_workload == 0) continue;  //** Hasn't finished any commands yet so there's no bandwidth to judge
 
         //** If we made it here we need to mark the HP as dead.
         if (!hpc->dead_disable) {
@@ -1354,8 +1376,8 @@ log_printf(15, "hp=%s CONN_CLOSE\n", hp->skey);
         recv_idle = 0;  //** We're working so don't start counting timeouts
 log_printf(15, "hp=%s gid=%d\n", hp->skey, gop_id(gop));
         hop = &(gop->op->cmd);
-        hop->start_time = apr_time_now();  //** This is changed in the recv phase also
-        hop->end_time = hop->start_time + hop->timeout;
+        hop->start_time = apr_time_now();  //** The recv thread moves this up if it has to wait on earlier ops
+        hop->end_time = hop->start_time + hop->timeout;  //** This is the deadline until it completes
 
         //** Send the command
         tbx_monitor_obj_group(&mo, gop_mo(gop));
@@ -1425,7 +1447,7 @@ void *hc_recv_thread(apr_thread_t *th, void *data)
     tbx_ns_t *ns = hc->ns;
     gop_op_generic_t *gop;
     gop_command_op_t *hop;
-    apr_time_t timeout;
+    apr_time_t timeout, sent_time, last_end_time;
     int nbytes, notify_hp;
     hpc_cmd_t cmd;
     gop_op_status_t status;
@@ -1460,6 +1482,7 @@ log_printf(15, "hp=%s CONN_READY\n", hc->hp->skey);
     timeout = apr_time_from_sec(1);
     notify_hp = 1;
     gop = NULL;
+    last_end_time = 0;
     while (status.op_status == OP_STATE_SUCCESS) {
         memset(&cmd, 0, sizeof(cmd));
         cmd.cmd = CONN_EMPTY;
@@ -1483,6 +1506,7 @@ log_printf(15, "hp=%s get=%d cmd=%d\n", hc->hp->skey, nbytes, cmd.cmd);
             status = cmd.status;
             notify_hp = 0; //** sending thread sent the HP notification about closing
             gop = cmd.ptr;
+            if (gop->op->cmd.start_time < last_end_time) gop->op->cmd.start_time = last_end_time;
             break;
         }
 
@@ -1493,16 +1517,22 @@ log_printf(15, "hp=%s get=%d cmd=%d\n", hc->hp->skey, nbytes, cmd.cmd);
         tbx_atomic_set(hc->recv_working, 1);   //** Set our working flag for the send thread
 log_printf(15, "hp=%s gid=%d\n", hp->skey, gop_id(gop));
         hop = &(gop->op->cmd);
+
+        //** The responses come back in order so the time before the previous op finished belongs to it
+        sent_time = hop->start_time;
+        if (hop->start_time < last_end_time) hop->start_time = last_end_time;
+
         tbx_monitor_obj_group(&mo, gop_mo(gop));
         tbx_monitor_obj_group(&ns_mo, gop_mo(gop));
         status = (hop->recv_phase != NULL) ? hop->recv_phase(gop, ns) : status;
         tbx_monitor_obj_ungroup(&ns_mo, gop_mo(gop));
         tbx_monitor_obj_ungroup(&mo, gop_mo(gop));
         hop->end_time = apr_time_now();
+        last_end_time = hop->end_time;
         cmd.status = status;
         if (status.op_status == OP_STATE_RETRY) break; //** Kick out and handle the retry
         cmd.gop_workload = hop->workload;
-        cmd.gop_dt = hop->end_time - hop->start_time;
+        cmd.gop_dt = hop->end_time - sent_time;  //** The connection load stats use the full time
         cmd.cmd = CONN_GOP_DONE;
         cmd.hc = hc;
 log_printf(15, "hp=%s gid=%d status=%d\n", hp->skey, gop_id(gop), status.op_status);
@@ -1570,7 +1600,7 @@ hconn_t *hconn_new(hportal_t *hp, tbx_que_t *outgoing)
     assert_result(tbx_apr_pool_create(&(hc->pool), NULL), APR_SUCCESS);
     hc->hp = hp;
     hp->limbo_conn++;
-    hc->incoming = tbx_que_create(1000, sizeof(hpc_cmd_t));
+    hc->incoming = tbx_que_create(HC_INCOMING_SIZE, sizeof(hpc_cmd_t));
     hc->internal = tbx_que_create(10000, sizeof(hpc_cmd_t));
     hc->ns = tbx_ns_new();
     if (hp->hpc->encrypt_conn) tbx_ns_encrypt_enable(hc->ns);
@@ -1768,14 +1798,14 @@ void gop_hpc_print_running_config(gop_portal_context_t *hpc, FILE *fd, int print
     char text[1024];
 
     if (print_section_heading) fprintf(fd, "[%s]\n", hpc->name);
-    fprintf(fd, "dt_dead_timeout = %s\n", tbx_stk_pretty_print_time(hpc->dt_dead_timeout, 0, text));
+    fprintf(fd, "dead_timeout = %s\n", tbx_stk_pretty_print_time(hpc->dt_dead_timeout, 0, text));
     fprintf(fd, "dead_check = %s\n", tbx_stk_pretty_print_time(hpc->dt_dead_check, 0, text));
     fprintf(fd, "dead_disable = %d\n", hpc->dead_disable);
     fprintf(fd, "encrypt_conn = %d\n", hpc->encrypt_conn);
     fprintf(fd, "min_bw_fraction = %s\n", tbx_stk_pretty_print_double_with_scale(1000, hpc->min_bw_fraction, text));
-    fprintf(fd, "max_total_conn = %d\n", hpc->max_total_conn);
+    fprintf(fd, "max_connections = %d\n", hpc->max_total_conn);
     fprintf(fd, "max_idle = %s\n", tbx_stk_pretty_print_time(hpc->max_idle, 0, text));
-    fprintf(fd, "wait_stable_time = %s\n", tbx_stk_pretty_print_time(hpc->wait_stable_time, 0, text));
+    fprintf(fd, "wait_stable = %s\n", tbx_stk_pretty_print_time(hpc->wait_stable_time, 0, text));
     fprintf(fd, "min_host_conn = %d\n", hpc->min_conn);
     fprintf(fd, "max_host_conn = %d\n", hpc->max_conn);
     fprintf(fd, "hc_history_size = %d\n", hpc->hc_history_size);
