@@ -189,6 +189,12 @@ int main(int argc, char **argv)
         tbx_free(path);
 
         it = lio_create_fsck_iter(tuple.lc, tuple.creds, tuple.path, LIO_FSCK_MANUAL, NULL, LIO_FSCK_MANUAL);  //** WE use resolve to clean up so we can see the problem objects
+        if (it == NULL) {  //** Got a bad path
+            info_printf(lio_ifd, 0, "ERROR: processing path=%s\n", tuple.path);
+            return_code = EINVAL;
+            lio_path_release(&tuple);
+            continue;
+        }
         while ((err = lio_next_fsck(tuple.lc, it, &fname, &ftype)) != LIO_FSCK_FINISHED) {
             if (err == LIO_FSCK_ERROR) {  //** The listing failed so we didn't check everything
                 fprintf(stderr, "ERROR getting the next object! The check of %s is incomplete.\n", tuple.path);

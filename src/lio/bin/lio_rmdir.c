@@ -39,7 +39,7 @@
 
 int main(int argc, char **argv)
 {
-    int rg_mode, return_code;
+    int rg_mode, return_code, ftype;
     gop_op_status_t status;
     lio_os_regex_table_t *rpath;
     lio_path_tuple_t *tuple;
@@ -63,8 +63,8 @@ int main(int argc, char **argv)
 
     rg_mode = lio_parse_path_options(&argc, argv, lio_gc->auto_translate, &rg_tuple, &rp_single, &ro_single);
 
-    //** This is the 1st dir to remove
-    if (argv[1] == NULL) {
+    //** The path options use up their arguments, which can be all of them
+    if ((argc < 2) && (rg_mode == 0)) {
         info_printf(lio_ifd, 0, "Missing directory!\n");
         return(EINVAL);
     }
@@ -74,8 +74,12 @@ int main(int argc, char **argv)
     //** Launch the REGEX op if needed
     if (rg_mode == 1) {
         status = gop_sync_exec_status(lio_remove_regex_gop(rg_tuple.lc, rg_tuple.creds, rp_single, ro_single, OS_OBJECT_DIR_FLAG, 0, lio_parallel_task_count));
-        return_code = EIO;
-        info_printf(lio_ifd, 0, "Failed with regex path\n");
+        if (status.op_status != OP_STATE_SUCCESS) {
+            return_code = EIO;
+            info_printf(lio_ifd, 0, "Failed with regex path\n");
+        }
+        if (rp_single != NULL) lio_os_regex_table_destroy(rp_single);
+        if (ro_single != NULL) lio_os_regex_table_destroy(ro_single);
         lio_path_release(&rg_tuple);
     }
 
@@ -97,6 +101,10 @@ int main(int argc, char **argv)
         if (status.op_status != OP_STATE_SUCCESS) {
             return_code = EIO;
             info_printf(lio_ifd, 0, "Failed with directory %s\n", tuple->path);
+        } else if (status.error_code == 0) {  //** Nothing matched so it's missing or not a directory
+            ftype = lio_exists(tuple->lc, tuple->creds, tuple->path);
+            return_code = (ftype > 0) ? ENOTDIR : ENOENT;
+            info_printf(lio_ifd, 0, "Failed with directory %s: %s\n", tuple->path, (ftype > 0) ? "Not a directory" : "No such file or directory");
         }
 
         lio_path_release(tuple); tbx_free(tuple);
