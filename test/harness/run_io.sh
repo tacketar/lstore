@@ -35,7 +35,8 @@
 #**   fuse      posix_test on both FUSE APIs
 #**   cache     size_test, trunc_test, sysstats_test, clone_test, fscopy_test, fsrange_test, conc_test, leak_test,
 #**             stats_test, every range_test case, copy_test.sh, put_test.sh in both areas, dio_test (reads with ranges
-#**             past the buffer's end) in both areas with the config as it is, min_direct and cache-direct
+#**             past the buffer's end) in both areas with the config as it is, min_direct and cache-direct,
+#**             blacklist_test (blacklisted and failing RIDs, on 6+3 JErasure files) in both areas
 #**   crypt     crypt_unit (the encryption at rest code on its own, with known answers), crypt_test.sh (lio_inspect's
 #**             check modes on files in both areas and on encrypted files with n_shift=1 and with no n_shift)
 #**   linear    linear_test.sh (the linear segment on the depots: plain, encrypted, from segment_linear_create(), and one
@@ -45,6 +46,8 @@
 #**             IBP client's and the depot's loops, a failed client handshake, sock_config on a connected stream and
 #**             a negative timeout; on a local port with no server), chk_test (stream checksums, plain and encrypted,
 #**             with writes in pieces, a stalled reader and a byte corrupted on the wire)
+#**   gop       gop_test (gop ops and ques on their own with no server: failures of every kind reaching the que, ops
+#**             only running once, ques with 1 task, auto destroy, timed waits, a full portal and threads sharing a que)
 #**   toolbox   from the LStore build (BUILD_TESTS=ON): range_stack_test (the range lists lio_inspect keeps its bad
 #**             ranges in, merged and overlap only, bad input and an empty list), que_test (the que's order, bulk calls,
 #**             finished ques, TBX_QUE_BLOCK waits, how closedir stops its readdir thread, timed waits), pigeon_test
@@ -216,6 +219,13 @@ cache() {
         grep -a ' WRONG: ' "$HT_OUT/dio_test.out" | head -${LINES_MAX:-3} | cut -c1-160
         ht_lio lio_rm "$f" > /dev/null 2>&1
     done; done
+    echo "=== blacklisted and failing RIDs, assuming 6+3 JErasure files"
+    for a in normal encrypted; do
+        f=@:$(ht_area $a)/blacklist_test_$t.dat
+        echo "blacklist_test $a: $(timeout 600 "$HT_BIN/blacklist_test" -c "$HT_CFG" -log "$HT_OUT/blacklist_test.log" --ini-hint-add lio/blacklist=blacklist "$f" > "$HT_OUT/blacklist_test.out" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$HT_OUT/blacklist_test.out" | head -2 | tr '\n' ' ')")"
+        grep -a ' WRONG ' "$HT_OUT/blacklist_test.out" | head -${LINES_MAX:-3} | cut -c1-160
+        ht_lio lio_rm "$f" > /dev/null 2>&1
+    done
 }
 
 crypt() {
@@ -240,6 +250,14 @@ net() {
             grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
         fi
     done
+}
+gop() {
+    echo "=== gop ops and ques"
+    local p o=$HT_OUT/gop_test.out
+    if p=$(ht_prog gop_test); then
+        echo "gop_test: $(timeout 300 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
 }
 toolbox() {
     echo "=== toolbox code on its own"
@@ -284,7 +302,7 @@ rw() {
 }
 
 for p in race_test append_test open_test posix_test wrap_test wfifo_test hit_test ppage_test user_test sym_test psym_test; do ht_prog $p > /dev/null || exit 1; done
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear net toolbox counters rw)
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear net gop toolbox counters rw)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }
