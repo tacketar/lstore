@@ -162,7 +162,7 @@ open() {
 }
 wrapper() {
     echo "=== wrapper"
-    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges creatrace position xattr; do
+    for x in "" "$ON"; do for d in normal encrypted; do for m in trunc append readonly seekend edges creatrace position xattr links; do
         WRAP_HINT="$x" "$H/wrap.sh" "$HT_BIN/posix_test" "$HT_WRAP_PREFIX$(ht_area $d)/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT|Sanitizer:' | tr '\n' '|'; echo
     done; done; done
     #** The work queue takes threads sharing a descriptor through another path
@@ -188,7 +188,7 @@ fuse() {
     echo "=== FUSE"
     for api in low high; do
         "$H/fuse.sh" start $api io > /dev/null || { echo "$api: mount failed"; continue; }
-        for m in trunc append readonly seekend edges creatrace position xattr; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
+        for m in trunc append readonly seekend edges creatrace position xattr links; do timeout 120 "$HT_BIN/posix_test" "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat" $m $([ $m$api = linkshigh ] && echo hl) 2>&1 | grep -aE 'WRONG|RESULT' | tr '\n' '|'; echo; done
         rm -f "$(ht_mnt io)$HT_NORMAL/posix_test_$HT_TAG.dat"; "$H/fuse.sh" stop io | grep -v unmounted
     done
 }

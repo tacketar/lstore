@@ -58,7 +58,9 @@ int main(int argc, char **argv)
     tgt[0] = '\0'; for (i=0; i<=depth; i++) strcat(tgt, (i == 0) ? ".." : "/..");
 
     if (strcmp(m, "mk") == 0) {
-        gop_sync_exec(lio_symlink_object_gop(lio_gc, lio_gc->creds, tgt, lnk, NULL));
+        //** lio_symlink_object_gop() removes a link whose target can't be opened, so just make the link itself
+        r = gop_sync_exec(lio_gc->os->symlink_object(lio_gc->os, lio_gc->creds, tgt, lnk, NULL));
+        check("mk", r == OP_STATE_SUCCESS, lnk, (r == OP_STATE_SUCCESS) ? "made" : "can't make it");
         printf("made %s -> %s\n", lnk, tgt);
     } else if (strcmp(m, "chk") == 0) {
         printf("object service %s\n", lio_gc->os->type);

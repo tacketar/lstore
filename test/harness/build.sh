@@ -78,6 +78,10 @@ for n in "${names[@]}"; do
     if [ "$n" = gop_test ]; then
         xinc="$(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/gop/CMakeFiles/gop.dir/flags.make" 2>/dev/null | head -1)"
     fi
+    #** core_os_test frees strings liblio made, so it needs the memory tracking define, if liblio has it
+    if [ "$n" = core_os_test ]; then
+        xinc="$(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
+    fi
     if gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 && \
        gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
         rm -f "$HT_BIN/$n.o"; echo "built $n"

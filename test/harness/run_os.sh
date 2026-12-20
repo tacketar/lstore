@@ -5,6 +5,8 @@
 #**   faults    os_test with one failure injected in the client, at every listing end, lock state read, open and close
 #**             each suite makes in turn.  Each run has to finish without a hang, a leak, a sanitizer error, or
 #**             leaving anything behind.  About 7 minutes
+#**   core      core_os_test: creates, removes, moves, links and lio_fsck repairs of objects with missing or bad
+#**             attributes, with leak checking, and lio_rmdir exit codes and regex paths
 #**   inode     lio_inode_mgmt: builds an inode DB of a small tree in $HT_WORK, looks every object up, deletes one, and
 #**             checks a missing start directory and a missing DB exit 1.  Then merges changelog entries for objects
 #**             that moved, were renamed or removed, looks up through the in-memory LUT, and checks 0 shards is refused.
@@ -32,6 +34,8 @@
 #**             on this host with inode_path set, and skips otherwise.  INODE_LIVE_SECS sets how long the load runs
 #**             (180).  The merge reads the changelog_name and writes the mergelog_name in the server's config, so start
 #**             it with those in $HT_WORK (see the README).  About 4 minutes
+#**   attrs     An attribute that can't be stored keeps its old value, os.append, how many names a remove reports, and files
+#**             linked and removed at once.  osl.sh osattr runs the server's object service code in-process
 #**   escapes   Paths, attribute names and attribute links that lead out of where they should.  osl.sh osesc runs the
 #**             object service in-process, plain and through the attribute cache: paths above the root or through a
 #**             symlink that leads out, attribute names with a / or that are . or .., in every call that takes one,
@@ -431,6 +435,59 @@ escapes() {
     "$HT_HOME/esc.sh" normal
 }
 
+attrs() {
+    echo "=== storing attributes, and the names a remove reports"
+    local m
+    for m in plain tc; do NAME=osattr_$m "$HT_HOME/osl.sh" osattr $m 0 1 > "$HT_OUT/osattr_$m.out" 2>&1 & done
+    SHARD=1 NAME=osattr_shard "$HT_HOME/osl.sh" osattr plain 0 1 > "$HT_OUT/osattr_shard.out" 2>&1 &
+    wait
+    cat "$HT_OUT/osattr_plain.out" "$HT_OUT/osattr_tc.out" "$HT_OUT/osattr_shard.out"
+}
+
+core() {
+    echo "=== core object calls"
+    local p o=$HT_OUT/core_os_test.out rc
+    p=$(ht_prog core_os_test) || return
+    fresh || { echo "core_os_test: couldn't make @:$D"; return; }
+    ASAN_OPTIONS=$LEAKS timeout 300 "$p" -c "$HT_CFG" -log "$HT_OUT/core_os_test.log" "@:$D" > "$o" 2>&1; rc=$?
+    echo "core_os_test: rc=$rc $(grep -a '^RESULT' "$o") $(problems "$o")"
+    grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-200
+    #** A glob that isn't valid should be an error and not a crash, and the next path still gets checked
+    o=$HT_OUT/fsck_glob.out
+    ht_lio lio_fsck -n "$D/x[" "$D" > "$o" 2>&1; rc=$?
+    if [ $rc -eq 22 ] && grep -aq "ERROR: processing path" "$o" && grep -aq "Processed: 1" "$o"; then
+        echo "lio_fsck with a bad glob: PASS"
+    else
+        echo "lio_fsck with a bad glob: FAIL rc=$rc $(ht_asan "$o")"
+    fi
+    #** lio_rmdir exit codes, like rmdir: removed 0, missing ENOENT, a file ENOTDIR, not empty EIO.  The regex mode
+    #** reports success when its remove works
+    local bad="" want got
+    ht_lio lio_mkdir "@:$D/rd" > /dev/null 2>&1; ht_lio lio_mkdir "@:$D/rf" > /dev/null 2>&1; ht_lio lio_touch "@:$D/rf/g" "@:$D/rg" > /dev/null 2>&1
+    for want in "rd 0" "rd 2" "rg 20" "rf 5"; do
+        o=$HT_OUT/rmdir.out; ht_lio lio_rmdir "@:$D/${want% *}" < /dev/null > "$o" 2>&1; got=$?
+        [ "$got" = "${want#* }" ] || bad="$bad ${want% *}: rc=$got wanted ${want#* };"
+        [ -n "$(ht_asan "$o")" ] && bad="$bad ${want% *}: $(ht_asan "$o");"
+    done
+    ht_lio lio_rmdir -rp "@:/no_such_top_level_dir" < /dev/null > "$o" 2>&1; got=$?
+    [ "$got" = 0 ] || bad="$bad regex mode: rc=$got;"
+    grep -aq "Failed\|Missing" "$o" && bad="$bad regex mode: $(grep -a "Failed\|Missing" "$o" | head -1);"
+    #** A regex path is matched a level at a time: rx[0-9] picks rx1 and rx2 but not ry or rx10.  A parent level can
+    #** be a regex too, and one that ends in $ doesn't get another
+    local names
+    names() { ht_lio lio_ls "$1" "$2" < /dev/null 2>/dev/null | grep -o "/r[xy][^ /]*" | tr -d / | sort | tr '\n' ' '; }
+    for want in rx1 rx2 ry rx10; do ht_lio lio_mkdir "@:$D/$want" > /dev/null 2>&1; done
+    got=$(names -rp "@:$D/rx[0-9]")
+    [ "$got" = "rx1 rx2 " ] || bad="$bad lio_ls -rp lists '$got';"
+    got=$(names -rp "@:$(dirname "$D")/(os)_test_$HT_TAG\$/r.1.?")
+    [ "$got" = "rx1 rx10 " ] || bad="$bad lio_ls -rp with a regex parent lists '$got';"
+    ht_lio lio_rmdir -rp "@:$D/rx[0-9]" < /dev/null > "$o" 2>&1; got=$?
+    [ "$got" = 0 ] && [ "$(names "@:$D/*")" = "rx10 ry " ] || bad="$bad lio_rmdir -rp: rc=$got left '$(names "@:$D/*")';"
+    [ -n "$(ht_asan "$o")" ] && bad="$bad lio_rmdir -rp: $(ht_asan "$o");"
+    echo "lio_rmdir exit codes: $([ -z "$bad" ] && echo PASS || echo "FAIL$bad")"
+    ht_lio lio_rm -rd 5 "@:$D" > /dev/null 2>&1
+}
+
 pacl() {
     echo "=== path ACL rules"
     local p o=$HT_OUT/pacl_test.out
@@ -439,7 +496,7 @@ pacl() {
     grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-200
 }
 
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults inode inode_race create escapes pacl inode_live)
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults core inode inode_race create escapes attrs pacl inode_live)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }

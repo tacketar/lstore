@@ -1,7 +1,9 @@
 //** Plain POSIX checks for O_TRUNC on an open file, O_APPEND via fcntl, failed writes, lseek from the end, edge cases
 //** (negative sizes and offsets, 0 byte writes, opening without O_CREAT, O_RDONLY|O_CREAT|O_EXCL), and the file position
 //** (pread() and pwrite() leave it alone, threads sharing a descriptor, counts too big for a ssize_t).
-//** Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper.   usage: posix_test FILE trunc|append|readonly|seekend|edges|position|xattr
+//** Runs on a local disk, FUSE, or with the LD_PRELOAD wrapper.   usage: posix_test FILE trunc|append|readonly|seekend|edges|position|xattr|links
+//** links takes a 3rd option, hl, for high-level FUSE.  Each name has its own inode number there and libfuse hides an open file
+//** that's being renamed over before it does the rename, so that case is skipped
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
 static int nfail = 0, n = 0;
@@ -285,6 +288,46 @@ static void xattrs()
     close(fd);
 }
 
+//** stat() of a symlink is what it points to, lstat() is the link, and stat() of a broken one fails.  Then renaming a hard
+//** link over another name of the same file, which does nothing
+static void links(int hl)
+{
+    static char p[7][5000]; const char *e[] = { ".link", ".link2", ".dir", ".dlink", ".broken", ".hard", ".other" }; struct stat t, s; int i, fd, h; long r;
+    for (i=0; i<7; i++) { snprintf(p[i], sizeof(p[i]), "%s%s", f, e[i]); unlink(p[i]); rmdir(p[i]); }
+    fill(5000); check("make the directory", mkdir(p[2], 0755) == 0, errno, 0); sleep(2);  //** So the links have other times
+    check("make the links", (symlink(f, p[0]) == 0) && (symlink(p[0], p[1]) == 0) && (symlink(p[2], p[3]) == 0) && (symlink(p[6], p[4]) == 0), errno, 0);
+    r = stat(f, &t); check("stat() of the file", (r == 0) && S_ISREG(t.st_mode) && (t.st_size == 5000), t.st_size, 5000);
+    #define SAME(what, call) memset(&s, 0, sizeof(s)); r = (call); check(what, r == 0, r, 0); check("   type and permissions", s.st_mode == t.st_mode, s.st_mode, t.st_mode); \
+        check("   size", s.st_size == t.st_size, s.st_size, t.st_size); check("   inode", s.st_ino == t.st_ino, s.st_ino, t.st_ino); check("   links", s.st_nlink == t.st_nlink, s.st_nlink, t.st_nlink); \
+        check("   modify time", s.st_mtime == t.st_mtime, s.st_mtime, t.st_mtime)
+    SAME("stat() of a link to the file", stat(p[0], &s)); SAME("fstatat() of it", fstatat(AT_FDCWD, p[0], &s, 0)); SAME("stat() of a link to the link", stat(p[1], &s));
+    r = stat(p[2], &t); check("stat() of the directory", (r == 0) && S_ISDIR(t.st_mode), t.st_mode, S_IFDIR); SAME("stat() of a link to the directory", stat(p[3], &s));
+    for (i=0; i<5; i++) if (i != 2) { memset(&s, 0, sizeof(s)); r = lstat(p[i], &s); check("lstat() of a link is the link", (r == 0) && S_ISLNK(s.st_mode), s.st_mode, S_IFLNK); }
+    r = fstatat(AT_FDCWD, p[0], &s, AT_SYMLINK_NOFOLLOW); check("fstatat() with AT_SYMLINK_NOFOLLOW too", (r == 0) && S_ISLNK(s.st_mode), s.st_mode, S_IFLNK);
+    errno = 0; r = stat(p[4], &s); check("stat() of a broken link is ENOENT", (r == -1) && (errno == ENOENT), (r == -1) ? errno : r, ENOENT);
+
+    ERRNO("symlink() over a file", symlink(p[2], f), EEXIST); ERRNO("link() of a missing file", link(p[6], p[5]), ENOENT);
+    check("make a hard link", link(f, p[5]) == 0, errno, 0); ERRNO("link() over a name that's there", link(f, p[5]), EEXIST); ERRNO("   and itself", link(f, f), EEXIST);
+    { static char nd[5100]; snprintf(nd, sizeof(nd), "%s.nodir/a", f); ERRNO("link() into a missing directory", link(f, nd), ENOENT); ERRNO("symlink() into a missing directory", symlink(f, nd), ENOENT); } r = stat(p[5], &t); check("   it has 2 links", t.st_nlink == 2, t.st_nlink, 2); r = stat(f, &t); SAME("stat() of a link to the hard linked file", stat(p[0], &s));
+    for (h=0; h<(hl ? 1 : 2); h++) {
+        fd = (h) ? open(p[5], O_RDWR) : -1;
+        r = rename(f, p[5]); check(h ? "rename over its other name, which is open" : "rename over its other name", r == 0, r, 0);
+        r = lstat(f, &s); check("   the 1st name is there", (r == 0) && (s.st_nlink == 2), (r == 0) ? (long)s.st_nlink : -1, 2); r = lstat(p[5], &s); check("   so is the 2nd", (r == 0) && (s.st_nlink == 2), (r == 0) ? (long)s.st_nlink : -1, 2);
+        if (fd >= 0) { check("   and it's still the same open file", fsize(fd) == 5000, fsize(fd), 5000); close(fd); }
+        check_file("   contents", 'A', 5000);
+    }
+    fd = open(p[6], O_CREAT|O_WRONLY, 0644); r = write(fd, "other", 5); close(fd); r = rename(p[5], p[6]); check("rename a hard link over another file", r == 0, r, 0);
+    r = lstat(p[5], &s); check("   the old name is gone", r == -1, r, -1); r = stat(p[6], &s); check("   and it's the file", (r == 0) && (s.st_size == 5000) && (s.st_nlink == 2), s.st_size, 5000);
+    check("   stat() of the link that was broken works now", (stat(p[4], &s) == 0) && (s.st_size == 5000), s.st_size, 5000);
+
+    //** Renaming onto itself.  .dir/self and .dlink/self are the same file
+    static char a[2][5100]; snprintf(a[0], sizeof(a[0]), "%s/self", p[2]); snprintf(a[1], sizeof(a[1]), "%s/self", p[3]);
+    r = rename(f, f); check("rename to the same name", r == 0, (r == 0) ? 0 : errno, 0); check_file("   contents", 'A', 5000);
+    r = rename(f, a[0]); check("move it into the directory", r == 0, r, 0); r = rename(a[0], a[1]); check("rename to itself through the symlinked directory", r == 0, (r == 0) ? 0 : errno, 0);
+    r = rename(a[1], a[0]); check("   and back", r == 0, (r == 0) ? 0 : errno, 0); r = rename(a[0], f); check("move it back out", r == 0, (r == 0) ? 0 : errno, 0); check_file("   contents", 'A', 5000);
+    for (i=0; i<7; i++) { if (i == 2) rmdir(p[i]); else unlink(p[i]); }
+}
+
 int main(int argc, char **argv)
 {
     char b[100] = { 0 }; int fd; long r; struct iovec v[2] = { { b, 50 }, { b+50, 50 } };
@@ -294,6 +337,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[2], "seekend")) { seek_end(5000); seek_end(3000000); }
     if (!strcmp(argv[2], "edges")) edges();
     if (!strcmp(argv[2], "xattr")) xattrs();
+    if (!strcmp(argv[2], "links")) links((argc > 3) && !strcmp(argv[3], "hl"));
     if (!strcmp(argv[2], "creatrace")) creat_race((argc > 3) ? atoi(argv[3]) : 20);
     if (!strcmp(argv[2], "position")) { position(5000); position(3000000); }
     if (!strcmp(argv[2], "readonly")) {

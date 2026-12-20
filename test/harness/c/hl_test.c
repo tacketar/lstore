@@ -313,7 +313,7 @@ static void rotest()
         g = n ? fo(A) : NULL; if (g && (h != 3)) { check(g->fh != f->fh, "%s: same handle", d); check(fsgood(g, (x == 2) ? 'm' : 'n', sz+1234), "%s: new file is wrong", d); }
         check(lio_fs_close(fs, f) == 0, "%s: close old", d); if (f2) check(lio_fs_close(fs, f2) == 0, "%s: close new", d); if (g) check(lio_fs_close(fs, g) == 0, "%s: close new 2", d);
         if (h == 3) check(good(A, sz, (w & 2) ? 'c' : (w & 1) ? 'b' : 'a'), "%s: FILE DAMAGED", d); else check(good(A, sz+1234, (x == 2) ? 'm' : 'n'), "%s: NEW FILE DAMAGED", d);
-        check(ex(X) == 0, "%s: old name is still there", d); if (h == 1) check(good(H, sz, (w & 2) ? 'c' : (w & 1) ? 'b' : 'a'), "%s: OLD FILE'S OTHER NAME DAMAGED", d); if (h == 2) check(good(H, sz+1234, (x == 2) ? 'm' : 'n'), "%s: NEW FILE'S OTHER NAME DAMAGED", d);
+        if (h == 3) check(good(X, sz, (w & 2) ? 'c' : (w & 1) ? 'b' : 'a'), "%s: the other name is gone or wrong.  Like rename() it's left alone", d); else check(ex(X) == 0, "%s: old name is still there", d); if (h == 1) check(good(H, sz, (w & 2) ? 'c' : (w & 1) ? 'b' : 'a'), "%s: OLD FILE'S OTHER NAME DAMAGED", d); if (h == 2) check(good(H, sz+1234, (x == 2) ? 'm' : 'n'), "%s: NEW FILE'S OTHER NAME DAMAGED", d);
         check((isopen() == 0) && !lio_fs_is_open(fs, X), "%s: still shows as open", d); check((l = lfsleft()) == 0, "%s: %d left in /.lfs", d, l); if (s && e && ((h == 0) || (h == 2))) check(!readable(e, sz), "%s: the old data wasn't freed", d); if (e) tbx_free(e);
     }
     cleanup();
