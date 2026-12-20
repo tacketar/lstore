@@ -272,6 +272,12 @@ toolbox() {
         fi
     done
 
+    o=$HT_OUT/thread_pool_test.out
+    if p=$(ht_prog thread_pool_test); then
+        echo "thread_pool_test: $(timeout 120 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+
     #** test_que: 4 producers and 4 consumers with dt 0, then 8 and 2 with bulk calls and TBX_QUE_BLOCK (123456789)
     p=$HT_BUILD/test_que; o=$HT_OUT/test_que.out
     for x in "--que 16 --dt 0 --np 4 --nc 4 --ntasks 200000" "--que 3 --dt 123456789 --np 8 --nc 2 --np_bulk 2 --nc_bulk 3 --ntasks 100000"; do

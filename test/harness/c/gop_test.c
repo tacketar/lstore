@@ -23,10 +23,24 @@
 //**   claim     A task started, or waited on, by one thread as another starts the que it's in
 //**   sub       Ques without tasks that are started, or waited on, by one thread as another starts the que they're in
 //**   random    Random trees of ques and tasks, some added during the wait, already running or empty, against a model
+//**   small     Several threads queueing lots of tasks on small thread pools.  The tasks start others, down to the most the
+//**             pool allows, and wait on them every way there is.  They can't deadlock, use more threads than the pool
+//**             has, or lose their overflow slot while running
+//**   depth     Tasks nested past the pool's max depth don't write outside the stats
+//**   shutdown  Tasks that start others, with and without waiting on them, as their thread pool is destroyed, and
+//**             destroying one with tasks waiting.  All of them have to run
+//**   fifo      Tasks waiting on a full thread pool run in the order they were started
+//**   reuse     Tasks that are started, reset, and then run by the wait leave the thread pool's counts alone
+//**   cycle     Creating and destroying the only thread pool more times than there are thread keys
+//**   together  Threads creating and destroying the first thread pools at the same time
+//**   nothread  When threads can't be started, starting a task doesn't wait, even if the caller has a lock the running
+//**             tasks need, and a pool with all its threads waiting on queued tasks gets more once they can be
 //**   restart   gop_shutdown() while a dummy op completes, then gop_init_opque_system() and using dummy ops again
 //** The program aborts if a case takes over 60 s since a lost wakeup or a task that never runs hangs it.
 //** usage: gop_test [seed [case]]      Defaults: seed 1, all the cases
 
+#include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +48,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <apr_thread_proc.h>
 #include <apr_time.h>
 #include <gop/gop.h>
 #include <gop/opque.h>
@@ -50,6 +65,16 @@ static uint64_t rs;
 static uint64_t rnd(uint64_t n) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return(rs % n); }
 
 static gop_thread_pool_context_t *tpc;
+
+//** LStore uses this to make all its threads since the program exports its symbols
+static atomic_int no_threads;
+__attribute__((visibility("default"))) apr_status_t apr_thread_create(apr_thread_t **t, apr_threadattr_t *a, apr_thread_start_t fn, void *d, apr_pool_t *p)
+{
+    static _Atomic(__typeof__(apr_thread_create) *) real;
+    if (!atomic_load(&real)) atomic_store(&real, dlsym(RTLD_NEXT, "apr_thread_create"));
+    if (atomic_load(&no_threads)) return(EAGAIN);
+    return(atomic_load(&real)(t, a, fn, d, p));
+}
 static int st[] = { OP_STATE_FAILURE, OP_STATE_RETRY, OP_STATE_DEAD, OP_STATE_TIMEOUT, OP_STATE_INVALID_HOST, OP_STATE_CANT_CONNECT, OP_STATE_ERROR };
 static const char *st_name[] = { "FAILURE", "RETRY", "DEAD", "TIMEOUT", "INVALID_HOST", "CANT_CONNECT", "ERROR" };
 #define N_ST 7
@@ -641,6 +666,392 @@ static void do_freed()
     CHECK(bad == 0, "gop_auto_destroy_exec() on something running: %d of %d didn't run and get freed once", bad, N);
 }
 
+//** The tasks know how deep they really are.  Those made ahead of time by the main thread are "given" to another task to run
+typedef struct { int lvl, max; unsigned int seed; gop_op_generic_t *gop, *given; } small_t;
+static atomic_int small_made, small_ran, small_slot, small_deep, small_live, small_live_max;
+static gop_op_status_t small_fn(void *arg, int id);
+static void small_free(void *arg) { tbx_free(arg); }
+
+static gop_op_generic_t *small_op(int lvl, int max, unsigned int seed, gop_op_generic_t *given)
+{
+    small_t *s;
+    tbx_type_malloc_clear(s, small_t, 1);
+    s->lvl = lvl; s->max = max; s->seed = seed; s->given = given;
+    s->gop = gop_tp_op_new(tpc, NULL, small_fn, s, small_free, 1);
+    atomic_fetch_add(&small_made, 1);
+    return(s->gop);
+}
+
+static gop_op_status_t small_fn(void *arg, int id)
+{
+    small_t *s = arg;
+    gop_thread_pool_op_t *op = gop_get_tp(s->gop);
+    gop_op_generic_t *c[3], *g;
+    gop_opque_t *q;
+    unsigned int seed = s->seed;
+    int i, n, how, slot = op->overflow_slot, mine;
+
+    n = atomic_fetch_add(&small_live, 1) + 1;
+    if (n > atomic_load(&small_live_max)) atomic_store(&small_live_max, n);
+    if (op->depth > s->max) atomic_fetch_add(&small_deep, 1);
+    mine = (slot >= 0) ? (__atomic_load_n(&tpc->overflow_running_depth[slot], __ATOMIC_SEQ_CST) == op->depth) : 0;
+    if (rand_r(&seed) % 4 == 0) usleep(rand_r(&seed) % 100);
+
+    if (s->given) {    //** Either hand it further down or start it here.  It has 1 level below it
+        if (s->lvl < s->max-2) {
+            g = small_op(s->lvl+1, s->max, rand_r(&seed), s->given);
+        } else {
+            g = s->given;
+        }
+        if (rand_r(&seed) & 1) gop_start_execution(g);
+        gop_waitall(g);
+        gop_free(g, OP_DESTROY);
+    } else if (s->lvl < s->max) {
+        n = 1 + rand_r(&seed) % 3;
+        how = rand_r(&seed) % 5;
+        for (i=0; i<n; i++) c[i] = small_op(s->lvl+1, s->max, rand_r(&seed), NULL);
+        if (how == 0) {          //** Start them all and then wait
+            for (i=0; i<n; i++) gop_start_execution(c[i]);
+            for (i=0; i<n; i++) { gop_waitall(c[i]); gop_free(c[i], OP_DESTROY); }
+        } else if (how == 1) {   //** One at a time, run by this thread
+            for (i=0; i<n; i++) gop_sync_exec(c[i]);
+        } else if (how < 4) {    //** In a que
+            q = gop_opque_new();
+            for (i=0; i<n; i++) gop_opque_add(q, c[i]);
+            if (how == 2) opque_start_execution(q);
+            opque_waitall(q);
+            gop_opque_free(q, OP_DESTROY);
+        } else {                 //** Don't wait on them.  This thread can end up running them
+            for (i=0; i<n; i++) { gop_set_auto_destroy(c[i], 1); gop_start_execution(c[i]); }
+        }
+    }
+
+    if ((mine) && (__atomic_load_n(&tpc->overflow_running_depth[slot], __ATOMIC_SEQ_CST) != op->depth)) atomic_fetch_add(&small_slot, 1);
+    atomic_fetch_sub(&small_live, 1);
+    atomic_fetch_add(&small_ran, 1);
+    return(gop_success_status);
+}
+
+typedef struct { gop_op_generic_t **g; int n; } small_thread_t;
+static void *small_thread(void *arg)
+{
+    small_thread_t *t = arg;
+    int i;
+    for (i=0; i<t->n; i++) gop_start_execution(t->g[i]);
+    for (i=0; i<t->n; i++) { gop_waitall(t->g[i]); gop_free(t->g[i], OP_DESTROY); }
+    return(NULL);
+}
+
+static void do_small()
+{
+    static const int cfg[][2] = { {1, 3}, {5, 4}, {6, 5}, {8, 6}, {12, 4}, {20, 10} };  //** Max threads and depth
+    gop_thread_pool_context_t *tpc_main = tpc;
+    gop_op_generic_t *g[4][100];
+    small_thread_t t[4];
+    pthread_t th[4];
+    int i, j, k, r, max, used;
+
+    for (k=0; k<6; k++) {
+        max = (cfg[k][1] > 6) ? 6 : cfg[k][1];  //** Don't let the number of tasks explode
+        tpc = gop_tp_context_create("small", 1, cfg[k][0], cfg[k][1]);
+        atomic_store(&small_made, 0); atomic_store(&small_ran, 0); atomic_store(&small_slot, 0); atomic_store(&small_deep, 0);
+        atomic_store(&small_live_max, 0);
+        for (r=0; r<4; r++) {
+            alarm(60);
+            for (i=0; i<4; i++) {
+                for (j=0; j<100; j++) {
+                    g[i][j] = ((j % 4 == 0) && (max > 2)) ? small_op(1, max, rnd(1<<30), small_op(max-1, max, rnd(1<<30), NULL)) :
+                        small_op(1 + ((r & 1) ? rnd(max) : 0), max, rnd(1<<30), NULL);
+                }
+                t[i].g = g[i]; t[i].n = 100;
+                pthread_create(&th[i], NULL, small_thread, &t[i]);
+            }
+            for (i=0; i<4; i++) pthread_join(th[i], NULL);
+            for (i=0; (i<30000) && ((atomic_load(&small_ran) < atomic_load(&small_made)) || (tbx_atomic_get(tpc->n_running) != 0)); i++) usleep(1000);
+        }
+        CHECK(atomic_load(&small_ran) == atomic_load(&small_made), "pool of %d depth %d: %d of %d tasks ran", cfg[k][0], cfg[k][1], atomic_load(&small_ran), atomic_load(&small_made));
+        CHECK(atomic_load(&small_slot) == 0, "pool of %d depth %d: %d overflow slots cleared while in use", cfg[k][0], cfg[k][1], atomic_load(&small_slot));
+        CHECK(atomic_load(&small_deep) == 0, "pool of %d depth %d: %d tasks deeper than they should be", cfg[k][0], cfg[k][1], atomic_load(&small_deep));
+        CHECK((tbx_atomic_get(tpc->n_running) == 0) && (tbx_atomic_get(tpc->n_overflow) == 0), "pool of %d depth %d: %ld running and %ld waiting when done",
+            cfg[k][0], cfg[k][1], (long)tbx_atomic_get(tpc->n_running), (long)tbx_atomic_get(tpc->n_overflow));
+        for (i=0, used=0; i<tpc->recursion_depth; i++) used += (tpc->overflow_running_depth[i] != -1);
+        CHECK(used == 0, "pool of %d depth %d: %d overflow slots still used when done", cfg[k][0], cfg[k][1], used);
+        CHECK(tbx_atomic_get(tpc->n_overflow_total) > 0, "pool of %d depth %d never filled up", cfg[k][0], cfg[k][1]);
+        i = tbx_thread_pool_threads_high_count(tpc->tp);
+        CHECK(i <= tpc->max_threads, "pool of %d depth %d: used %d threads with a max of %d", cfg[k][0], cfg[k][1], i, tpc->max_threads);
+        gop_tp_context_destroy(tpc);
+    }
+    tpc = tpc_main;
+}
+
+//-------------------------------------------------------------------------
+static gop_op_status_t nest_fn(void *arg, int id)
+{
+    intptr_t n = (intptr_t)arg;
+    gop_op_generic_t *g;
+
+    if (n > 0) {
+        g = gop_tp_op_new(tpc, NULL, nest_fn, (void *)(n-1), NULL, 1);
+        gop_start_execution(g);
+        gop_waitall(g);
+        gop_free(g, OP_DESTROY);
+    }
+    atomic_fetch_add(&small_ran, 1);
+    return(gop_success_status);
+}
+
+static void do_depth()
+{
+    gop_thread_pool_context_t *tpc_main = tpc;
+    gop_op_generic_t *g;
+    int64_t total = 0;
+    int i;
+
+    tpc = gop_tp_context_create("depth", 1, 40, 3);
+    atomic_store(&small_ran, 0);
+    g = gop_tp_op_new(tpc, NULL, nest_fn, (void *)19, NULL, 1);
+    gop_start_execution(g);
+    gop_waitall(g);
+    gop_free(g, OP_DESTROY);
+    CHECK(atomic_load(&small_ran) == 20, "%d of 20 nested tasks ran", atomic_load(&small_ran));
+    for (i=0; i<tpc->recursion_depth; i++) total += tbx_atomic_get(tpc->depth_total[i]);
+    CHECK(total <= 20, "20 nested tasks counted as %ld", (long)total);
+    gop_tp_context_destroy(tpc);
+    tpc = tpc_main;
+}
+
+//-------------------------------------------------------------------------
+static gop_op_generic_t *shut_gop;
+static atomic_int shut_running;
+static gop_op_status_t shut_fn(void *arg, int id)
+{
+    atomic_store(&shut_running, 1);
+    usleep(100000);
+    gop_start_execution(shut_gop);
+    if (arg) gop_waitall(shut_gop);
+    return(gop_success_status);
+}
+
+static void do_shutdown()
+{
+    gop_thread_pool_context_t *tpc_main = tpc;
+    gop_op_generic_t *g;
+    task_t t, many[200];
+    int i, n;
+
+    for (i=0; i<4; i++) {
+        tpc = gop_tp_context_create("shutdown", 1, 10, 3);
+        atomic_store(&shut_running, 0);
+        shut_gop = task(&t, 0, OP_STATE_SUCCESS);
+        g = gop_tp_op_new(tpc, NULL, shut_fn, (void *)(intptr_t)(i & 1), NULL, 1);
+        gop_start_execution(g);
+        while (!atomic_load(&shut_running)) usleep(100);
+        gop_tp_context_destroy(tpc);
+        gop_waitall(g);
+        gop_free(g, OP_DESTROY);
+        CHECK(atomic_load(&t.runs) == 1, "task started during the destroy%s ran %d times", (i & 1) ? " and waited on" : "", atomic_load(&t.runs));
+        gop_free(shut_gop, OP_DESTROY);
+    }
+
+    tpc = gop_tp_context_create("shutdown", 1, 8, 3);
+    for (i=0; i<200; i++) { g = task(&many[i], 500, OP_STATE_SUCCESS); gop_set_auto_destroy(g, 1); gop_start_execution(g); }
+    gop_tp_context_destroy(tpc);
+    for (i=0, n=0; i<200; i++) n += ((atomic_load(&many[i].runs) == 1) && (atomic_load(&many[i].freed) == 1));
+    CHECK(n == 200, "%d of 200 tasks ran before the destroy finished", n);
+    tpc = tpc_main;
+}
+
+//-------------------------------------------------------------------------
+static atomic_int fifo_go, fifo_n;
+static int fifo_order[400];
+static gop_op_status_t fifo_fn(void *arg, int id)
+{
+    intptr_t n = (intptr_t)arg;
+    if (n < 0) {
+        while (!atomic_load(&fifo_go)) usleep(100);
+    } else {
+        fifo_order[n] = atomic_fetch_add(&fifo_n, 1);
+        usleep(50);
+    }
+    return(gop_success_status);
+}
+
+static void do_fifo()
+{
+    gop_thread_pool_context_t *tpc_main = tpc;
+    gop_op_generic_t *g[402];
+    int i, total = 0;
+
+    //** This runs 1 at a time plus 1 from the overflow ops.  The first 2 block it until everything's waiting
+    tpc = gop_tp_context_create("fifo", 1, 4, 3);
+    atomic_store(&fifo_go, 0); atomic_store(&fifo_n, 0);
+    for (i=0; i<402; i++) {
+        g[i] = gop_tp_op_new(tpc, NULL, fifo_fn, (void *)(intptr_t)(i-2), NULL, 1);
+        gop_start_execution(g[i]);
+    }
+    CHECK(tbx_atomic_get(tpc->n_overflow) == 400, "%ld of 400 tasks waiting", (long)tbx_atomic_get(tpc->n_overflow));
+    atomic_store(&fifo_go, 1);
+    for (i=0; i<402; i++) { gop_waitall(g[i]); gop_free(g[i], OP_DESTROY); }
+    for (i=0; i<400; i++) total += abs(fifo_order[i] - i);
+    CHECK(total < 400*20, "400 waiting tasks ran %d places out of order on average", total/400);  //** It's 200 if they're backwards
+    gop_tp_context_destroy(tpc);
+    tpc = tpc_main;
+}
+
+//-------------------------------------------------------------------------
+static void do_reuse()
+{
+    gop_thread_pool_context_t *tpc_main = tpc;
+    gop_op_generic_t *g;
+    task_t t;
+    int i, bad = 0;
+
+    tpc = gop_tp_context_create("reuse", 1, 8, 3);
+    for (i=0; i<200; i++) {
+        g = task(&t, 0, OP_STATE_SUCCESS);
+        gop_start_execution(g); gop_waitall(g);
+        gop_reset(g); gop_waitall(g);
+        gop_reset(g); gop_start_execution(g); gop_waitall(g);
+        gop_free(g, OP_DESTROY);
+        if ((t.runs != 3) || (t.freed != 1)) bad++;
+    }
+    CHECK(bad == 0, "%d of 200 reused tasks didn't run 3 times", bad);
+    for (i=0; (i<5000) && (tbx_atomic_get(tpc->n_running) != 0); i++) usleep(1000);
+    CHECK(tbx_atomic_get(tpc->n_running) == 0, "%ld running after everything's finished", (long)tbx_atomic_get(tpc->n_running));
+    gop_tp_context_destroy(tpc);
+    tpc = tpc_main;
+}
+
+//-------------------------------------------------------------------------
+static void do_cycle()
+{
+    gop_op_generic_t *g;
+    task_t t;
+    int i, n = 0;
+
+    gop_tp_context_destroy(tpc);
+    for (i=0; i<1100; i++) {
+        tpc = gop_tp_context_create("cycle", 1, 8, 3);
+        g = task(&t, 0, OP_STATE_SUCCESS);
+        gop_start_execution(g); gop_waitall(g); gop_free(g, OP_DESTROY);
+        n += t.runs;
+        gop_tp_context_destroy(tpc);
+    }
+    CHECK(n == 1100, "%d of 1100 tasks ran", n);
+    tpc = gop_tp_context_create("gop_test", 2, 16, 4);
+}
+
+//-------------------------------------------------------------------------
+static pthread_barrier_t tog_b;
+static void *tog_thread(void *arg)
+{
+    gop_thread_pool_context_t *tp;
+    gop_op_generic_t *g;
+    intptr_t n = 0;
+    task_t t;
+    int i;
+
+    for (i=0; i<300; i++) {
+        pthread_barrier_wait(&tog_b);
+        tp = gop_tp_context_create("together", 1, 8, 3);
+        t.us = 0; t.status = OP_STATE_SUCCESS; atomic_store(&t.runs, 0); atomic_store(&t.freed, 0);
+        g = gop_tp_op_new(tp, NULL, task_fn, &t, task_free, 1);
+        gop_start_execution(g); gop_waitall(g); gop_free(g, OP_DESTROY);
+        n += atomic_load(&t.runs);
+        if (i & 1) pthread_barrier_wait(&tog_b);   //** Also destroy some while others are still being created
+        gop_tp_context_destroy(tp);
+    }
+    return((void *)n);
+}
+
+static void do_together()
+{
+    pthread_t th[4];
+    void *v;
+    int i, n = 0;
+
+    gop_tp_context_destroy(tpc);
+    pthread_barrier_init(&tog_b, NULL, 4);
+    for (i=0; i<4; i++) pthread_create(&th[i], NULL, tog_thread, NULL);
+    for (i=0; i<4; i++) { pthread_join(th[i], &v); n += (intptr_t)v; }
+    pthread_barrier_destroy(&tog_b);
+    CHECK(n == 1200, "%d of 1200 tasks ran", n);
+    tpc = gop_tp_context_create("gop_test", 2, 16, 4);
+}
+
+//-------------------------------------------------------------------------
+static pthread_mutex_t not_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int not_up, not_go;
+static gop_op_status_t not_lock_fn(void *arg, int id)
+{
+    atomic_store(&not_up, 1);
+    while (!atomic_load(&not_go)) usleep(100);
+    pthread_mutex_lock(&not_lock);
+    pthread_mutex_unlock(&not_lock);
+    return(gop_success_status);
+}
+
+static gop_op_status_t not_wait_fn(void *arg, int id)
+{
+    gop_op_generic_t *g = task(arg, 0, OP_STATE_SUCCESS);
+
+    atomic_store(&not_up, 1);
+    while (!atomic_load(&not_go)) usleep(100);
+    gop_start_execution(g);
+    gop_waitall(g);
+    gop_free(g, OP_DESTROY);
+    return(gop_success_status);
+}
+
+static void do_nothread()
+{
+    gop_thread_pool_context_t *tpc_main = tpc;
+    gop_op_generic_t *g, *g2;
+    apr_time_t dt;
+    task_t t;
+    int i;
+
+    //** Start a task with a lock the only thread needs
+    tpc = gop_tp_context_create("nothread", 1, 20, 3);
+    atomic_store(&not_up, 0); atomic_store(&not_go, 0);
+    g = gop_tp_op_new(tpc, NULL, not_lock_fn, NULL, NULL, 1);
+    gop_start_execution(g);
+    while (!atomic_load(&not_up)) usleep(100);
+    pthread_mutex_lock(&not_lock);
+    atomic_store(&not_go, 1);
+    atomic_store(&no_threads, 1);
+    g2 = task(&t, 0, OP_STATE_SUCCESS);
+    dt = apr_time_now();
+    gop_start_execution(g2);
+    dt = apr_time_now() - dt;
+    pthread_mutex_unlock(&not_lock);
+    CHECK(dt < 1000000, "starting a task without a thread for it took %ld ms", (long)dt/1000);
+    gop_waitall(g); gop_free(g, OP_DESTROY);
+    gop_waitall(g2); gop_free(g2, OP_DESTROY);
+    CHECK(atomic_load(&t.runs) == 1, "task started without a thread ran %d times", atomic_load(&t.runs));
+    gop_tp_context_destroy(tpc);   //** It may still be trying to get threads
+    atomic_store(&no_threads, 0);
+
+    //** The only thread waits on a task that needs another one
+    for (i=0; i<3; i++) {
+        tpc = gop_tp_context_create("nothread", 1, 20, 3);
+        atomic_store(&not_up, 0); atomic_store(&not_go, 0);
+        g = gop_tp_op_new(tpc, NULL, not_wait_fn, &t, NULL, 1);
+        gop_start_execution(g);
+        while (!atomic_load(&not_up)) usleep(100);
+        atomic_store(&no_threads, 1);
+        atomic_store(&not_go, 1);
+        usleep(200000);
+        CHECK(atomic_load(&t.runs) == 0, "the task waited on ran without a thread for it");
+        atomic_store(&no_threads, 0);
+        gop_waitall(g); gop_free(g, OP_DESTROY);
+        CHECK(atomic_load(&t.runs) == 1, "the task waited on ran %d times", atomic_load(&t.runs));
+        gop_tp_context_destroy(tpc);
+    }
+    tpc = tpc_main;
+}
+
+//-------------------------------------------------------------------------
 static void slow_cb(void *arg, int mode) { atomic_fetch_add(&n_cb, 1); usleep(50000); }
 static void do_restart()
 {
@@ -928,7 +1339,9 @@ int main(int argc, char **argv)
     struct { const char *name; void (*fn)(); } c[] = { {"status", do_status}, {"once", do_once}, {"times", do_times}, {"single", do_single},
         {"destroy", do_destroy}, {"timed", do_timed}, {"empty", do_empty}, {"late", do_late},
         {"coalesce", do_coalesce}, {"reset", do_reset}, {"race", do_race},
-        {"started", do_started}, {"freed", do_freed}, {"full", do_full}, {"claim", do_claim}, {"sub", do_sub}, {"random", do_random}, {"restart", do_restart} };
+        {"started", do_started}, {"freed", do_freed}, {"full", do_full}, {"claim", do_claim}, {"sub", do_sub}, {"random", do_random}, {"small", do_small},
+        {"depth", do_depth}, {"shutdown", do_shutdown}, {"fifo", do_fifo}, {"reuse", do_reuse}, {"cycle", do_cycle}, {"together", do_together}, {"nothread", do_nothread},
+        {"restart", do_restart} };
     int i, w, nc, nrun = 0;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
