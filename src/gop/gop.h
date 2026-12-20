@@ -39,8 +39,17 @@ struct gop_control_t {
     apr_thread_mutex_t *lock;  //** shared lock
     apr_thread_cond_t *cond;   //** shared condition variable
     tbx_pch_t  pch;   //** Pigeon coop hole for the lock and cond
+    gop_opque_t *reap;  //** Auto destroy que to free once the lock is released
 };
 
+typedef struct {            //** What's left to do, after releasing the locks, to finish starting a que
+    tbx_stack_t ops;        //** Callbacks of the ops to submit.  They're already flagged as started
+    gop_opque_t *empty;     //** Ques without any tasks, linked by the reap field in their control struct
+} gop_que_start_t;
+
+//** Flags the op as started and returns if it already was.  Only the caller that gets 0 can execute it.
+//** It's atomic since starting a que does this without the op's lock.
+#define _gop_claim(gop) __atomic_exchange_n(&((gop)->base.started_execution), 1, __ATOMIC_SEQ_CST)
 
 extern tbx_atomic_int_t _opque_counter;
 

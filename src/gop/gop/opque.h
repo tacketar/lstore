@@ -61,7 +61,7 @@ GOP_API void gop_shutdown();
 
 #define opque_set_status(q, val) gop_set_status(opque_get_gop(q), val)
 #define opque_get_status(q) gop_get_status(opque_get_gop(q))
-#define opque_completed_successfully(q) gop_completed_successfully(q)
+#define opque_completed_successfully(q) gop_completed_successfully(opque_get_gop(q))
 
 
 
@@ -74,6 +74,7 @@ struct gop_que_data_t {
     int nsubmitted;            //** Nunmber of submitted tasks (doesn't count sub q's)
     bool finished_submission;  //** No more tasks will be submitted so it's safe to free the data when finished
     bool direct_exec;          //** A wait is executing the que's only task directly
+    bool finishing_empty;      //** Somebody is already finishing this since it doesn't have any tasks
     gop_opque_t *opque;
 };
 

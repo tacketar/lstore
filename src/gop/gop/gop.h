@@ -42,6 +42,7 @@ typedef gop_op_status_t (*gop_op_send_phase_fn_t)(gop_op_generic_t *gop, tbx_ns_
 typedef gop_op_status_t (*gop_op_recv_phase_fn_t)(gop_op_generic_t *gop, tbx_ns_t *ns);
 typedef int (*gop_op_on_submit_fn_t)(tbx_stack_t *stack, tbx_stack_ele_t *gop_ele);
 typedef int (*gop_op_before_exec_fn_t)(gop_op_generic_t *gop);
+typedef void (*gop_op_on_drop_fn_t)(gop_op_generic_t *gop);
 typedef int (*gop_op_destroy_command_fn_t)(gop_op_generic_t *gop);
 
 enum gop_op_state_t {
@@ -182,6 +183,7 @@ struct gop_command_op_t {   //** Command operation
     gop_op_recv_phase_fn_t recv_phase;
     gop_op_on_submit_fn_t on_submit;
     gop_op_before_exec_fn_t before_exec;
+    gop_op_on_drop_fn_t on_drop;  //** Undoes on_submit for a pending op that is failed without being executed
     gop_op_destroy_command_fn_t destroy_command;
     tbx_stack_t  *coalesced_ops;                                  //** Stores any other coalesced ops
     tbx_atomic_int_t on_top;

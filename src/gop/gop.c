@@ -39,7 +39,12 @@
 #include "gop/types.h"
 
 //** Defined in opque.c
-void _opque_start_execution(gop_opque_t *que);
+void _opque_start_init(gop_que_start_t *start);
+void _opque_start_execution(gop_opque_t *que, gop_que_start_t *start);
+gop_op_generic_t *_opque_start_direct(gop_opque_t *que, gop_que_start_t *start);
+void _opque_start_finish(gop_que_start_t *start);
+int _gop_op_status(gop_op_generic_t *g);
+void _opque_reap(gop_opque_t *reap);
 void _opque_print_stack(tbx_stack_t *stack);
 extern tbx_pc_t *_gop_control;
 
@@ -89,6 +94,10 @@ char *gop_generate_host_id(char *my_name, char *exe_name, int heartbeat, int ran
         n = random_num;
     }
 
+    //** Make sure long names are terminated
+    hostname[sizeof(hostname)-1] = 0;
+    exe[sizeof(exe)-1] = 0;
+
     //** Form the identifier
     snprintf(buffer, sizeof(buffer), "%d:%s:%s-%d:%u", heartbeat, hostname, exe, getpid(), n);
 
@@ -97,13 +106,22 @@ char *gop_generate_host_id(char *my_name, char *exe_name, int heartbeat, int ran
 
 
 //*************************************************************
-//  gop_callback_append
+//  gop_callback_append - Adds a callback that's executed, with the gop locked, when it
+//     completes.  If it has already completed the callback is executed immediately.
 //*************************************************************
 
 void gop_callback_append(gop_op_generic_t *gop, gop_callback_t *cb)
 {
+    int finished;
+
     lock_gop(gop);
     callback_append(&(gop->base.cb), cb);
+    if (gop_get_type(gop) == Q_TYPE_QUE) {
+        finished = ((gop->q->nleft == 0) && (gop->q->nsubmitted > 0)) ? 1 : 0;
+    } else {
+        finished = gop->base.state;
+    }
+    if (finished) callback_single_execute(cb, _gop_op_status(gop));
     unlock_gop(gop);
 }
 
@@ -144,7 +162,8 @@ int gop_completed_successfully(gop_op_generic_t *g)
 }
 
 //*************************************************************
-// gop_get_next_finished - Returns the next completed tasks
+// gop_get_next_finished - Returns the next completed task or NULL if there aren't any.
+//    A single op is only returned once.
 //*************************************************************
 
 gop_op_generic_t *gop_get_next_finished(gop_op_generic_t *g)
@@ -154,9 +173,10 @@ gop_op_generic_t *gop_get_next_finished(gop_op_generic_t *g)
     lock_gop(g);
     if (gop_get_type(g) == Q_TYPE_QUE) {
         gop = (gop_op_generic_t *)tbx_stack_pop(g->q->finished);
+        if (gop) tbx_monitor_obj_ungroup_directed(gop_mo(g), gop_mo(gop));
     } else {
         gop = NULL;
-        if (g->base.failure_mode != OP_FM_GET_END) {
+        if ((g->base.state != 0) && (g->base.failure_mode != OP_FM_GET_END)) {
             g->base.failure_mode = OP_FM_GET_END;
             gop = g;
         }
@@ -226,18 +246,61 @@ int gop_tasks_left(gop_op_generic_t *g)
 }
 
 //*************************************************************
-// _gop_start_execution - Submit tasks for execution (No locking)
+// _gop_single_exec - Starts a single op unless somebody else already has.
+//    If direct=1 and it's supported then the op is executed in the calling thread
+//    and 1 is returned.  Otherwise it's submitted for execution and 0 is returned.
+//    NOTE: The op's lock shouldn't be held.  An auto destroy op may be gone on return.
 //*************************************************************
 
-void _gop_start_execution(gop_op_generic_t *g)
+static int _gop_single_exec(gop_op_generic_t *g, int direct)
 {
-    if (gop_get_type(g) == Q_TYPE_QUE) {
-        _opque_start_execution(g->q->opque);
-    } else if (g->base.started_execution == 0) {
-        log_printf(15, "gid=%d started_execution=%d\n", gop_get_id(g), g->base.started_execution);
-        g->base.started_execution = 1;
-        gop_op_submit(g);
+    int started;
+
+    lock_gop(g);
+    started = _gop_claim(g);
+    log_printf(15, "gid=%d started_execution=%d\n", gop_get_id(g), started);
+    unlock_gop(g);
+
+    if (started) return(0);
+
+    if ((direct) && (gop_op_sync_exec_enabled(g))) {
+        gop_op_sync_exec(g);
+        return(1);
     }
+
+    gop_op_submit(g);
+    return(0);
+}
+
+//*************************************************************
+// _gop_que_exec - Starts a que for a wait.  If there's only a single task it's
+//    executed directly if possible.
+//    NOTE: The que's lock should be held.  It's released while submitting or executing tasks.
+//*************************************************************
+
+static void _gop_que_exec(gop_op_generic_t *g)
+{
+    gop_op_generic_t *gop;
+    gop_que_start_t start;
+
+    _opque_start_init(&start);
+    gop = _opque_start_direct(g->q->opque, &start);
+    if (gop == NULL) {
+        unlock_gop(g);
+        _opque_start_finish(&start);
+        lock_gop(g);
+        return;
+    }
+
+    //** Tasks added while we're running this one are submitted since the que is flagged as started
+    g->q->direct_exec = 1;
+    unlock_gop(g);
+    gop_op_sync_exec(gop);  //** Another waiter could free the task as soon as it completes so don't use it after this
+    lock_gop(g);
+
+    //** If nothing else came in then the next tasks are held until the que is started or waited on
+    if ((g->q->direct_exec) && (g->q->nleft == 0)) g->base.started_execution = 0;
+    g->q->direct_exec = 0;
 }
 
 //*************************************************************
@@ -246,9 +309,17 @@ void _gop_start_execution(gop_op_generic_t *g)
 
 void gop_start_execution(gop_op_generic_t *g)
 {
-    lock_gop(g);
-    _gop_start_execution(g);
-    unlock_gop(g);
+    gop_que_start_t start;
+
+    if (gop_get_type(g) == Q_TYPE_QUE) {
+        _opque_start_init(&start);
+        lock_gop(g);
+        _opque_start_execution(g->q->opque, &start);
+        unlock_gop(g);
+        _opque_start_finish(&start);  //** An auto destroy que could be gone after this
+    } else {
+        _gop_single_exec(g, 0);
+    }
 }
 
 //*************************************************************
@@ -271,27 +342,6 @@ void gop_finished_submission(gop_op_generic_t *g)
 }
 
 //*************************************************************
-// gop_wait - waits until the gop completes
-//*************************************************************
-
-int gop_wait(gop_op_generic_t *gop)
-{
-    gop_op_status_t status;
-    lock_gop(gop);
-    while (gop->base.state == 0) {
-        log_printf(15, "gop_wait: WHILE gid=%d state=%d\n", gop_id(gop), gop->base.state);
-        apr_thread_cond_wait(gop->base.ctl->cond, gop->base.ctl->lock); //** Sleep until something completes
-    }
-
-    status = gop_get_status(gop);
-    log_printf(15, "gop_wait: FINISHED gid=%d status=%d err=%d\n", gop_id(gop), status.op_status, status.error_code);
-
-    unlock_gop(gop);
-
-    return(status.op_status);
-}
-
-//*************************************************************
 // gop_free - Frees an opque or a gop
 //*************************************************************
 
@@ -311,21 +361,28 @@ void gop_free(gop_op_generic_t *gop, gop_op_free_mode_t mode)
 }
 
 //*************************************************************
-// gop_set_auto_destroy - Sets the auto destroy mode.
-//  NOTE:  If the gop has completed already the gop is destroyed
+// gop_set_auto_destroy - Sets the auto destroy mode.  A que is destroyed, along with
+//    all its tasks, once everything added to it has completed.
+//  NOTE:  If the mode is being enabled and the gop has completed already the gop is destroyed.
+//     If it's in a que enable it before starting it, or after the que has returned it.  In
+//     between it could be on the que's finished list, which the que also frees.
 //*************************************************************
 
 void gop_set_auto_destroy(gop_op_generic_t *gop, int val)
 {
-    int state;
+    int finished;
 
     lock_gop(gop);
     gop->base.auto_destroy = val;
-    state = gop->base.state;
+    if (gop_get_type(gop) == Q_TYPE_QUE) {
+        finished = ((gop->q->nleft == 0) && (gop->q->nsubmitted > 0)) ? 1 : 0;
+    } else {
+        finished = gop->base.state;
+    }
     unlock_gop(gop);
 
     //** Already completed go ahead and destroy it
-    if (state == 1) gop_free(gop, OP_DESTROY);
+    if ((val) && (finished)) gop_free(gop, OP_DESTROY);
 }
 
 //*************************************************************
@@ -349,116 +406,78 @@ int gop_will_block(gop_op_generic_t *g)
 
 //*************************************************************
 // gop_waitany - waits until any given task completes and
-//   returns the operation.
+//   returns the operation.  For a que NULL is returned if there's nothing left.
 //*************************************************************
 
 gop_op_generic_t *gop_waitany(gop_op_generic_t *g)
 {
     gop_op_generic_t *gop = g;
-    gop_callback_t *cb;
-
-    lock_gop(g);
 
     if (gop_get_type(g) == Q_TYPE_QUE) {
+        lock_gop(g);
         log_printf(15, "sync_exec_que_check gid=%d stack_size=%d started_exec=%d\n", gop_id(g), tbx_stack_count(g->q->opque->qd.list), g->base.started_execution);
-        if ((tbx_stack_count(g->q->opque->qd.list) == 1) && (g->base.started_execution == 0)) {  //** See if we can directly exec
-            g->base.started_execution = 1;
-            cb = (gop_callback_t *)tbx_stack_pop(g->q->opque->qd.list);
-            gop = (gop_op_generic_t *)cb->priv;
-            log_printf(15, "sync_exec_que -- waiting for pgid=%d cgid=%d to complete\n", gop_id(g), gop_id(gop));
-            unlock_gop(g);
-            gop_waitany(gop);
-            lock_gop(g);
-            gop = tbx_stack_pop(g->q->finished); //** Remove it from the finished list. This could be a different task so use whats on top
-            unlock_gop(g);
-            tbx_monitor_obj_ungroup_directed(gop_mo(g), gop_mo(gop));
-            return(gop);
-        } else {
-            _gop_start_execution(g);  //** Make sure things have been submitted
-            while (((gop = (gop_op_generic_t *)tbx_stack_pop(g->q->finished)) == NULL) && (g->q->nleft > 0)) {
-                apr_thread_cond_wait(g->base.ctl->cond, g->base.ctl->lock); //** Sleep until something completes
-            }
+        _gop_que_exec(g);  //** Make sure things have been submitted
+        while (((gop = (gop_op_generic_t *)tbx_stack_pop(g->q->finished)) == NULL) && (g->q->nleft > 0)) {
+            apr_thread_cond_wait(g->base.ctl->cond, g->base.ctl->lock); //** Sleep until something completes
         }
 
         if (gop != NULL) {
             log_printf(15, "POP finished qid=%d gid=%d\n", gop_id(g), gop_id(gop));
             tbx_monitor_obj_ungroup_directed(gop_mo(g), gop_mo(gop));
         }
-    } else {
-        log_printf(15, "gop_waitany: BEFORE (type=op) While gid=%d state=%d\n", gop_id(g), g->base.state);
-        tbx_log_flush();
-        if (gop_op_sync_exec_enabled(g) && (g->base.started_execution == 0)) {  //** See if we can directly exec
-            unlock_gop(g);  //** Don't need this for a direct exec
-            log_printf(15, "sync_exec -- waiting for gid=%d to complete\n", gop_id(g));
-            gop_op_sync_exec(g);
-            log_printf(15, "sync_exec -- gid=%d completed with err=%d\n", gop_id(g), g->base.state);
-            return(g);
-        } else {  //** Got to submit it normally
-            unlock_gop(g);  //** It's a single task so no need to hold the lock.  Otherwise we can deadlock
-            _gop_start_execution(g);  //** Make sure things have been submitted
-            lock_gop(g);  //** but we do need it for detecting when we're finished.
-            while (g->base.state == 0) {
-                apr_thread_cond_wait(g->base.ctl->cond, g->base.ctl->lock); //** Sleep until something completes
-            }
+        unlock_gop(g);
+    } else if (_gop_single_exec(g, 1) == 0) {  //** It wasn't executed directly so wait for it to complete
+        lock_gop(g);
+        while (g->base.state == 0) {
+            apr_thread_cond_wait(g->base.ctl->cond, g->base.ctl->lock); //** Sleep until something completes
         }
-        log_printf(15, "gop_waitany: AFTER (type=op) While gid=%d state=%d\n", gop_id(g), g->base.state);
-        tbx_log_flush();
+        unlock_gop(g);
     }
-    unlock_gop(g);
 
     return(gop);
 }
 
 //*************************************************************
-// gop_waitall - waits until all the tasks are completed
-//    It returns op_status if all the tasks completed without problems or
-//    with the last error otherwise.
+// _gop_que_status - Returns the op_status of a que with no tasks left.  If it never had
+//    any then nothing has set its status so it's set to success here.
+//    The que's lock should be held.
+//*************************************************************
+
+static int _gop_que_status(gop_op_generic_t *g)
+{
+    if (g->q->nsubmitted == 0) g->base.status = gop_success_status;
+    return(_gop_op_status(g));
+}
+
+//*************************************************************
+// gop_waitall - waits until all the tasks are completed.
+//    For a single op its status is returned.  For a que it's OP_STATE_SUCCESS if
+//    all the tasks ever added to it were successful, or it never had any, and
+//    OP_STATE_FAILURE otherwise.
 //*************************************************************
 
 int gop_waitall(gop_op_generic_t *g)
 {
     int status;
-    gop_op_generic_t *g2;
-    gop_callback_t *cb;
 
     log_printf(5, "START gid=%d type=%d\n", gop_id(g), gop_get_type(g));
-    lock_gop(g);
 
     if (gop_get_type(g) == Q_TYPE_QUE) {
+        lock_gop(g);
         log_printf(15, "sync_exec_que_check gid=%d stack_size=%d started_exec=%d\n", gop_id(g), tbx_stack_count(g->q->opque->qd.list), g->base.started_execution);
-
-        if ((tbx_stack_count(g->q->opque->qd.list) == 1) && (g->base.started_execution == 0)) {  //** See if we can directly exec
-            log_printf(15, "sync_exec_que -- waiting for gid=%d to complete\n", gop_id(g));
-            cb = (gop_callback_t *)tbx_stack_pop(g->q->opque->qd.list);
-            g2 = (gop_op_generic_t *)cb->priv;
-            unlock_gop(g);  //** Don't need this for a direct exec
-            status = gop_waitall(g2);
-            log_printf(15, "sync_exec -- gid=%d completed with err=%d\n", gop_id(g), status);
-            return(status);
-        } else {  //** Got to submit it normally
-            _gop_start_execution(g);  //** Make sure things have been submitted
-            while (g->q->nleft > 0) {
-                apr_thread_cond_wait(g->base.ctl->cond, g->base.ctl->lock); //** Sleep until something completes
-            }
+        _gop_que_exec(g);  //** Make sure things have been submitted
+        while (g->q->nleft > 0) {
+            apr_thread_cond_wait(g->base.ctl->cond, g->base.ctl->lock); //** Sleep until something completes
         }
-    } else {     //** Got a single task
-        if (gop_op_sync_exec_enabled(g) && (g->base.started_execution == 0)) {  //** See if we can directly exec
-            unlock_gop(g);  //** Don't need this for a direct exec
-            log_printf(15, "sync_exec -- waiting for gid=%d to complete\n", gop_id(g));
-            gop_op_sync_exec(g);
-            status = _gop_op_status(g);
-            log_printf(15, "sync_exec -- gid=%d completed with err=%d\n", gop_id(g), status);
-            return(status);
-        } else {  //** Got to submit it the normal way
-            _gop_start_execution(g);  //** Make sure things have been submitted
-            while (g->base.state == 0) {
-                log_printf(15, "gop_waitall: WHILE gid=%d state=%d\n", gop_id(g), g->base.state);
-                apr_thread_cond_wait(g->base.ctl->cond, g->base.ctl->lock); //** Sleep until something completes
-            }
+        status = _gop_que_status(g);
+    } else {
+        _gop_single_exec(g, 1);
+        lock_gop(g);
+        while (g->base.state == 0) {
+            apr_thread_cond_wait(g->base.ctl->cond, g->base.ctl->lock); //** Sleep until something completes
         }
+        status = _gop_op_status(g);
     }
-
-    status = _gop_op_status(g);
 
     log_printf(15, "END gid=%d type=%d\n", gop_id(g), gop_get_type(g));
     unlock_gop(g);
@@ -468,30 +487,41 @@ int gop_waitall(gop_op_generic_t *g)
 
 
 //*************************************************************
-// gop_waitany_timed - waits until any given task completes and
-//   returns the operation.
+// _gop_timed_wait - Waits until something completes or the end time is reached.
+//    Returns 1 if the time is up.  The lock should be held.
+//*************************************************************
+
+static int _gop_timed_wait(gop_op_generic_t *g, apr_time_t end_time)
+{
+    apr_time_t dt = end_time - apr_time_now();
+
+    if (dt <= 0) return(1);
+    apr_thread_cond_timedwait(g->base.ctl->cond, g->base.ctl->lock, dt);
+    return(0);
+}
+
+//*************************************************************
+// gop_waitany_timed - waits up to dt seconds for any given task to complete and
+//   returns the operation.  NULL is returned if nothing completed in time or, for a
+//   que, if there's nothing left.
 //*************************************************************
 
 gop_op_generic_t *gop_waitany_timed(gop_op_generic_t *g, int dt)
 {
     gop_op_generic_t *gop = NULL;
-    apr_interval_time_t adt = apr_time_from_sec(dt);
-    int loop;
+    apr_time_t end_time = apr_time_now() + apr_time_from_sec(dt);
+
+    gop_start_execution(g);  //** Make sure things have been submitted
 
     lock_gop(g);
-    _gop_start_execution(g);  //** Make sure things have been submitted
-
-    loop = 0;
     if (gop_get_type(g) == Q_TYPE_QUE) {
-        while (((gop = (gop_op_generic_t *)tbx_stack_pop(g->q->finished)) == NULL) && (g->q->nleft > 0) && (loop == 0)) {
-            apr_thread_cond_timedwait(g->base.ctl->cond, g->base.ctl->lock, adt); //** Sleep until something completes
-            loop++;
+        while (((gop = (gop_op_generic_t *)tbx_stack_pop(g->q->finished)) == NULL) && (g->q->nleft > 0)) {
+            if (_gop_timed_wait(g, end_time)) break;
         }
         if (gop) tbx_monitor_obj_ungroup_directed(gop_mo(g), gop_mo(gop));
     } else {
-        while ((g->base.state == 0) && (loop == 0)) {
-            apr_thread_cond_timedwait(g->base.ctl->cond, g->base.ctl->lock, adt); //** Sleep until something completes
-            loop++;
+        while (g->base.state == 0) {
+            if (_gop_timed_wait(g, end_time)) break;
         }
 
         if (g->base.state != 0) gop = g;
@@ -502,37 +532,31 @@ gop_op_generic_t *gop_waitany_timed(gop_op_generic_t *g, int dt)
 }
 
 //*************************************************************
-// gop_timed_waitall - waits until all the tasks are completed
-//    It returns op_status if all the tasks completed without problems or
-//    with the last error otherwise.
+// gop_timed_waitall - waits up to dt seconds for all the tasks to complete.
+//    Returns the same thing as gop_waitall() if they did and OP_STATE_RETRY otherwise.
 //*************************************************************
 
 int gop_timed_waitall(gop_op_generic_t *g, int dt)
 {
     int status;
-    int loop;
-    apr_interval_time_t adt = apr_time_from_sec(dt);
+    apr_time_t end_time = apr_time_now() + apr_time_from_sec(dt);
+
+    gop_start_execution(g);  //** Make sure things have been submitted
 
     lock_gop(g);
-    _gop_start_execution(g);  //** Make sure things have been submitted
-
-    loop = 0;
     if (gop_get_type(g) == Q_TYPE_QUE) {
-        while ((g->q->nleft > 0) && (loop == 0)) {
-            apr_thread_cond_timedwait(g->base.ctl->cond, g->base.ctl->lock, adt); //** Sleep until something completes
-            loop++;
+        while (g->q->nleft > 0) {
+            if (_gop_timed_wait(g, end_time)) break;
         }
 
-        status = (g->q->nleft > 0) ? OP_STATE_RETRY : _gop_op_status(g);
+        status = (g->q->nleft > 0) ? OP_STATE_RETRY : _gop_que_status(g);
     } else {
-        while ((g->base.state == 0) && (loop == 0)) {
-            apr_thread_cond_timedwait(g->base.ctl->cond, g->base.ctl->lock, adt); //** Sleep until something completes
-            loop++;
+        while (g->base.state == 0) {
+            if (_gop_timed_wait(g, end_time)) break;
         }
 
         status = (g->base.state == 0) ? OP_STATE_RETRY : _gop_op_status(g);
     }
-
     unlock_gop(g);
 
     return(status);
@@ -547,6 +571,7 @@ int gop_timed_waitall(gop_op_generic_t *g, int dt)
 void single_gop_mark_completed(gop_op_generic_t *gop, gop_op_status_t status)
 {
     gop_op_common_t *base = &(gop->base);
+    gop_opque_t *reap;
     int mode;
 
     log_printf(15, "gop_mark_completed: START gid=%d status=%d\n", gop_id(gop), status.op_status);
@@ -576,16 +601,20 @@ void single_gop_mark_completed(gop_op_generic_t *gop, gop_op_status_t status)
     log_printf(15, "gop_mark_completed: after brodcast gid=%d\n", gop_id(gop));
 
     mode = gop_get_auto_destroy(gop);  //** Get the auto destroy status w/in the lock
+    reap = base->ctl->reap;            //** along with any auto destroy ques we finished
 
     unlock_gop(gop);
 
     //** Check if we do an auto cleanop
     if (mode == 1) gop_free(gop, OP_DESTROY);
+
+    _opque_reap(reap);  //** Same for the ques
 }
 
 //*************************************************************
 // gop_mark_completed - Marks the operation as completed and
-//   triggers any callbacks if needed
+//   triggers any callbacks if needed.  Any ops coalesced with it are also
+//   completed and get the same status, times, and byte count.
 //*************************************************************
 
 void gop_mark_completed(gop_op_generic_t *gop, gop_op_status_t status)
@@ -598,6 +627,11 @@ void gop_mark_completed(gop_op_generic_t *gop, gop_op_status_t status)
         cop = &(gop->op->cmd);
         if (cop->coalesced_ops != NULL) {
             while ((sgop = (gop_op_generic_t *)tbx_stack_pop(cop->coalesced_ops)) != NULL) {
+                if (sgop->op != NULL) {  //** They were all executed as a single command
+                    sgop->op->cmd.start_time = cop->start_time;
+                    sgop->op->cmd.end_time = cop->end_time;
+                    sgop->op->cmd.io_bytes = cop->io_bytes;
+                }
                 single_gop_mark_completed(sgop, status);
             }
         }
@@ -610,13 +644,37 @@ void gop_mark_completed(gop_op_generic_t *gop, gop_op_status_t status)
 
 //*************************************************************
 // gop_auto_destroy_exec - Quick way to exec a command when you
-//    don't care about the result of when it completes
+//    don't care about the result of when it completes.  It can already be running
+//    or finished.
 //*************************************************************
 
 void gop_auto_destroy_exec(gop_op_generic_t *gop)
 {
-    gop_set_auto_destroy(gop, 1);
-    gop_start_execution(gop);
+    int finished, submit;
+    gop_que_start_t start;
+
+    _opque_start_init(&start);
+
+    //** If it's running it can complete, and be destroyed, as soon as the lock is released so do everything with it held
+    submit = 0;
+    lock_gop(gop);
+    gop->base.auto_destroy = 1;
+    if (gop_get_type(gop) == Q_TYPE_QUE) {
+        finished = (gop->q->nleft == 0) ? 1 : 0;
+        if (!finished) _opque_start_execution(gop->q->opque, &start);
+    } else {
+        finished = gop->base.state;
+        if (!_gop_claim(gop)) submit = 1;
+    }
+    unlock_gop(gop);
+
+    if (finished) {  //** Nothing to do, which includes an empty que, so just destroy it
+        gop_free(gop, OP_DESTROY);
+    } else if (submit) {
+        gop_op_submit(gop);
+    } else {
+        _opque_start_finish(&start);
+    }
 }
 
 //*************************************************************
@@ -627,17 +685,6 @@ void gop_auto_destroy_exec(gop_op_generic_t *gop)
 int gop_sync_exec(gop_op_generic_t *gop)
 {
     int err;
-
-    if (gop->type == Q_TYPE_OPERATION) { //** Got an operation so see if we can directly exec it
-        if (gop_op_sync_exec_enabled(gop)) {  //** Yup we can!
-            log_printf(15, "sync_exec -- waiting for gid=%d to complete\n", gop_id(gop));
-            gop_op_sync_exec(gop);
-            err = _gop_op_status(gop);
-            log_printf(15, "sync_exec -- gid=%d completed with err=%d\n", gop_id(gop), err);
-            gop_free(gop, OP_DESTROY);
-            return(err);
-        }
-    }
 
     log_printf(15, "waiting for gid=%d to complete\n", gop_id(gop));
     err = gop_waitall(gop);
@@ -659,17 +706,6 @@ gop_op_status_t gop_sync_exec_status(gop_op_generic_t *gop)
     int err;
     gop_op_status_t status;
 
-    if (gop->type == Q_TYPE_OPERATION) { //** Got an operation so see if we can directly exec it
-        if (gop_op_sync_exec_enabled(gop)) {  //** Yup we can!
-            log_printf(15, "sync_exec -- waiting for gid=%d to complete\n", gop_id(gop));
-            gop_op_sync_exec(gop);
-            status = gop->base.status;
-            log_printf(15, "sync_exec -- gid=%d completed with err=%d\n", gop_id(gop), status.op_status);
-            gop_free(gop, OP_DESTROY);
-            return(status);
-        }
-    }
-
     log_printf(15, "waiting for gid=%d to complete\n", gop_id(gop));
     err = gop_waitall(gop);
     status = gop_get_status(gop);
@@ -681,7 +717,7 @@ gop_op_status_t gop_sync_exec_status(gop_op_generic_t *gop)
 }
 
 //*************************************************************
-// gop_reset - Resets an already inited gop
+// gop_reset - Resets an op that has completed so it can be used again.  Any callbacks are dropped.
 //*************************************************************
 
 void gop_reset(gop_op_generic_t *gop)
@@ -691,12 +727,17 @@ void gop_reset(gop_op_generic_t *gop)
     tbx_monitor_object_fill(&(gop->base.mo), gop->base.mo.type, gop->base.id);
     tbx_monitor_obj_create(&(gop->base.mo), NULL);
 
-    unlock_gop(gop);
+    lock_gop(gop);
+    callback_destroy(gop->base.cb);
     gop->base.cb = NULL;
+    gop->base.parent_q = NULL;
+    gop->base.ctl->reap = NULL;
+    gop->base.failure_mode = 0;
     gop->base.state = 0;
     gop->base.status = gop_failure_status;
     gop->base.started_execution = 0;
     gop->base.auto_destroy = 0;
+    unlock_gop(gop);
 }
 
 
@@ -722,6 +763,7 @@ void gop_init_mo(gop_op_generic_t *gop, unsigned char mtype)
     pch = tbx_pch_reserve(_gop_control);
     gop->base.ctl = (gop_control_t *)tbx_pch_data(&pch);
     gop->base.ctl->pch = pch;
+    gop->base.ctl->reap = NULL;
 }
 
 //*************************************************************
@@ -752,7 +794,7 @@ void gop_generic_free(gop_op_generic_t *gop, gop_op_free_mode_t mode)
 }
 
 //*************************************************************
-// gop_time_exec - returns the execution time
+// gop_time_exec - returns the execution time.  It's 0 for a que or dummy op
 //*************************************************************
 
 apr_time_t gop_time_exec(gop_op_generic_t *gop)
@@ -760,14 +802,14 @@ apr_time_t gop_time_exec(gop_op_generic_t *gop)
     apr_time_t dt;
 
     lock_gop(gop);
-    dt = gop->op->cmd.end_time - gop->op->cmd.start_time;
+    dt = (gop->op) ? gop->op->cmd.end_time - gop->op->cmd.start_time : 0;
     unlock_gop(gop);
 
     return(dt);
 }
 
 //*************************************************************
-// gop_time_start - returns the start time
+// gop_time_start - returns the start time.  It's 0 for a que or dummy op
 //*************************************************************
 
 apr_time_t gop_time_start(gop_op_generic_t *gop)
@@ -775,14 +817,14 @@ apr_time_t gop_time_start(gop_op_generic_t *gop)
     apr_time_t start_time;
 
     lock_gop(gop);
-    start_time = gop->op->cmd.start_time;
+    start_time = (gop->op) ? gop->op->cmd.start_time : 0;
     unlock_gop(gop);
 
     return(start_time);
 }
 
 //*************************************************************
-// gop_time_end - returns the end time
+// gop_time_end - returns the end time.  It's 0 for a que or dummy op
 //*************************************************************
 
 apr_time_t gop_time_end(gop_op_generic_t *gop)
@@ -790,8 +832,25 @@ apr_time_t gop_time_end(gop_op_generic_t *gop)
     apr_time_t end_time;
 
     lock_gop(gop);
-    end_time = gop->op->cmd.end_time;
+    end_time = (gop->op) ? gop->op->cmd.end_time : 0;
     unlock_gop(gop);
 
     return(end_time);
+}
+
+//*************************************************************
+// gop_time_bytes - Returns the number of bytes moved during the execution time.
+//    If the op was coalesced with others this is the total for all of them since
+//    they share the same times.  It's 0 if it isn't tracked for the op.
+//*************************************************************
+
+int64_t gop_time_bytes(gop_op_generic_t *gop)
+{
+    int64_t n;
+
+    lock_gop(gop);
+    n = (gop->op) ? gop->op->cmd.io_bytes : 0;
+    unlock_gop(gop);
+
+    return(n);
 }
