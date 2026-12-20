@@ -737,7 +737,7 @@ void mq_ongoing_logout_cb(void *arg, gop_mq_task_t *task)
         oh->next_check = 0;   //** Flag it as being closed
         _mq_ongoing_close(mqon, oh, q);
         apr_thread_mutex_unlock(mqon->lock);
-        status =  (opque_waitall(q) == 0) ? gop_success_status : gop_failure_status;
+        status =  (opque_waitall(q) == OP_STATE_SUCCESS) ? gop_success_status : gop_failure_status;
         gop_opque_free(q, OP_DESTROY);
         MQ_DEBUG_NOTIFY( "ONGOING_LOGOUT_CB: id=%s id_len=%d status=%d\n", id, fsize, status.op_status);
     } else {
