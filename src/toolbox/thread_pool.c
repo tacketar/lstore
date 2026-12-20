@@ -59,6 +59,14 @@ struct apr_thread_list_elt
     apr_thread_t *thd;
     volatile void *current_owner;
     volatile enum { TH_RUN, TH_STOP, TH_PROBATION } state;
+    apr_status_t status;        /* from joining it */
+    apr_pool_t *pool;           /* what the thread was allocated from */
+};
+
+struct thread_arg
+{
+    tbx_thread_pool_t *me;
+    apr_pool_t *pool;
 };
 
 APR_RING_HEAD(apr_thread_list, apr_thread_list_elt);
@@ -79,6 +87,9 @@ struct tbx_thread_pool
     volatile apr_size_t thd_high;
     volatile apr_size_t thd_timed_out;
     volatile apr_size_t spawning_cnt;
+    apr_size_t idle_low;        /* fewest spare idle threads since idle_start */
+    apr_size_t idle_excess;     /* threads that should exit instead of going idle */
+    apr_time_t idle_start;
     struct tbx_thread_pool_tasks *tasks;
     struct tbx_thread_pool_tasks *scheduled_tasks;
     struct apr_thread_list *busy_thds;
@@ -88,6 +99,7 @@ struct tbx_thread_pool
     volatile int terminated;
     struct tbx_thread_pool_tasks *recycled_tasks;
     struct apr_thread_list *recycled_thds;
+    struct apr_thread_list_elt *exited_thds;    /* chain that has to be joined */
     tbx_thread_pool_task_t *task_idx[TASK_PRIORITY_SEGS];
 };
 
@@ -141,9 +153,12 @@ static apr_status_t thread_pool_construct(tbx_thread_pool_t * me,
         goto CATCH_ENOMEM;
     }
     APR_RING_INIT(me->recycled_thds, apr_thread_list_elt, link);
+    me->exited_thds = NULL;
     me->thd_cnt = me->idle_cnt = me->task_cnt = me->scheduled_task_cnt = 0;
     me->tasks_run = me->tasks_high = me->thd_high = me->thd_timed_out = 0;
     me->spawning_cnt = 0;
+    me->idle_low = me->idle_excess = 0;
+    me->idle_start = apr_time_now();
     me->idle_wait = 0;
     me->terminated = 0;
     for (i = 0; i < TASK_PRIORITY_SEGS; i++) {
@@ -241,19 +256,79 @@ static struct apr_thread_list_elt *elt_new(tbx_thread_pool_t * me,
 }
 
 /*
+ * Join the threads in a chain taken off the exited list and recycle their elements.
+ * The join status goes in the element instead of a local variable since this can
+ * be inlined in thread_pool_func(). ASan reports an error if a thread exits with
+ * something like that still on its stack.
+ *
+ * NOTE: Caller should not hold the lock since the thread can still be releasing it
+ */
+static void join_exited(tbx_thread_pool_t * me, struct apr_thread_list_elt *head)
+{
+    struct apr_thread_list_elt *elt, *next;
+
+    if (NULL == head) {
+        return;
+    }
+    for (elt = head; elt; elt = APR_RING_NEXT(elt, link)) {
+        apr_thread_join(&elt->status, elt->thd);
+        apr_pool_destroy(elt->pool);
+    }
+    apr_thread_mutex_lock(me->lock);
+    for (elt = head; elt; elt = next) {
+        next = APR_RING_NEXT(elt, link);
+        APR_RING_INSERT_TAIL(me->recycled_thds, elt, apr_thread_list_elt, link);
+    }
+    apr_thread_mutex_unlock(me->lock);
+}
+
+/*
+ * Test if a thread that finished its work should exit instead of going idle.
+ * Waking threads up in turn keeps restarting their idle time so all of them can
+ * stay busy enough to never time out. To get rid of the extra ones keep track of
+ * the fewest that were spare over each idle_wait interval. Those weren't needed.
+ *
+ * NOTE: This function is not thread safe by itself. Caller should hold the lock
+ */
+static int is_excess(tbx_thread_pool_t * me)
+{
+    apr_time_t now;
+
+    if (!me->idle_wait) {
+        return 0;
+    }
+    now = apr_time_now();
+    if (now < me->idle_start)   /* the clock was set back */
+        me->idle_start = now;
+    if (now - me->idle_start >= me->idle_wait) {
+        me->idle_excess =
+            (me->idle_low > me->idle_max) ? me->idle_low - me->idle_max : 0;
+        me->idle_low = me->idle_cnt;
+        me->idle_start = now;
+    }
+    if (me->idle_excess == 0 || me->idle_cnt < me->idle_max) {
+        return 0;
+    }
+    --me->idle_excess;
+    return 1;
+}
+
+/*
  * The worker thread function. Take a task from the queue and perform it if
  * there is any. Otherwise, put itself into the idle thread list and waiting
  * for signal to wake up.
- * The thread terminate directly by detach and exit when it is asked to stop
- * after finishing a task. Otherwise, the thread should be in idle thread list
- * and should be joined.
+ * A thread stopped while in the idle thread list is joined by whoever stopped it.
+ * Any other thread puts itself on the exited list, and is joined by the next
+ * thread that does the same or by the pool's cleanup.
  */
 static void *APR_THREAD_FUNC thread_pool_func(apr_thread_t * t, void *param)
 {
-    tbx_thread_pool_t *me = param;
+    struct thread_arg *arg = param;
+    tbx_thread_pool_t *me = arg->me;
     tbx_thread_pool_task_t *task = NULL;
     apr_interval_time_t wait;
-    struct apr_thread_list_elt *elt;
+    apr_status_t rv;
+    struct apr_thread_list_elt *elt, *exited;
 
     apr_thread_mutex_lock(me->lock);
 
@@ -264,6 +339,7 @@ static void *APR_THREAD_FUNC thread_pool_func(apr_thread_t * t, void *param)
         apr_thread_mutex_unlock(me->lock);
         apr_thread_exit(t, APR_ENOMEM);
     }
+    elt->pool = arg->pool;
 
     while (!me->terminated && elt->state != TH_STOP) {
         /* Test if not new element, it is awakened from idle */
@@ -276,6 +352,8 @@ static void *APR_THREAD_FUNC thread_pool_func(apr_thread_t * t, void *param)
         task = pop_task(me);
         while (NULL != task && !me->terminated) {
             ++me->tasks_run;
+            if (TH_PROBATION == elt->state)     /* it's needed after all */
+                elt->state = TH_RUN;
             elt->current_owner = task->owner;
             apr_thread_mutex_unlock(me->lock);
             apr_thread_data_set(task, "tbx_thread_pool_task", NULL, t);
@@ -290,26 +368,46 @@ static void *APR_THREAD_FUNC thread_pool_func(apr_thread_t * t, void *param)
             task = pop_task(me);
         }
         assert(NULL == elt->current_owner);
-        if (TH_STOP != elt->state)
-            APR_RING_REMOVE(elt, link);
 
-        /* Test if a busy thread been asked to stop, which is not joinable */
+        /* Test if a busy thread been asked to stop or isn't needed */
         if ((me->idle_cnt >= me->idle_max
              && !(me->scheduled_task_cnt && 0 >= me->idle_max)
              && !me->idle_wait)
-            || me->terminated || elt->state != TH_RUN) {
+            || me->terminated || elt->state != TH_RUN || is_excess(me)) {
+            /*
+             * Join those that exited before us and leave ourself for the next.
+             * We're still counted, and busy, while waiting on them. Otherwise
+             * new threads could be started faster than the old ones are gone.
+             */
+            exited = me->exited_thds;
+            if (NULL != exited) {
+                me->exited_thds = NULL;
+                apr_thread_mutex_unlock(me->lock);
+                join_exited(me, exited);
+                apr_thread_mutex_lock(me->lock);
+                /* stay if there's work that was counting on us */
+                if (!me->terminated && TH_STOP != elt->state
+                    && (me->task_cnt
+                        || (me->scheduled_task_cnt && !me->idle_cnt))) {
+                    elt->state = TH_RUN;
+                    APR_RING_REMOVE(elt, link);
+                    APR_RING_ELEM_INIT(elt, link);
+                    continue;
+                }
+            }
+            APR_RING_REMOVE(elt, link);
             --me->thd_cnt;
             if ((TH_PROBATION == elt->state) && me->idle_wait)
                 ++me->thd_timed_out;
-            APR_RING_INSERT_TAIL(me->recycled_thds, elt,
-                                 apr_thread_list_elt, link);
+            APR_RING_NEXT(elt, link) = me->exited_thds;
+            me->exited_thds = elt;
             apr_thread_mutex_unlock(me->lock);
-            apr_thread_detach(t);
             apr_thread_exit(t, APR_SUCCESS);
             return NULL;        /* should not be here, safe net */
         }
 
         /* busy thread become idle */
+        APR_RING_REMOVE(elt, link);
         ++me->idle_cnt;
         APR_RING_INSERT_TAIL(me->idle_thds, elt, apr_thread_list_elt, link);
 
@@ -318,8 +416,11 @@ static void *APR_THREAD_FUNC thread_pool_func(apr_thread_t * t, void *param)
          * Since there is no guarantee that current idle threads are scheduled
          * for next scheduled task.
          */
-        if (me->scheduled_task_cnt)
+        if (me->scheduled_task_cnt) {
             wait = waiting_time(me);
+            if (wait < 0)       /* it's already due */
+                wait = 0;
+        }
         else if (me->idle_cnt > me->idle_max) {
             wait = me->idle_wait;
             elt->state = TH_PROBATION;
@@ -328,7 +429,10 @@ static void *APR_THREAD_FUNC thread_pool_func(apr_thread_t * t, void *param)
             wait = -1;
 
         if (wait >= 0) {
-            apr_thread_cond_timedwait(me->cond, me->lock, wait);
+            rv = apr_thread_cond_timedwait(me->cond, me->lock, wait);
+            /* woken up early, maybe for a task somebody else got */
+            if (TH_PROBATION == elt->state && !APR_STATUS_IS_TIMEUP(rv))
+                elt->state = TH_RUN;
         }
         else {
             apr_thread_cond_wait(me->cond, me->lock);
@@ -336,19 +440,77 @@ static void *APR_THREAD_FUNC thread_pool_func(apr_thread_t * t, void *param)
     }
 
     /* idle thread been asked to stop, will be joined */
+    if (TH_STOP != elt->state) {
+        /* the pool is terminating and nobody has taken us off the idle list */
+        if (APR_RING_NEXT(elt, link) != elt) {
+            --me->idle_cnt;
+            APR_RING_REMOVE(elt, link);
+        }
+        APR_RING_NEXT(elt, link) = me->exited_thds;
+        me->exited_thds = elt;
+    }
     --me->thd_cnt;
     apr_thread_mutex_unlock(me->lock);
     apr_thread_exit(t, APR_SUCCESS);
     return NULL;                /* should not be here, safe net */
 }
 
+/*
+ * Start a new thread. It gets its own pool since APR doesn't release what it
+ * allocated if the thread can't be started. The pool is destroyed after the thread
+ * has been joined.
+ *
+ * NOTE: This function is not thread safe by itself. Caller should hold the lock
+ */
+static apr_status_t add_thread(tbx_thread_pool_t *me)
+{
+    struct thread_arg *arg;
+    apr_thread_t *thd;
+    apr_pool_t *pool;
+    apr_status_t rv;
+
+    rv = apr_pool_create(&pool, me->pool);
+    if (APR_SUCCESS != rv)
+        return rv;
+
+    arg = apr_palloc(pool, sizeof(*arg));
+    arg->me = me;
+    arg->pool = pool;
+    rv = apr_thread_create(&thd, NULL, thread_pool_func, arg, pool);
+    if (APR_SUCCESS != rv) {
+        apr_pool_destroy(pool);
+        return rv;
+    }
+
+    ++me->spawning_cnt;
+    ++me->thd_cnt;
+    if (me->thd_cnt > me->thd_high)
+        me->thd_high = me->thd_cnt;
+    return APR_SUCCESS;
+}
+
 static apr_status_t thread_pool_cleanup(void *me)
 {
     tbx_thread_pool_t *_myself = me;
+    struct apr_thread_list_elt *exited;
+    apr_size_t n;
 
+    apr_thread_mutex_lock(_myself->lock);
     _myself->terminated = 1;
+    apr_thread_mutex_unlock(_myself->lock);
     tbx_thread_pool_idle_max_set(_myself, 0);
-    while (_myself->thd_cnt) {
+
+    /* The threads still use the pool after they're no longer counted */
+    while (1) {
+        apr_thread_mutex_lock(_myself->lock);
+        n = _myself->thd_cnt;
+        exited = _myself->exited_thds;
+        _myself->exited_thds = NULL;
+        apr_thread_mutex_unlock(_myself->lock);
+        join_exited(_myself, exited);
+        if (0 == n) {
+            break;
+        }
         apr_sleep(20 * 1000);   /* spin lock with 20 ms */
     }
     apr_thread_mutex_destroy(_myself->lock);
@@ -361,7 +523,6 @@ APU_DECLARE(apr_status_t) tbx_thread_pool_create(tbx_thread_pool_t ** me,
                                                  apr_size_t max_threads,
                                                  apr_pool_t * pool)
 {
-    apr_thread_t *t;
     apr_status_t rv = APR_SUCCESS;
     tbx_thread_pool_t *tp;
 
@@ -387,15 +548,10 @@ APU_DECLARE(apr_status_t) tbx_thread_pool_create(tbx_thread_pool_t ** me,
          * initial threads to create.
          */
         apr_thread_mutex_lock(tp->lock);
-        ++tp->spawning_cnt;
-        rv = apr_thread_create(&t, NULL, thread_pool_func, tp, tp->pool);
+        rv = add_thread(tp);
         apr_thread_mutex_unlock(tp->lock);
         if (APR_SUCCESS != rv) {
             break;
-        }
-        tp->thd_cnt++;
-        if (tp->thd_cnt > tp->thd_high) {
-            tp->thd_high = tp->thd_cnt;
         }
         --init_threads;
     }
@@ -499,7 +655,6 @@ static apr_status_t schedule_task(tbx_thread_pool_t *me,
 {
     tbx_thread_pool_task_t *t;
     tbx_thread_pool_task_t *t_loc;
-    apr_thread_t *thd;
     apr_status_t rv = APR_SUCCESS;
     apr_thread_mutex_lock(me->lock);
 
@@ -530,16 +685,26 @@ static apr_status_t schedule_task(tbx_thread_pool_t *me,
     }
     /* there should be at least one thread for scheduled tasks */
     if (0 == me->thd_cnt) {
-        rv = apr_thread_create(&thd, NULL, thread_pool_func, me, me->pool);
-        if (APR_SUCCESS == rv) {
-            ++me->thd_cnt;
-            if (me->thd_cnt > me->thd_high)
-                me->thd_high = me->thd_cnt;
-        }
+        rv = add_thread(me);
     }
     apr_thread_cond_signal(me->cond);
     apr_thread_mutex_unlock(me->lock);
     return rv;
+}
+
+/*
+ * Test if there are more tasks waiting than threads to run them.
+ *
+ * NOTE: This function is not thread safe by itself. Caller should hold the lock
+ */
+static int needs_thread(tbx_thread_pool_t *me)
+{
+    if (0 == me->task_cnt) {
+        return 0;
+    }
+    return 0 == me->thd_cnt ||
+        (me->task_cnt > (me->spawning_cnt + me->idle_cnt) &&
+         me->thd_cnt < me->thd_max && me->task_cnt > me->threshold);
 }
 
 static apr_status_t add_task(tbx_thread_pool_t *me, apr_thread_start_t func,
@@ -548,7 +713,6 @@ static apr_status_t add_task(tbx_thread_pool_t *me, apr_thread_start_t func,
 {
     tbx_thread_pool_task_t *t;
     tbx_thread_pool_task_t *t_loc;
-    apr_thread_t *thd;
     apr_status_t rv = APR_SUCCESS;
 
     apr_thread_mutex_lock(me->lock);
@@ -565,31 +729,30 @@ static apr_status_t add_task(tbx_thread_pool_t *me, apr_thread_start_t func,
     }
 
     if (push) {
+        /* It goes after everything with the same or higher priority. Normally
+         * that's the end so start there.
+         */
+        t_loc = APR_RING_LAST(me->tasks);
         while (APR_RING_SENTINEL(me->tasks, tbx_thread_pool_task, link) !=
-               t_loc && t_loc->dispatch.priority >= t->dispatch.priority) {
-            t_loc = APR_RING_NEXT(t_loc, link);
+               t_loc && t_loc->dispatch.priority < t->dispatch.priority) {
+            t_loc = APR_RING_PREV(t_loc, link);
         }
+        t_loc = APR_RING_NEXT(t_loc, link);
     }
     APR_RING_INSERT_BEFORE(t_loc, t, link);
-    if (!push) {
-        if (t_loc == me->task_idx[TASK_PRIORITY_SEG(t)]) {
-            me->task_idx[TASK_PRIORITY_SEG(t)] = t;
-        }
+    if (t_loc == me->task_idx[TASK_PRIORITY_SEG(t)]) {
+        me->task_idx[TASK_PRIORITY_SEG(t)] = t;
     }
 
   FINAL_EXIT:
     me->task_cnt++;
     if (me->task_cnt > me->tasks_high)
         me->tasks_high = me->task_cnt;
-    if (0 == me->thd_cnt || ((me->task_cnt > (me->spawning_cnt + me->idle_cnt)) && me->thd_cnt < me->thd_max &&
-                             me->task_cnt > me->threshold)) {
-        rv = apr_thread_create(&thd, NULL, thread_pool_func, me, me->pool);
-        if (APR_SUCCESS == rv) {
-            ++me->spawning_cnt;
-            ++me->thd_cnt;
-            if (me->thd_cnt > me->thd_high)
-                me->thd_high = me->thd_cnt;
-        }
+    if (me->idle_cnt < me->idle_low + me->task_cnt)
+        me->idle_low =
+            (me->idle_cnt > me->task_cnt) ? me->idle_cnt - me->task_cnt : 0;
+    if (needs_thread(me)) {
+        rv = add_thread(me);
     }
 
     apr_thread_cond_signal(me->cond);
@@ -605,6 +768,18 @@ APU_DECLARE(apr_status_t) tbx_thread_pool_push(tbx_thread_pool_t *me,
                                                void *owner)
 {
     return add_task(me, func, param, priority, 1, owner);
+}
+
+APU_DECLARE(apr_status_t) tbx_thread_pool_retry(tbx_thread_pool_t *me)
+{
+    apr_status_t rv = APR_SUCCESS;
+
+    apr_thread_mutex_lock(me->lock);
+    while (APR_SUCCESS == rv && !me->terminated && needs_thread(me)) {
+        rv = add_thread(me);
+    }
+    apr_thread_mutex_unlock(me->lock);
+    return rv;
 }
 
 APU_DECLARE(apr_status_t) tbx_thread_pool_schedule(tbx_thread_pool_t *me,
@@ -860,6 +1035,7 @@ static apr_size_t trim_idle_threads(tbx_thread_pool_t *me, apr_size_t cnt)
         while (elt) {
             tail = elt;
             apr_thread_join(&rv, elt->thd);
+            apr_pool_destroy(elt->pool);
             elt = APR_RING_NEXT(elt, link);
             ++n_dbg;
         }
@@ -885,7 +1061,9 @@ static apr_size_t trim_busy_threads(tbx_thread_pool_t *me, apr_size_t cnt)
 APU_DECLARE(apr_size_t) tbx_thread_pool_idle_max_set(tbx_thread_pool_t *me,
                                                      apr_size_t cnt)
 {
+    apr_thread_mutex_lock(me->lock);
     me->idle_max = cnt;
+    apr_thread_mutex_unlock(me->lock);
     cnt = trim_idle_threads(me, cnt);
     return cnt;
 }
@@ -896,8 +1074,10 @@ APU_DECLARE(apr_interval_time_t)
 {
     apr_interval_time_t oldtime;
 
+    apr_thread_mutex_lock(me->lock);
     oldtime = me->idle_wait;
     me->idle_wait = timeout;
+    apr_thread_mutex_unlock(me->lock);
 
     return oldtime;
 }
@@ -942,8 +1122,10 @@ APU_DECLARE(apr_size_t) tbx_thread_pool_threshold_set(tbx_thread_pool_t *me,
 {
     apr_size_t ov;
 
+    apr_thread_mutex_lock(me->lock);
     ov = me->threshold;
     me->threshold = val;
+    apr_thread_mutex_unlock(me->lock);
     return ov;
 }
 

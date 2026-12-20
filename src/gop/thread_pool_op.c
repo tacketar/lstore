@@ -45,9 +45,8 @@ extern apr_thread_mutex_t *_tp_lock;
 extern apr_pool_t *_tp_pool;
 extern int _tp_stats;
 
-apr_threadkey_t *thread_local_depth_key = NULL;
-
 void _tp_submit_op(void *arg, gop_op_generic_t *gop);
+void _tp_submit(gop_op_generic_t *gop, int is_new);
 void _tp_op_free(gop_op_generic_t *gop, int mode);
 
 
@@ -57,16 +56,9 @@ void _tp_op_free(gop_op_generic_t *gop, int mode);
 
 int *_thread_local_depth_ptr()
 {
-    int *my_depth = NULL;
+    static __thread int my_depth = 0;
 
-    apr_threadkey_private_get((void *)&my_depth, thread_local_depth_key);
-    if (my_depth == NULL ) {
-        tbx_type_malloc_clear(my_depth, int, 1);
-        *my_depth = 0;
-        apr_threadkey_private_set(my_depth, thread_local_depth_key);
-    }
-
-    return(my_depth);
+    return(&my_depth);
 }
 
 //*************************************************************
@@ -115,6 +107,14 @@ gop_op_generic_t *_tpc_overflow_next(gop_thread_pool_context_t *tpc)
 }
 
 //*************************************************************
+// thread_pool_exec_fn - Runs the op, either in one of the pool's threads or
+//     directly in a thread that's waiting on it.
+//
+//  The thread's depth is what keeps the overflow ops from deadlocking.  An op has to
+//  be deeper than everything waiting on it, so the depth never drops below what the
+//  thread was already running.
+//*************************************************************
+
 void *thread_pool_exec_fn(void *arg, gop_op_generic_t *gop)
 {
     gop_thread_pool_op_t *op = gop_get_tp(gop);
@@ -122,7 +122,7 @@ void *thread_pool_exec_fn(void *arg, gop_op_generic_t *gop)
     gop_op_status_t status;
     int *my_depth;
     int tid;
-    int concurrent, start_depth;
+    int concurrent, start_depth, new_thread, sdepth, submitted;
     tbx_mon_object_t mo;
 
     tid = tbx_atomic_thread_id;
@@ -131,23 +131,27 @@ void *thread_pool_exec_fn(void *arg, gop_op_generic_t *gop)
     my_depth = _thread_local_depth_ptr();
     start_depth = *my_depth;  //** Store the old depth for later
 
-    if (tid != op->parent_tid) *my_depth = op->depth;   //** Set the depth
+    //** A submitted op can end up in the thread that made it, after that thread's op has finished
+    new_thread = ((op->via_submit == 1) || (tid != op->parent_tid));
+    if ((new_thread) && (op->depth > start_depth)) *my_depth = op->depth;   //** Set the depth
+
+    sdepth = (*my_depth < tpc->recursion_depth) ? *my_depth : tpc->recursion_depth - 1;  //** Anything too deep uses the last stats slot
 
     if (tpc->tp_stats > 0) {
         //** Set everything to the GOP depth and inc if not running in the parent thread
-        if (tid != op->parent_tid) {
+        if (new_thread) {
             //** Check if we set a new high for max concurrency
             concurrent = tbx_atomic_inc(tpc->concurrent) + 1;
             if (concurrent > tbx_atomic_get(tpc->concurrent_max)) {
                 tbx_atomic_set(tpc->concurrent_max, concurrent);
             }
 
-            tbx_atomic_inc(tpc->depth_total[*my_depth]);
+            tbx_atomic_inc(tpc->depth_total[sdepth]);
 
             //** Check if we may have set a new concurrency limit for the depth
-            concurrent = tbx_atomic_inc(tpc->depth_concurrent[*my_depth]) + 1;
-            if (concurrent > tbx_atomic_get(tpc->depth_concurrent_max[*my_depth])) {
-                tbx_atomic_set(tpc->depth_concurrent_max[*my_depth], concurrent);
+            concurrent = tbx_atomic_inc(tpc->depth_concurrent[sdepth]) + 1;
+            if (concurrent > tbx_atomic_get(tpc->depth_concurrent_max[sdepth])) {
+                tbx_atomic_set(tpc->depth_concurrent_max[sdepth], concurrent);
             }
         }
     }
@@ -162,8 +166,8 @@ void *thread_pool_exec_fn(void *arg, gop_op_generic_t *gop)
     tbx_monitor_thread_ungroup(tbx_monitor_object_fill(&mo, MON_INDEX_GOP, gop_id(gop)), MON_MY_THREAD);
 
     if (tpc->tp_stats > 0) {
-        if (tid != op->parent_tid) {
-            tbx_atomic_dec(tpc->depth_concurrent[*my_depth]);
+        if (new_thread) {
+            tbx_atomic_dec(tpc->depth_concurrent[sdepth]);
             tbx_atomic_dec(tpc->concurrent);
         }
     }
@@ -177,7 +181,14 @@ void *thread_pool_exec_fn(void *arg, gop_op_generic_t *gop)
     }
 
     tbx_atomic_inc(tpc->n_completed);
-    if (op->via_submit == 1) tbx_atomic_dec(tpc->n_running);  //** Update the concurrency if started by calling the proper submit fn
+    submitted = op->via_submit;
+    if (submitted == 1) tbx_atomic_dec(tpc->n_running);  //** Update the concurrency if started by calling the proper submit fn
+
+    op->via_submit = 0;   //** The op can be reset and used again as soon as it completes
+    op->overflow_slot = -1;
+
+    //** Anything the callbacks make or start is at the same depth as this op
+    *my_depth = (op->depth - 1 > start_depth) ? op->depth - 1 : start_depth;
 
     gop_mark_completed(gop, status);
 
@@ -193,12 +204,16 @@ void *thread_pool_exec_fn(void *arg, gop_op_generic_t *gop)
             op = gop_get_tp(gop);
             if (op->overflow_slot != -1) {   //** Check if we need to undo our overflow slot since this submit may fail
                 op->tpc->overflow_running_depth[op->overflow_slot] = -1;
+                op->overflow_slot = -1;  //** Somebody else can use it now
             }
         }
         apr_thread_mutex_unlock(_tp_lock);
 
-        if (gop) _tp_submit_op(NULL, gop); //** If we got one just loop around and process it
+        if (gop) _tp_submit(gop, 0); //** If we got one just loop around and process it
     }
+
+    //** This goes last so destroying the context waits for anything the callbacks started
+    if (submitted == 1) tbx_atomic_dec(tpc->n_pending);
 
     return(NULL);
 }

@@ -19,6 +19,7 @@
 #include <apr_env.h>
 #include <apr_errno.h>
 #include <tbx/apr_pool_wrapper.h>
+#include <apr_thread_cond.h>
 #include <apr_thread_mutex.h>
 #include <apr_thread_proc.h>
 #include <apr_time.h>
@@ -49,6 +50,7 @@ gop_op_generic_t *_tpc_overflow_next(gop_thread_pool_context_t *tpc);
 
 void _tp_op_free(gop_op_generic_t *op, int mode);
 void _tp_submit_op(void *arg, gop_op_generic_t *op);
+int *_thread_local_depth_ptr();
 
 static gop_portal_fn_t _tp_base_portal = {
     .dup_connect_context = NULL,
@@ -63,14 +65,141 @@ static gop_portal_fn_t _tp_base_portal = {
 //void thread_pool_stats_make();
 //REMOVEvoid thread_pool_stats_print();
 
+#define TP_STARTER_MIN (5*1000)     //** Range of times the starter thread waits before trying again
+#define TP_STARTER_MAX (100*1000)
+
 tbx_atomic_int_t _tp_context_count = 0;
+static int _tp_global_flag = 0;   //** Set while the globals are being made or destroyed
 apr_thread_mutex_t *_tp_lock = NULL;
 apr_pool_t *_tp_pool = NULL;
 int _tp_stats = 1;
 
-extern apr_threadkey_t *thread_local_stats_key;
-extern apr_threadkey_t *thread_local_depth_key;
+static apr_thread_t *_tp_starter = NULL;              //** Starts threads for the contexts that couldn't start their own
+static apr_thread_mutex_t *_tp_starter_lock = NULL;
+static apr_thread_cond_t *_tp_starter_cond = NULL;
+static tbx_stack_t *_tp_starter_list = NULL;          //** Contexts that need threads
+static int _tp_starter_shutdown = 0;
 
+
+
+//*************************************************************************
+// _tp_global_lock/_tp_global_unlock - Protects making and destroying the globals
+//     all the contexts share.  It can't be an APR lock since that needs a pool,
+//     which is one of the globals.
+//*************************************************************************
+
+static void _tp_global_lock()
+{
+    while (__atomic_exchange_n(&_tp_global_flag, 1, __ATOMIC_ACQUIRE)) apr_sleep(100);
+}
+
+static void _tp_global_unlock()
+{
+    __atomic_store_n(&_tp_global_flag, 0, __ATOMIC_RELEASE);
+}
+
+//*************************************************************************
+// _tp_starter_fn - Keeps trying to start threads for the contexts that couldn't.
+//     Those submitting ops can't do this since they can be holding locks the running
+//     ops need.  If all of a context's threads are waiting on ops that are queued
+//     nothing else would start one.
+//*************************************************************************
+
+static void *_tp_starter_fn(apr_thread_t *th, void *arg)
+{
+    gop_thread_pool_context_t *tpc;
+    apr_interval_time_t dt = TP_STARTER_MIN;
+
+    apr_thread_mutex_lock(_tp_starter_lock);
+    while (_tp_starter_shutdown == 0) {
+        if (tbx_stack_count(_tp_starter_list) == 0) {
+            dt = TP_STARTER_MIN;
+            apr_thread_cond_wait(_tp_starter_cond, _tp_starter_lock);
+            continue;
+        }
+
+        apr_thread_cond_timedwait(_tp_starter_cond, _tp_starter_lock, dt);
+        dt = (2*dt < TP_STARTER_MAX) ? 2*dt : TP_STARTER_MAX;
+
+        tbx_stack_move_to_top(_tp_starter_list);
+        while ((tpc = tbx_stack_get_current_data(_tp_starter_list)) != NULL) {
+            if (tbx_thread_pool_retry(tpc->tp) == APR_SUCCESS) {
+                tpc->need_threads = 0;
+                tbx_stack_delete_current(_tp_starter_list, 0, 0);
+            } else {
+                tbx_stack_move_down(_tp_starter_list);
+            }
+        }
+    }
+    apr_thread_mutex_unlock(_tp_starter_lock);
+
+    return(NULL);
+}
+
+//*************************************************************************
+// _tp_starter_add - Has the starter thread get threads for the context
+//*************************************************************************
+
+static void _tp_starter_add(gop_thread_pool_context_t *tpc, int err)
+{
+    int is_new;
+
+    apr_thread_mutex_lock(_tp_starter_lock);
+    is_new = (tpc->need_threads == 0);
+    if (is_new) {
+        tpc->need_threads = 1;
+        tbx_stack_push(_tp_starter_list, tpc);
+        apr_thread_cond_signal(_tp_starter_cond);
+    }
+    apr_thread_mutex_unlock(_tp_starter_lock);
+
+    if (is_new) log_printf(0, "ERROR starting a thread! Tasks are queued until there's one free. Will keep trying.  name=%s err=%d\n", (tpc->name) ? tpc->name : "NULL", err);
+}
+
+//*************************************************************************
+// _tp_starter_remove - The context is being destroyed so forget about it and ignore
+//     any more requests from tasks that are still running
+//*************************************************************************
+
+static void _tp_starter_remove(gop_thread_pool_context_t *tpc)
+{
+    apr_thread_mutex_lock(_tp_starter_lock);
+    if (tpc->need_threads == 1) {
+        tbx_stack_move_to_top(_tp_starter_list);
+        while (tbx_stack_get_current_data(_tp_starter_list) != tpc) tbx_stack_move_down(_tp_starter_list);
+        tbx_stack_delete_current(_tp_starter_list, 0, 0);
+    }
+    tpc->need_threads = -1;
+    apr_thread_mutex_unlock(_tp_starter_lock);
+}
+
+//*************************************************************************
+// _tp_starter_create/_tp_starter_destroy - Makes and destroys the starter thread
+//*************************************************************************
+
+static void _tp_starter_create()
+{
+    _tp_starter_shutdown = 0;
+    _tp_starter_list = tbx_stack_new();
+    apr_thread_mutex_create(&_tp_starter_lock, APR_THREAD_MUTEX_DEFAULT, _tp_pool);
+    apr_thread_cond_create(&_tp_starter_cond, _tp_pool);
+    assert_result(apr_thread_create(&_tp_starter, NULL, _tp_starter_fn, NULL, _tp_pool), APR_SUCCESS);
+}
+
+static void _tp_starter_destroy()
+{
+    apr_status_t err;
+
+    apr_thread_mutex_lock(_tp_starter_lock);
+    _tp_starter_shutdown = 1;
+    apr_thread_cond_signal(_tp_starter_cond);
+    apr_thread_mutex_unlock(_tp_starter_lock);
+    apr_thread_join(&err, _tp_starter);
+
+    tbx_stack_free(_tp_starter_list, 0); _tp_starter_list = NULL;
+    apr_thread_cond_destroy(_tp_starter_cond); _tp_starter_cond = NULL;
+    apr_thread_mutex_destroy(_tp_starter_lock); _tp_starter_lock = NULL;
+}
 
 //*************************************************************************
 // thread_pool_stats_print - Dumps the stats to the local log file
@@ -125,13 +254,6 @@ void tp_siginfo_handler(void *arg, FILE *fd)
 }
 
 
-//***************************************************************************
-
-void _thread_pool_destructor(void *ptr)
-{
-    tbx_free(ptr);
-}
-
 //**********************************************************
 // thread_pool_stats_init - Initializes the thread pool stats routines
 //     Should only be called once.
@@ -147,7 +269,7 @@ void thread_pool_stats_init()
     apr_env_get(&eval, "GOP_TP_STATS", _tp_pool);
     if (eval != NULL) {
         i = atol(eval);
-        if (i > 0) {
+        if ((eval[0] != 0) && (i >= 0)) {  //** 0 turns them off
             _tp_stats = i;
         }
     }
@@ -184,14 +306,20 @@ void _tp_op_free(gop_op_generic_t *gop, int mode)
 }
 
 //*************************************************************
+// _tp_submit - Runs the op in the thread pool or adds it to the overflow ops if
+//     the pool's full.  The overflow ops at each depth run in the order they were
+//     submitted.  New ops go last.  One that was already next, but lost its spot to
+//     another op, has is_new=0 and goes back to being next.
+//*************************************************************
 
-void _tp_submit_op(void *arg, gop_op_generic_t *gop)
+void _tp_submit(gop_op_generic_t *gop, int is_new)
 {
     gop_thread_pool_op_t *op = gop_get_tp(gop);
+    gop_thread_pool_context_t *tpc = op->tpc;
     apr_status_t aerr;
     int running, n, depth;
 
-    log_printf(15, "_tp_submit_op: gid=%d\n", gop_id(gop));
+    log_printf(15, "_tp_submit: gid=%d is_new=%d\n", gop_id(gop), is_new);
 
     tbx_atomic_inc(op->tpc->n_submitted);
     op->via_submit = 1;
@@ -199,7 +327,7 @@ void _tp_submit_op(void *arg, gop_op_generic_t *gop)
 
     if (running > op->tpc->max_concurrency) {
         apr_thread_mutex_lock(_tp_lock);
-        tbx_atomic_inc(op->tpc->n_overflow_total);
+        if (is_new) tbx_atomic_inc(op->tpc->n_overflow_total);
         n = tbx_atomic_inc(op->tpc->n_overflow) + 1;
         if (n > tbx_atomic_get(op->tpc->n_overflow_max)) { tbx_atomic_set(op->tpc->n_overflow_max, n); }
         if (op->depth >= op->tpc->recursion_depth) {  //** Check if we hit the max recursion
@@ -208,7 +336,12 @@ void _tp_submit_op(void *arg, gop_op_generic_t *gop)
         } else {
             depth = op->depth;
         }
-        tbx_stack_push(op->tpc->reserve_stack[depth], gop);  //** Need to do the push and overflow check
+        if (is_new) {                                        //** Need to do the push and overflow check
+            tbx_stack_move_to_bottom(op->tpc->reserve_stack[depth]);
+            tbx_stack_insert_below(op->tpc->reserve_stack[depth], gop);
+        } else {
+            tbx_stack_push(op->tpc->reserve_stack[depth], gop);
+        }
         if (tbx_stack_count(op->tpc->reserve_stack[depth]) > tbx_atomic_get(op->tpc->reserve_max[depth])) { tbx_atomic_set(op->tpc->reserve_max[depth],  tbx_stack_count(op->tpc->reserve_stack[depth])); }
         gop = _tpc_overflow_next(op->tpc);             //** along with the submit or rollback atomically
 
@@ -218,10 +351,6 @@ void _tp_submit_op(void *arg, gop_op_generic_t *gop)
         } else {
             tbx_atomic_dec(op->tpc->n_submitted);
             tbx_atomic_dec(op->tpc->n_running);  //** We didn't actually submit anything
-            if (op->overflow_slot != -1) {   //** Check if we need to undo our overflow slot
-                op->tpc->overflow_running_depth[op->overflow_slot] = -1;
-            }
-
             aerr = APR_SUCCESS;
         }
         apr_thread_mutex_unlock(_tp_lock);
@@ -229,9 +358,29 @@ void _tp_submit_op(void *arg, gop_op_generic_t *gop)
         aerr = tbx_thread_pool_push(op->tpc->tp, (void *(*)(apr_thread_t *, void *))thread_pool_exec_fn, gop, TBX_THREAD_TASK_PRIORITY_NORMAL, NULL);
     }
 
-    if (aerr != APR_SUCCESS) {
-        log_printf(0, "ERROR submiting task!  aerr=%d gid=%d\n", aerr, gop_id(gop));
-    }
+    //** It's queued but there may not be a thread to run it.  The op can already be gone
+    if (aerr != APR_SUCCESS) _tp_starter_add(tpc, aerr);
+}
+
+//*************************************************************
+// _tp_submit_op - Submits a new op.  The depth was set when it was made, which could
+//     have been in another thread.  This thread may wait on it so it also has to be
+//     deeper than what's running here.
+//*************************************************************
+
+void _tp_submit_op(void *arg, gop_op_generic_t *gop)
+{
+    gop_thread_pool_op_t *op = gop_get_tp(gop);
+    gop_thread_pool_context_t *tpc = op->tpc;
+    int depth = *(_thread_local_depth_ptr()) + 1;
+
+    if (depth > op->depth) op->depth = depth;
+
+    //** Besides the op this also counts itself.  The op can finish, and the context be destroyed, before we're done
+    tbx_atomic_inc(tpc->n_pending);
+    tbx_atomic_inc(tpc->n_pending);
+    _tp_submit(gop, 1);
+    tbx_atomic_dec(tpc->n_pending);
 }
 
 //*************************************************************
@@ -241,16 +390,18 @@ void _tp_submit_op(void *arg, gop_op_generic_t *gop)
 
 int thread_pool_direct(gop_thread_pool_context_t *tpc, apr_thread_start_t fn, void *arg)
 {
-    int err = tbx_thread_pool_push(tpc->tp, fn, arg, TBX_THREAD_TASK_PRIORITY_NORMAL, NULL);
+    int err;
+
+    tbx_atomic_inc(tpc->n_pending);   //** The context can't go away until we're done
+    err = tbx_thread_pool_push(tpc->tp, fn, arg, TBX_THREAD_TASK_PRIORITY_NORMAL, NULL);
+    if (err != APR_SUCCESS) _tp_starter_add(tpc, err);  //** It's still queued
 
     tbx_atomic_inc(tpc->n_direct);
 
     log_printf(10, "tpd=" AIT "\n", tbx_atomic_get(tpc->n_direct));
-    if (err != APR_SUCCESS) {
-        log_printf(0, "ERROR submiting task!  err=%d\n", err);
-    }
+    tbx_atomic_dec(tpc->n_pending);
 
-    return((err == APR_SUCCESS) ? 0 : 1);
+    return(0);
 }
 
 //**********************************************************
@@ -278,19 +429,21 @@ gop_thread_pool_context_t *gop_tp_context_create(char *tp_name, int min_threads,
     apr_interval_time_t dt;
     int i;
 
-    log_printf(15, "count=" AIT "\n", _tp_context_count);
+    log_printf(15, "count=" AIT "\n", tbx_atomic_get(_tp_context_count));
 
     tbx_type_malloc_clear(tpc, gop_thread_pool_context_t, 1);
 
-    if (_tp_stats > 0) tpc->tp_stats = 1;
-
+    _tp_global_lock();
     if (tbx_atomic_inc(_tp_context_count) == 0) {
         //** This exists for the duration of execution
         apr_pool_create(&_tp_pool, NULL);
         apr_thread_mutex_create(&_tp_lock, APR_THREAD_MUTEX_DEFAULT, _tp_pool);
         thread_pool_stats_init();
-        apr_threadkey_private_create(&thread_local_depth_key,_thread_pool_destructor, _tp_pool);
+        _tp_starter_create();
     }
+
+    if (_tp_stats > 0) tpc->tp_stats = 1;
+    _tp_global_unlock();
 
     tpc->pc = gop_hp_context_create(&_tp_base_portal, tp_name);  //** Really just used for the submit
 
@@ -306,7 +459,9 @@ gop_thread_pool_context_t *gop_tp_context_create(char *tp_name, int min_threads,
     }
 
     dt = tpc->min_idle * 1000000;
+    _tp_global_lock();  //** It allocates memory from the shared pool
     assert_result(tbx_thread_pool_create(&(tpc->tp), tpc->min_threads, tpc->max_threads, _tp_pool), APR_SUCCESS);
+    _tp_global_unlock();
     tbx_thread_pool_idle_wait_set(tpc->tp, dt);
     tbx_thread_pool_threshold_set(tpc->tp, 0);
 
@@ -337,23 +492,36 @@ gop_thread_pool_context_t *gop_tp_context_create(char *tp_name, int min_threads,
 
 //**********************************************************
 //  gop_tp_context_destroy - Shuts down the Thread pool system
+//
+//  Everything that was submitted gets to finish first, including anything those ops
+//  submit.  Other threads shouldn't be submitting ops by now.
 //**********************************************************
 
 void gop_tp_context_destroy(gop_thread_pool_context_t *tpc)
 {
-    int i;
-    log_printf(15, "gop_tp_context_destroy: Shutting down! count=" AIT "\n", _tp_context_count);
+    int i, n;
+
+    log_printf(15, "gop_tp_context_destroy: Shutting down! count=" AIT "\n", tbx_atomic_get(_tp_context_count));
+
+    for (n=1; tbx_atomic_get(tpc->n_pending) > 0; n++) {
+        apr_sleep(1000);
+        if ((n % 30000) == 0) log_printf(0, "Still waiting for " AIT " ops to finish. name=%s\n", tbx_atomic_get(tpc->n_pending), (tpc->name) ? tpc->name : "NULL");
+    }
 
     log_printf(15, "tpc->name=%s  high=%zu idle=%zu\n", tpc->name, tbx_thread_pool_threads_high_count(tpc->tp),  tbx_thread_pool_threads_idle_timeout_count(tpc->tp));
 
     tbx_siginfo_handler_remove(SIGUSR1, tp_siginfo_handler, tpc);
+    _tp_starter_remove(tpc);
+    tbx_thread_pool_destroy(tpc->tp);  //** Anything still running can submit more ops so this has to go first
     gop_hp_context_destroy(tpc->pc);
-    tbx_thread_pool_destroy(tpc->tp);
 
+    _tp_global_lock();
     if (tbx_atomic_dec(_tp_context_count) == 0) {
+        _tp_starter_destroy();
         apr_thread_mutex_destroy(_tp_lock); _tp_lock = NULL;
         apr_pool_destroy(_tp_pool); _tp_pool = NULL;
     }
+    _tp_global_unlock();
 
     if (tpc->name != NULL) tbx_free(tpc->name);
 

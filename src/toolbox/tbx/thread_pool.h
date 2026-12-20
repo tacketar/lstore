@@ -107,6 +107,17 @@ TBX_API APU_DECLARE(apr_status_t) tbx_thread_pool_push(tbx_thread_pool_t *me,
                                                apr_byte_t priority,
                                                void *owner);
 /**
+ * Try again to start threads for the tasks that are waiting. If tbx_thread_pool_push()
+ * can't start a thread it returns the error, but the task is still queued. If all the
+ * threads are waiting on queued tasks nothing else would start one.
+ * This doesn't wait, so call it again later if it fails.
+ * @param me The thread pool
+ * @return APR_SUCCESS if the waiting tasks don't need any more threads. Otherwise the
+ * error from starting one
+ */
+TBX_API APU_DECLARE(apr_status_t) tbx_thread_pool_retry(tbx_thread_pool_t *me);
+
+/**
  * Schedule a task to be run after a delay
  * @param me The thread pool
  * @param func The task function

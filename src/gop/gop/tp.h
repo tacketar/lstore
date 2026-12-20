@@ -78,6 +78,8 @@ struct gop_thread_pool_context_t {
     int max_threads;
     int recursion_depth;
     int max_concurrency;
+    tbx_atomic_int_t n_pending;
+    int need_threads;
 };
 struct gop_thread_pool_op_t {
     gop_thread_pool_context_t *tpc;
