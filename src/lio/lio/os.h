@@ -97,6 +97,7 @@ typedef gop_op_generic_t *(*lio_os_object_exec_modify_fn_t)(lio_object_service_f
 typedef gop_op_generic_t *(*lio_os_create_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *path, int type, char *id);
 typedef gop_op_generic_t *(*lio_os_create_object_with_attrs_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *path, int type, char *id, char **key, void **val, int *v_size, int n);
 typedef gop_op_generic_t *(*lio_os_remove_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *path);
+typedef gop_op_generic_t *(*lio_os_remove_object_inode_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *path, char *inode);
 typedef gop_op_generic_t *(*lio_os_remove_regex_object_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, lio_os_regex_table_t *path, lio_os_regex_table_t *object_regex, int obj_types, int recurse_depth);
 typedef gop_op_generic_t *(*lio_os_abort_remove_regex_object_fn_t)(lio_object_service_fn_t *os, gop_op_generic_t *gop);
 typedef gop_op_generic_t *(*lio_os_regex_object_set_multiple_attrs_fn_t)(lio_object_service_fn_t *os, lio_creds_t *creds, char *id, lio_os_regex_table_t *path, lio_os_regex_table_t *object_regex, int object_types, int recurse_depth, char **key, void **val, int *v_size, int n);
@@ -160,9 +161,12 @@ LIO_API void os_log_iter_destroy(os_log_iter_t *oli);
 LIO_API int lio_os_globregex_parse(regex_t *regex, const char *text);
 LIO_API char *lio_os_glob2regex(const char *glob);
 LIO_API int lio_os_local_filetype(const char *path);
+LIO_API int lio_os_removable_name(const char *path);
 LIO_API lio_os_regex_table_t *lio_os_path_glob2regex(const char *path);
+LIO_API lio_os_regex_table_t *lio_os_path_glob2regex_full(const char *path, int is_literal);
 LIO_API void lio_os_path_split(const char *path, char **dir, char **file);
 LIO_API lio_os_regex_table_t *lio_os_regex2table(char *regex);
+LIO_API lio_os_regex_table_t *lio_os_path_regex2table(const char *path);
 LIO_API int lio_os_regex_is_fixed(lio_os_regex_table_t *regex);
 LIO_API void lio_os_regex_table_destroy(lio_os_regex_table_t *table);
 
@@ -266,6 +270,8 @@ struct lio_object_service_fn_t {
     lio_os_add_virtual_attr_fn_t add_virtual_attr;
     lio_os_destroy_attr_iter_fn_t destroy_attr_iter;
     lio_os_replace_object_fn_t replace_object;   //** Optional.  NULL if it isn't supported
+    lio_os_replace_object_fn_t move_object_stash; //** Optional.  A move_object for when nothing's at the dest.  If there is after all it's kept at the stash and the error code is 1
+    lio_os_remove_object_inode_fn_t remove_object_inode;  //** Only removes the object if it has the inode.  Otherwise it's ESTALE
 };
 
 struct lio_os_regex_entry_t {

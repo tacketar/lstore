@@ -49,6 +49,12 @@
 
 #define COS_DEBUG_NOTIFY(fmt, ...) if (os_notify_handle) _tbx_notify_printf(os_notify_handle, 1, NULL, __func__, __LINE__, fmt, ## __VA_ARGS__)
 
+//** A name can be 255 characters.  The LServer adds a 6 character prefix for the attributes and a move adds up to 14, ".mv-<uint>"
+#define MOVE_STASH_NAME_MAX (255-6-14)
+
+#define FSCK_SIZE_MAX_TRIES 10  //** How many times a size repair is redone because the file keeps changing
+#define REMOVE_MAX_TRIES 10  //** How many times a remove starts over because the name became a different file
+
 #define _n_fsck_keys 5
 static char *_fsck_keys[] = { "system.owner", "system.inode", "system.exnode", "system.exnode.size", "system.exnode.data" };
 
@@ -61,29 +67,7 @@ static char *_lio_create_keys[] = { "system.owner", "os.timestamp.system.create"
                                   };
 
 //** NOTE: the _lio_stat_keys it is assumed the system.inode is in the 1st slot. FS uses a superset of these so any changes need to be coordinated
-#define _lio_stat_keys_size 7
 char *_lio_stat_keys[] = { "system.inode", "system.modify_data", "system.modify_attr", "system.exnode.size", "os.type", "os.link_count", "os.link" };
-
-typedef struct {
-    char *dentry;
-    char *fname;
-    char *readlink;
-    struct stat stat;
-} _dentry_t;
-
-struct lio_stat_iter_t {
-    lio_config_t *lc;
-    lio_creds_t *creds;
-    os_object_iter_t *it;
-    lio_os_regex_table_t *path_regex;
-    char *val[_lio_stat_keys_size];
-    int v_size[_lio_stat_keys_size];
-    _dentry_t dot;
-    _dentry_t dotdot;
-    int stat_symlink;
-    int prefix_len;
-    int state;
-};
 
 typedef struct {
     lio_config_t *lc;
@@ -93,6 +77,9 @@ typedef struct {
     char *id;
     char *ex;
     ex_id_t *inode;
+    char *rm_inode;         //** Only used for a remove.  It's the inode of the file with the exnode ex
+    char *want_inode;       //** Used with only_same.  NULL means the object didn't have an inode
+    int only_same;          //** Only remove the object if it has want_inode.  Otherwise it's left alone and the remove fails
     const char **attr_extra;
     const char **val_extra;
     int *v_size_extra;
@@ -318,26 +305,30 @@ void lio_free_mk_mv_rm(void *arg)
     if (op->dest_path != NULL) tbx_free(op->dest_path);
     if (op->id != NULL) tbx_free(op->id);
     if (op->ex != NULL) tbx_free(op->ex);
+    if (op->rm_inode != NULL) tbx_free(op->rm_inode);
+    if (op->want_inode != NULL) tbx_free(op->want_inode);
 
     tbx_free(op);
 }
 
 //***********************************************************************
-// lio_update_parent - Updates the parent directories modify timestamp
+// lio_update_parent - Updates the parent directories modify timestamp.  If the path goes through a symlink it's the
+//   directory that's updated and not the link.
 //***********************************************************************
 
 void lio_update_parent(lio_config_t *lc, lio_creds_t *creds, char *id, const char *fname)
 {
     char *parent, *file;
+    char rpath[OS_PATH_MAX];
 
     //** Kick out if no fname or we are at the root directory
-    if ((fname == NULL) || (fname[1] == '\0')) return;
+    if ((fname == NULL) || (fname[0] == '\0') || (fname[1] == '\0')) return;
 
     //** Get the parent.
     lio_os_path_split(fname, &parent, &file);
 
     //** Do the update
-    lio_setattr(lc, creds, parent, id, "os.timestamp.system.modify_data", NULL, 0);
+    if (lio_realpath(lc, creds, parent, rpath) == 0) lio_setattr(lc, creds, rpath, id, "os.timestamp.system.modify_data", NULL, 0);
 
     if (parent) tbx_free(parent);
     if (file) tbx_free(file);
@@ -359,17 +350,18 @@ gop_op_status_t lio_create_object_fn(void *arg, int id)
     char *val[_n_lio_create_keys + op->n_extra];
     char *attrs[_n_lio_create_keys + op->n_extra];
     char **create_keys;
-    char *iptr;
+    char *pkeys[] = { "system.exnode", "system.inode", "os.type" };
+    char *pval[3];
     gop_op_status_t status, status2;
     int v_size[_n_lio_create_keys + op->n_extra];
-    int ll, i, n;
+    int ll, i, n, ptype;
     int ex_key = 5;
 
     status = gop_success_status;
 
     ll = 0;
     val[ex_key] = NULL;
-    parent[0] = '\0';  //** Only filled in below if we fetch the parent's exnode.  Otherwise it's sent with the inode
+    parent[0] = '\0';  //** Only sent with the inode if it's filled in below.  Otherwise the LServer looks it up
 
     log_printf(15, "START op->ex=%p !!!!!!!!!\n fname=%s\n",  op->ex, op->src_path);
 
@@ -404,21 +396,23 @@ gop_op_status_t lio_create_object_fn(void *arg, int id)
         }
 
         //** Also get the parent inode so we don't have to fetch it separately for the create
-        v_size[0] = sizeof(parent);
-        parent[0] = '\0';
-        iptr = parent;
-        status = gop_sync_exec_status(os_get_attr(op->lc->os, op->creds, fd, "system.inode", (void **)&iptr, &(v_size[0])));
+        for (i=0; i<3; i++) {
+            pval[i] = NULL;
+            v_size[i] = -op->lc->max_attr;
+        }
+        status = gop_sync_exec_status(os_get_multiple_attrs(op->lc->os, op->creds, fd, pkeys, (void **)pval, v_size, 3));
         if (status.op_status != OP_STATE_SUCCESS) {
             log_printf(ll, "ERROR: getting parent exnode parent=%s\n", dir);
             notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_create_object_fn  - getting parent exnode parent=%s error_code=%d\n", dir, status.error_code);
         }
+        val[ex_key] = pval[0];
 
-        v_size[0] = -op->lc->max_attr;
-        status = gop_sync_exec_status(os_get_attr(op->lc->os, op->creds, fd, "system.exnode", (void **)&(val[ex_key]), &(v_size[0])));
-        if (status.op_status != OP_STATE_SUCCESS) {
-            log_printf(ll, "ERROR: getting parent exnode parent=%s\n", dir);
-            notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_create_object_fn  - getting parent exnode parent=%s error_code=%d\n", dir, status.error_code);
-        }
+        //** A symlink to the parent has its own inode, which isn't the parent's, so then the LServer looks it up
+        ptype = OS_OBJECT_SYMLINK_FLAG;
+        if (pval[2]) sscanf(pval[2], "%d", &ptype);
+        if ((pval[1]) && ((ptype & OS_OBJECT_SYMLINK_FLAG) == 0)) snprintf(parent, sizeof(parent), "%s", pval[1]);
+        if (pval[1]) tbx_free(pval[1]);
+        if (pval[2]) tbx_free(pval[2]);
 
         //** Close the parent
         status2 = gop_sync_exec_status(os_close_object(op->lc->os, fd));
@@ -461,7 +455,7 @@ gop_op_status_t lio_create_object_fn(void *arg, int id)
             log_printf(ll, "ERROR: parsing parent exnode src_path=%s\n", op->src_path);
             notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_create_object_fn - parsing parent exnode src_path=%s\n", op->src_path);
             _op_set_status(status, OP_STATE_FAILURE, EBADE);
-            val[ex_key] = NULL;
+            if (exp) val[ex_key] = NULL;  //** It's freed with the exchange.  If it didn't parse we still have it
             lio_exnode_exchange_destroy(exp);
             lio_exnode_destroy(ex);
             goto fail;
@@ -473,7 +467,6 @@ gop_op_status_t lio_create_object_fn(void *arg, int id)
             log_printf(ll, "ERROR: cloning parent src_path=%s\n", op->src_path);
             notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_create_object_fn - cloning parent src_path=%s\n", op->src_path);
             if (status.error_code == 0) status.error_code = EFAULT;
-            status = gop_failure_status;
             val[ex_key] = NULL;
             lio_exnode_exchange_destroy(exp);
             lio_exnode_destroy(ex);
@@ -642,7 +635,7 @@ gop_op_status_t lio_mkpath_fn(void *arg, int id)
         }
 
         if (!exists) {
-            status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, fullpath, OS_OBJECT_DIR_FLAG, op->ex, op->id, op->attr_extra, op->val_extra, op->v_size_extra, op->n_extra));
+            status = gop_sync_exec_status(lio_create_gop(op->lc, op->creds, fullpath, OS_OBJECT_DIR_FLAG, op->ex, op->id, NULL, NULL, NULL, 0));  //** The extra attributes are for the object
             if ((status.op_status != OP_STATE_SUCCESS) && ((lio_exists(op->lc, op->creds, fullpath) & OS_OBJECT_DIR_FLAG) == 0)) {  //** Someone else may have just made it
                 log_printf(1, "ERROR: src_path=%s failed creating partial path=%s\n", op->src_path, fullpath);
                 notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_mkpath_fn - src_path=%s failed creating partial path=%s\n", op->src_path, fullpath);
@@ -684,24 +677,85 @@ gop_op_generic_t *lio_mkpath_gop(lio_config_t *lc, lio_creds_t *creds, char *pat
 }
 
 //***********************************************************************
-// lio_remove_object - Removes an object
+// _remove_fetch - Gets what's needed to remove an object, all at once so it's for the same object, and stores it
+//    in op.  links is how many names it has.  Returns 0 on success.  Otherwise op isn't changed.
 //***********************************************************************
 
-gop_op_status_t lio_remove_object_fn(void *arg, int id)
+static int _remove_fetch(lio_mk_mv_rm_t *op, int *links)
 {
-    lio_mk_mv_rm_t *op = (lio_mk_mv_rm_t *)arg;
-    char *ex_data, *val[2], *inode;
-    char *hkeys[] = { "os.link_count", "system.exnode" };
+    char *keys[] = { "os.link_count", "system.exnode", "system.inode", "os.type" };
+    char *val[4];
+    int vs[4], i, err, type;
+
+    for (i=0; i<4; i++) {
+        val[i] = NULL;
+        vs[i] = -op->lc->max_attr;
+    }
+
+    err = lio_get_multiple_attrs(op->lc, op->creds, op->src_path, op->id, keys, (void **)val, vs, 4, 1);
+    type = op->type;
+    if (val[3]) sscanf(val[3], "%d", &type);
+    if ((err != OP_STATE_SUCCESS) || ((val[0] == NULL) && (type & OS_OBJECT_HARDLINK_FLAG))) {
+        for (i=0; i<4; i++) if (val[i]) tbx_free(val[i]);
+        return(1);
+    }
+
+    op->type = type;
+    *links = 1;
+    if (val[0]) sscanf(val[0], "%d", links);
+
+    if (op->ex) tbx_free(op->ex);
+    op->ex = val[1];
+    if (op->rm_inode) tbx_free(op->rm_inode);
+    op->rm_inode = val[2];
+    if (val[0]) tbx_free(val[0]);
+    if (val[3]) tbx_free(val[3]);
+
+    return(0);
+}
+
+//***********************************************************************
+// _same_inode - Returns 1 if they're the same inode, or both are missing, and 0 otherwise
+//***********************************************************************
+
+static int _same_inode(char *a, char *b)
+{
+    ex_id_t ia = 0, ib = 0;
+
+    if (a) sscanf(a, XIDT, &ia);
+    if (b) sscanf(b, XIDT, &ib);
+    return(ia == ib);
+}
+
+//***********************************************************************
+// _remove_why - Returns the status for a remove that can't get what it needs for the object.  An open says why it fails,
+//    like ENOENT if it's missing, which the other calls don't.  If it works, or can't tell, the error code is 0.
+//***********************************************************************
+
+static gop_op_status_t _remove_why(lio_mk_mv_rm_t *op)
+{
+    gop_op_status_t status;
+    os_fd_t *fd = NULL;
+
+    status = gop_sync_exec_status(os_open_object(op->lc->os, op->creds, op->src_path, OS_MODE_READ_IMMEDIATE, op->id, &fd, op->lc->timeout));
+    if (status.op_status != OP_STATE_SUCCESS) return(status);
+
+    gop_sync_exec(os_close_object(op->lc->os, fd));
+    return(gop_failure_status);
+}
+
+//***********************************************************************
+// _remove_object - Makes a single attempt at removing the object.  See lio_remove_object_fn()
+//***********************************************************************
+
+static gop_op_status_t _remove_object(lio_mk_mv_rm_t *op)
+{
     char sfname[OS_PATH_MAX];
     lio_exnode_exchange_t *exp;
     lio_exnode_t *ex;
-    int err, v_size, ex_remove, vs[2], n;
+    int err, ex_remove, has_data, counts_names, hardlink, links, hlocked;
     gop_op_status_t status = gop_success_status;
-
-    COS_DEBUG_NOTIFY("LIO_REMOVE_OBJECT_FN: fname=%s ftype=%d START\n", op->src_path, op->type);
-
-    //** First remove and data associated with the object
-    v_size = -op->lc->max_attr;
+    gop_op_status_t rm_status;
 
     //** If no object type need to retrieve it.  If we can't then kick out because there's no way to tell if
     //** it's a link and someone else is still using the data.
@@ -710,7 +764,7 @@ gop_op_status_t lio_remove_object_fn(void *arg, int id)
         if (status.op_status != OP_STATE_SUCCESS) {
             log_printf(1, "ERROR: Unable to get the object type! fname=%s\n", op->src_path);
             notify_printf(op->lc->notify, 1, op->creds, "ERROR: Unable to get the object type for removal! fname=%s\n", op->src_path);
-            return(gop_failure_status);
+            return(_remove_why(op));
         }
         op->type = status.error_code;
         status = gop_success_status;
@@ -718,72 +772,75 @@ gop_op_status_t lio_remove_object_fn(void *arg, int id)
 
     //** Links and directories don't have any data to remove.  This has to be checked before the hard link because
     //** a symlink to a hard linked file has both flags set, but the exnode is the file's and the link count isn't.
-    ex_remove = 0;
-    if (op->type & (OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_DIR_FLAG)) {
-        ex_remove = 0;
-    } else if ((op->type & OS_OBJECT_HARDLINK_FLAG) > 0) { //** Got a hard link so check if we do a data removal
-        val[0] = val[1] = NULL;
-        vs[0] = vs[1] = -op->lc->max_attr;
-        lio_get_multiple_attrs(op->lc, op->creds, op->src_path, op->id, hkeys, (void **)val, vs, 2, 1);
+    has_data = ((op->type & (OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_DIR_FLAG)) == 0);
+    hardlink = ((has_data) && (op->type & OS_OBJECT_HARDLINK_FLAG));
+    counts_names = tbx_atomic_get(op->lc->remove_counts_names);
+    links = 1;
+    hlocked = 0;
 
-        if (val[0] == NULL) {
-            log_printf(15, "ERROR: Missing link count for fname=%s\n", op->src_path);
-            notify_printf(op->lc->notify, 1, op->creds, "ERROR: Missing link count for fname=%s\n", op->src_path);
-            if (val[1] != NULL) tbx_free(val[1]);
-            return(gop_failure_status);
-        }
-
-        n = 100;
-        sscanf(val[0], "%d", &n);
-        tbx_free(val[0]);
-        if (n <= 1) {
-            ex_remove = 1;
-            if (op->ex == NULL) {
-                op->ex = val[1];
-            } else {
-                if (val[1] != NULL) tbx_free(val[1]);
-            }
-        } else {
-            if (val[1] != NULL) tbx_free(val[1]);
-        }
-    } else {
-        ex_remove = 1;
+    //** If the LServer doesn't tell us, removing 2 names of the same file at once could have neither see it's the last
+    //** one, orphaning the data.  So from getting the link count until the name is gone only one is done at a time
+    if ((hardlink) && (!counts_names)) {
+        apr_thread_mutex_lock(op->lc->hardlink_remove_lock);
+        hlocked = 1;
     }
 
-    ex_data = op->ex;
-    if ((op->ex == NULL) && (ex_remove == 1)) {
-        lio_getattr(op->lc, op->creds, op->src_path, op->id, "system.exnode", (void **)&ex_data, &v_size);
-    }
+    //** Get the exnode, and the inode that goes with it, unless we were given both
+    if ((op->only_same) || (op->rm_inode == NULL) || (hlocked) || ((has_data) && (op->ex == NULL))) {
+        err = _remove_fetch(op, &links);
+        if ((err != 0) && ((has_data) || (op->only_same))) {
+            //** If we can't tell what data it has then removing the entry would orphan it.  An object without an
+            //** exnode isn't an error.
+            log_printf(1, "ERROR: Unable to get the exnode! fname=%s\n", op->src_path);
+            notify_printf(op->lc->notify, 1, op->creds, "ERROR: Unable to get the exnode so not removing the object! fname=%s\n", op->src_path);
+            if (hlocked) apr_thread_mutex_unlock(op->lc->hardlink_remove_lock);
+            return(_remove_why(op));
+        }
+        has_data = ((op->type & (OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_DIR_FLAG)) == 0);  //** A link has its target's exnode
 
-    //** See if it's a special file and if so remove the local entry if it exists
-    if ((ex_remove == 1) && (op->type & (OS_OBJECT_FIFO_FLAG|OS_OBJECT_SOCKET_FLAG))) {
-        inode = NULL;
-        v_size = -100;
-        lio_getattr(op->lc, op->creds, op->src_path, op->id, "system.inode", (void **)&inode, &v_size);
-        if (inode) {
-            snprintf(sfname, OS_PATH_MAX, "%s%s", op->lc->special_file_prefix, inode);
-            remove(sfname);
-            tbx_free(inode);
+        if ((op->only_same) && (!_same_inode(op->want_inode, op->rm_inode))) {
+            log_printf(1, "A different object has the name now so not removing it. fname=%s\n", op->src_path);
+            notify_printf(op->lc->notify, 1, op->creds, "ERROR: A different object has the name now so not removing it! fname=%s\n", op->src_path);
+            if (hlocked) apr_thread_mutex_unlock(op->lc->hardlink_remove_lock);
+            _op_set_status(status, OP_STATE_FAILURE, ESTALE);
+            return(status);
         }
     }
+    ex_remove = ((has_data) && (links <= 1));
 
     //** Remove the OS entry first.  This way if it fails we'll just kick out and the data is still good.
-    err = gop_sync_exec(os_remove_object(op->lc->os, op->creds, op->src_path));
-    if (err != OP_STATE_SUCCESS) {
-        if ((op->ex == NULL) && (ex_data != NULL)) tbx_free(ex_data);  //** Fee the exnode we just fetched if needed
-        log_printf(0, "ERROR: removing file: %s err=%d\n", op->src_path, err);
-        notify_printf(op->lc->notify, 1, op->creds, "ERROR: removing file: %s err=%d\n", op->src_path, err);
-        status = gop_failure_status;
+    //** With the inode it fails if the name is a different object now, like a file we don't have the exnode for.
+    if (op->rm_inode) {
+        rm_status = gop_sync_exec_status(os_remove_object_inode(op->lc->os, op->creds, op->src_path, op->rm_inode));
+    } else {
+        rm_status = gop_sync_exec_status(os_remove_object(op->lc->os, op->creds, op->src_path));
+    }
+    if (hlocked) apr_thread_mutex_unlock(op->lc->hardlink_remove_lock);
+    if (rm_status.op_status != OP_STATE_SUCCESS) {
+        log_printf(0, "ERROR: removing file: %s err=%d error_code=%d\n", op->src_path, rm_status.op_status, rm_status.error_code);
+        notify_printf(op->lc->notify, 1, op->creds, "ERROR: removing file: %s err=%d error_code=%d\n", op->src_path, rm_status.op_status, rm_status.error_code);
+        _op_set_status(status, OP_STATE_FAILURE, rm_status.error_code);
         return(status);
     }
 
+    //** See if that was the last name
+    if (rm_status.error_code != 0) {
+        if (!counts_names) tbx_atomic_set(op->lc->remove_counts_names, 1);
+        ex_remove = ((has_data) && (rm_status.error_code == 1));
+    }
+
+    //** Now remove a special file's local entry, if it exists
+    if ((ex_remove) && (op->rm_inode) && (op->type & (OS_OBJECT_FIFO_FLAG|OS_OBJECT_SOCKET_FLAG))) {
+        snprintf(sfname, OS_PATH_MAX, "%s%s", op->lc->special_file_prefix, op->rm_inode);
+        remove(sfname);
+    }
 
     //** Load the exnode and remove it if needed.
     //** Only done for normal files.  No links or dirs
     //** We also ignore any errors since nothing can be done becasue the OS entry is gone.
-    if ((ex_remove == 1) && (ex_data != NULL)) {
+    if ((ex_remove) && (op->ex != NULL)) {
         //** Deserialize it
-        exp = lio_exnode_exchange_text_parse(ex_data);
+        exp = lio_exnode_exchange_text_parse(op->ex);
         ex = lio_exnode_create();
         if (lio_exnode_deserialize(ex, exp, op->lc->ess) != 0) {
             log_printf(15, "ERROR: Failed deserializing the exnode for for removal! object fname=%s\n", op->src_path);
@@ -797,7 +854,7 @@ gop_op_status_t lio_remove_object_fn(void *arg, int id)
         }
 
         //** Clean up
-        if (op->ex != NULL) exp->text.text = NULL;  //** The inital exnode is tbx_free()-ed by the TP op
+        if (exp) exp->text.text = NULL;  //** It's op->ex which is freed with the op
         lio_exnode_exchange_destroy(exp);
         lio_exnode_destroy(ex);
     }
@@ -809,11 +866,46 @@ gop_op_status_t lio_remove_object_fn(void *arg, int id)
     return(status);
 }
 
+//***********************************************************************
+// lio_remove_object_fn - Removes an object.  The data is only removed along with the last name.  The LServer's remove
+//    reports how many names there were, since another can be added or removed right up to then.  It also checks that
+//    the name is still the file we have the exnode for.  If it isn't we start over with what's there now.
+//    An older LServer does neither, so it's decided from what's fetched before the remove.
+//    With only_same set a different object is left alone instead and it fails with ESTALE.
+//    If it fails the error code is the errno, or 0 if it isn't known.  An older LServer doesn't give one.
+//***********************************************************************
+
+gop_op_status_t lio_remove_object_fn(void *arg, int id)
+{
+    lio_mk_mv_rm_t *op = (lio_mk_mv_rm_t *)arg;
+    gop_op_status_t status;
+    int i;
+
+    COS_DEBUG_NOTIFY("LIO_REMOVE_OBJECT_FN: fname=%s ftype=%d START\n", op->src_path, op->type);
+
+    if (lio_os_removable_name(op->src_path) == 0) {  //** An older LServer ruins the directory if it's asked to
+        notify_printf(op->lc->notify, 1, op->creds, "ERROR: Not a name that can be removed! fname=%s\n", op->src_path);
+        _op_set_status(status, OP_STATE_FAILURE, EINVAL);
+        return(status);
+    }
+
+    for (i=0; i<REMOVE_MAX_TRIES; i++) {
+        status = _remove_object(op);
+        if ((status.op_status == OP_STATE_SUCCESS) || (status.error_code != ESTALE) || (op->only_same)) break;
+
+        if (op->ex) { tbx_free(op->ex); op->ex = NULL; }
+        if (op->rm_inode) { tbx_free(op->rm_inode); op->rm_inode = NULL; }
+        op->type = 0;
+    }
+
+    return(status);
+}
+
 //*************************************************************************
-// lio_remove_gop
+// _remove_gop - Makes a remove operation, which frees ex and inode.  They have to be for the same file
 //*************************************************************************
 
-gop_op_generic_t *lio_remove_gop(lio_config_t *lc, lio_creds_t *creds, char *path, char *ex_optional, int ftype_optional)
+static gop_op_generic_t *_remove_gop(lio_config_t *lc, lio_creds_t *creds, char *path, char *ex, char *inode, int ftype)
 {
     lio_mk_mv_rm_t *op;
 
@@ -822,9 +914,20 @@ gop_op_generic_t *lio_remove_gop(lio_config_t *lc, lio_creds_t *creds, char *pat
     op->lc = lc;
     op->creds = creds;
     op->src_path = tbx_stk_strdup(path);
-    op->ex = ex_optional;
-    op->type = ftype_optional;
+    op->ex = ex;
+    op->rm_inode = inode;
+    op->type = ftype;
     return(gop_tp_op_new(lc->tpc_unlimited, NULL, lio_remove_object_fn, (void *)op, lio_free_mk_mv_rm, 1));
+}
+
+//*************************************************************************
+// lio_remove_gop - Removes an object.  The exnode, if given, is freed.  It isn't used since there's no telling if the
+//    name is still the file it's from.
+//*************************************************************************
+
+gop_op_generic_t *lio_remove_gop(lio_config_t *lc, lio_creds_t *creds, char *path, char *ex_optional, int ftype_optional)
+{
+    return(_remove_gop(lc, creds, path, ex_optional, NULL, ftype_optional));
 }
 
 //***********************************************************************
@@ -837,17 +940,19 @@ gop_op_status_t lio_remove_regex_object_fn(void *arg, int id)
     os_object_iter_t *it;
     gop_opque_t *q;
     gop_op_generic_t *gop;
-    int n, nfailed, atype, prefix_len;
-    char *ex, *fname;
-    char *key[1];
-    int v_size[1];
+    int n, nfailed, atype, prefix_len, i, ftype;
+    char *fname;
+    char *key[] = { "system.exnode", "system.inode", "os.type" };
+    char *val[3];
+    int v_size[3];
     gop_op_status_t status2;
     gop_op_status_t status = gop_success_status;
 
-    key[0] = "system.exnode";
-    ex = NULL;
-    v_size[0] = -op->lc->max_attr;
-    it = os_create_object_iter_alist(op->lc->os, op->creds, op->rpath, op->robj, op->obj_types, op->recurse_depth, key, (void **)&ex, v_size, 1);
+    for (i=0; i<3; i++) {
+        val[i] = NULL;
+        v_size[i] = -op->lc->max_attr;
+    }
+    it = os_create_object_iter_alist(op->lc->os, op->creds, op->rpath, op->robj, op->obj_types, op->recurse_depth, key, (void **)val, v_size, 3);
     if (it == NULL) {
         log_printf(0, "ERROR: Failed with object_iter creation\n");
         notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_remove_regex_object_fn - Failed with object_iter creation\n");
@@ -866,8 +971,15 @@ gop_op_status_t lio_remove_regex_object_fn(void *arg, int id)
             opque_waitall(q);
         }
 
-        gop = lio_remove_gop(op->lc, op->creds, fname, ex, atype);
-        ex = NULL;  //** Freed in lio_remove_object
+        //** The type the attributes go with.  It could be a different object than the listing first saw
+        ftype = atype;
+        if (val[2]) {
+            sscanf(val[2], "%d", &ftype);
+            tbx_free(val[2]);
+        }
+
+        gop = _remove_gop(op->lc, op->creds, fname, val[0], val[1], ftype);
+        val[0] = val[1] = val[2] = NULL;  //** The exnode and inode are freed with the op
         tbx_free(fname);
         gop_opque_add(q, gop);
 
@@ -932,15 +1044,6 @@ gop_op_generic_t *lio_regex_object_set_multiple_attrs_gop(lio_config_t *lc, lio_
 }
 
 //*************************************************************************
-// lio_abort_regex_object_set_multiple_attrs_gop - Aborts an ongoing set attr call
-//*************************************************************************
-
-gop_op_generic_t *lio_abort_regex_object_set_multiple_attrs_gop(lio_config_t *lc, gop_op_generic_t *gop)
-{
-    return(os_abort_regex_object_set_multiple_attrs(lc->os, gop));
-}
-
-//*************************************************************************
 //  lio_dir_empty - Returns 0 if the directory is empty and a non-0 otherwise
 //*************************************************************************
 
@@ -948,17 +1051,19 @@ int lio_dir_empty(lio_config_t *lc, lio_creds_t *creds, char *path)
 {
     lio_os_regex_table_t *rp;
     os_object_iter_t *it;
-    char *p2;
-    int err, prefix_len;
+    char *p2, *epath;
+    int err, prefix_len, n;
     char *fname;
-    int n = strlen(path);
-    int obj_types = OS_OBJECT_FILE_FLAG|OS_OBJECT_DIR_FLAG|OS_OBJECT_SYMLINK_FLAG;
 
+    //** The path's a name and not a glob so escape it.  Only the wildcard we add is one, no matter what path_is_literal is
+    epath = tbx_stk_escape_text("\\[].*?", '\\', path);
+    n = strlen(epath);
     tbx_type_malloc(p2, char, n+3);
-    snprintf(p2, n+3, "%s/*", path);
-    rp = lio_os_path_glob2regex(p2);
+    snprintf(p2, n+3, "%s/*", epath);
+    tbx_free(epath);
+    rp = lio_os_path_glob2regex_full(p2, 0);
 
-    it = lio_create_object_iter(lc, creds, rp, NULL, obj_types, NULL, 0, NULL, 0);
+    it = lio_create_object_iter(lc, creds, rp, NULL, OS_OBJECT_ANY_FLAG, NULL, 0, NULL, 0);
     if (it == NULL) {
         log_printf(0, "ERROR: Failed with object_iter creation\n");
         err = -1;
@@ -979,19 +1084,97 @@ fail:
 }
 
 //*************************************************************************
-// lio_move_object_fn - Renames an object.  Does the actual move operation
+// _move_remove_replaced - Removes the object that was at the move's destination, and its data.  It's
+//     at stash now.  The rename already worked so a failure is just reported.
+//*************************************************************************
+
+static void _move_remove_replaced(lio_mk_mv_rm_t *op, char *stash, int id)
+{
+    lio_mk_mv_rm_t rm = *op;
+    gop_op_status_t status;
+
+    rm.src_path = stash;
+    rm.ex = NULL;
+    rm.rm_inode = NULL;
+    rm.type = 0;
+    status = lio_remove_object_fn(&rm, id);
+    if (rm.ex != NULL) tbx_free(rm.ex);  //** The remove may have fetched these
+    if (rm.rm_inode != NULL) tbx_free(rm.rm_inode);
+
+    if (status.op_status != OP_STATE_SUCCESS) {
+        log_printf(0, "ERROR: Failed to remove the replaced object! dtmp=%s dest_path=%s\n", stash, op->dest_path);
+        notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_move_object_fn - Failed to remove the replaced object! dtmp=%s dest_path=%s\n", stash, op->dest_path);
+    }
+}
+
+//*************************************************************************
+// _strip_slashes - Removes any trailing slashes, but not the root's.  Returns 1 if there were some.
+//*************************************************************************
+
+static int _strip_slashes(char *path)
+{
+    int n = strlen(path);
+    int had = 0;
+
+    while ((n > 1) && (path[n-1] == '/')) {
+        n--;
+        path[n] = '\0';
+        had = 1;
+    }
+
+    return(had);
+}
+
+//*************************************************************************
+// _move_same_name - Returns 1 if both paths are the same name, maybe through a symlinked directory, 0 if not,
+//    and -1 if we can't tell
+//*************************************************************************
+
+static int _move_same_name(lio_mk_mv_rm_t *op)
+{
+    char *sdir, *sfile, *ddir, *dfile;
+    char srp[OS_PATH_MAX], drp[OS_PATH_MAX];
+    int same;
+
+    if (strcmp(op->src_path, op->dest_path) == 0) return(1);
+
+    lio_os_path_split(op->src_path, &sdir, &sfile);
+    lio_os_path_split(op->dest_path, &ddir, &dfile);
+
+    same = 0;
+    if (strcmp(sfile, dfile) == 0) {
+        if (strcmp(sdir, ddir) == 0) {
+            same = 1;
+        } else if ((lio_realpath(op->lc, op->creds, sdir, srp) != 0) || (lio_realpath(op->lc, op->creds, ddir, drp) != 0)) {
+            same = -1;
+        } else {
+            same = (strcmp(srp, drp) == 0);
+        }
+    }
+
+    tbx_free(sdir); tbx_free(sfile);
+    tbx_free(ddir); tbx_free(dfile);
+    return(same);
+}
+
+//*************************************************************************
+// lio_move_object_fn - Renames an object.  Does the actual move operation.  Like rename(), a name that ends in a slash
+//     has to be a directory, and moving something onto itself does nothing.  Something can show up at the destination
+//     after we've looked, so the LServer always gets a name to keep it at and tells us if there's anything to remove.
 //*************************************************************************
 
 gop_op_status_t lio_move_object_fn(void *arg, int id)
 {
     lio_mk_mv_rm_t *op = (lio_mk_mv_rm_t *)arg;
-    lio_mk_mv_rm_t rm;
-    char *dtmp = NULL;
+    char *base, *dtmp;
     gop_op_status_t status, s2;
-    int stype, dtype, sdir, ddir, n;
+    int stype, dtype, sdir, ddir, sslash, dslash, n, nkeep, stashed;
     unsigned int ui;
 
     COS_DEBUG_NOTIFY("LIO_MOVE_OBJECT_FN: src=%s dest=%s START\n", op->src_path, op->dest_path);
+
+    sslash = _strip_slashes(op->src_path);
+    dslash = _strip_slashes(op->dest_path);
 
     stype = lio_exists(op->lc, op->creds, op->src_path);
 
@@ -1000,31 +1183,58 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
     dtype = lio_exists(op->lc, op->creds, op->dest_path);
 
     log_printf(15, "src=%s dest=%s stype=%d dtype=%d\n", op->src_path, op->dest_path, stype, dtype);
+
+    //** A symlink to a directory also has the directory flag set but we're moving the symlink and not the directory
+    sdir = ((stype & OS_OBJECT_DIR_FLAG) && ((stype & OS_OBJECT_SYMLINK_FLAG) == 0));
+    ddir = ((dtype & OS_OBJECT_DIR_FLAG) && ((dtype & OS_OBJECT_SYMLINK_FLAG) == 0));
+    if ((stype != 0) && (((sslash || dslash) && (!sdir)) || (dslash && (dtype != 0) && (!ddir)))) {
+        status.op_status = OP_STATE_FAILURE; status.error_code = ENOTDIR;
+        return(status);
+    }
+
+    //** What's at the destination gets removed so make sure it isn't what we're moving
+    if ((stype != 0) && (dtype != 0)) {
+        n = _move_same_name(op);
+        if (n == 1) return(gop_success_status);
+        if (n == -1) {
+            log_printf(1, "ERROR: Unable to tell if they're the same object! src=%s dest=%s\n", op->src_path, op->dest_path);
+            notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_move_object_fn - Unable to tell if they're the same object! src=%s dest=%s\n", op->src_path, op->dest_path);
+            status.op_status = OP_STATE_FAILURE; status.error_code = EIO;
+            return(status);
+        }
+    }
+
+    stashed = 0;
+    //** Make the name to keep what's in the dest at until we can remove it's data
+    //** It's in the same directory.  A long name is cut short so what we add still fits.
+    n = strlen(op->dest_path);
+    base = strrchr(op->dest_path, '/');
+    base = (base) ? base + 1 : op->dest_path;
+    nkeep = strlen(base);
+    if (nkeep > MOVE_STASH_NAME_MAX) nkeep = MOVE_STASH_NAME_MAX;
+    nkeep += base - op->dest_path;
+    tbx_type_malloc(dtmp, char, n + 100);
+    tbx_random_get_bytes(&ui, sizeof(ui));  //** Make the random name
+    snprintf(dtmp, n+100, "%.*s.mv-%u", nkeep, op->dest_path, ui);
+
     if (dtype != 0) {  //** The destination exists to lets make sure its compatible with a move
-        //** A symlink to a directory also has the directory flag set but we're moving the symlink and not the directory
-        sdir = ((stype & OS_OBJECT_DIR_FLAG) && ((stype & OS_OBJECT_SYMLINK_FLAG) == 0));
-        ddir = ((dtype & OS_OBJECT_DIR_FLAG) && ((dtype & OS_OBJECT_SYMLINK_FLAG) == 0));
         if (ddir) { //** It's a directory
             if (!sdir) {  //** Source is a file so mv will fail
-               status.op_status = OP_STATE_FAILURE; status.error_code = EISDIR;
+               status.op_status = OP_STATE_FAILURE; status.error_code = (stype == 0) ? ENOENT : EISDIR;
+               tbx_free(dtmp);
                return(status);
             } else { // ** Make sure the dest directory is empty
                 if (lio_dir_empty(op->lc, op->creds, op->dest_path) != 0) {
                    status.op_status = OP_STATE_FAILURE; status.error_code = ENOTEMPTY;
+                   tbx_free(dtmp);
                    return(status);
                 }
             }
         } else if (sdir) {  //** Can't replace a file or symlink with a directory
             status.op_status = OP_STATE_FAILURE; status.error_code = ENOTDIR;
+            tbx_free(dtmp);
             return(status);
         }
-
-        //** Make the name to keep what's in the dest at until we can remove it's data
-        n = strlen(op->dest_path);
-        tbx_type_malloc(dtmp, char, n + 100);
-        dtmp[n+99] = '\0';
-        tbx_random_get_bytes(&ui, sizeof(ui));  //** Make the random name
-        snprintf(dtmp, n+100, "%s.mv-%u", op->dest_path, ui);
 
         //** If the OS can do it then the source replaces the dest in one step so the dest name never goes missing
         if (op->lc->os->replace_object) {
@@ -1039,12 +1249,7 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
                         lio_update_parent(op->lc, op->creds, op->id, op->dest_path);
                     }
                     if (status.error_code == 1) {  //** Remove what was replaced along with it's data
-                        rm = *op; rm.src_path = dtmp;
-                        s2 = lio_remove_object_fn(&rm, id);
-                        if (s2.op_status != OP_STATE_SUCCESS) {  //** The rename worked so just report it
-                            log_printf(0, "ERROR: Failed to remove the replaced object! dtmp=%s dest_path=%s\n", dtmp, op->dest_path);
-                            notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_move_object_fn - Failed to remove the replaced object! dtmp=%s dest_path=%s\n", dtmp, op->dest_path);
-                        }
+                        _move_remove_replaced(op, dtmp, id);
                     }
                     status.error_code = 0;
                 }
@@ -1062,10 +1267,19 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
             tbx_free(dtmp);
             return(status);
        }
+       stashed = 1;
     }
 
     //** If we made it here the dest file or directory is safely stashed so we can do the rename
-    status = gop_sync_exec_status(os_move_object(op->lc->os, op->creds, op->src_path, op->dest_path));
+    if ((stashed == 0) && (op->lc->os->move_object_stash)) {
+        status = gop_sync_exec_status(os_move_object_stash(op->lc->os, op->creds, op->src_path, op->dest_path, dtmp));
+        if (status.op_status == OP_STATE_SUCCESS) {
+            if (status.error_code == 1) stashed = 1;  //** Something was there after all
+            status.error_code = 0;
+        }
+    } else {
+        status = gop_sync_exec_status(os_move_object(op->lc->os, op->creds, op->src_path, op->dest_path));
+    }
 
     notify_printf(op->lc->notify, 1, op->creds, "LIO_MOVE_OBJECT_FN: old=%s new=%s status=%d error_code=%d\n", op->src_path, op->dest_path, status.op_status, status.error_code);
 
@@ -1075,14 +1289,9 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
     }
 
     //** Now clean up
-    if (dtmp) {  //** If this exists we had to move an object out of the way
+    if (stashed) {  //** An object was moved out of the way
         if (status.op_status == OP_STATE_SUCCESS) {  //** All is good so just remove the original
-            rm = *op; rm.src_path = dtmp;
-            s2 = lio_remove_object_fn(&rm, id);
-            if (s2.op_status != OP_STATE_SUCCESS) {  //** The rename worked so just report it
-                log_printf(0, "ERROR: Failed to remove the replaced object! dtmp=%s dest_path=%s\n", dtmp, op->dest_path);
-                notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_move_object_fn - Failed to remove the replaced object! dtmp=%s dest_path=%s\n", dtmp, op->dest_path);
-            }
+            _move_remove_replaced(op, dtmp, id);
         } else {  //** A problem occurred so move the object back
             s2 = gop_sync_exec_status(os_move_object(op->lc->os, op->creds, dtmp, op->dest_path));
             if (s2.op_status != OP_STATE_SUCCESS) {  //** Temp move failed so kick out
@@ -1092,7 +1301,7 @@ gop_op_status_t lio_move_object_fn(void *arg, int id)
         }
     }
 
-    if (dtmp) tbx_free(dtmp);
+    tbx_free(dtmp);
 
     return(status);
 }
@@ -1117,13 +1326,39 @@ gop_op_generic_t *lio_move_object_gop(lio_config_t *lc, lio_creds_t *creds, char
 
 
 //***********************************************************************
-// lio_link_object_fn - Does the actual object creation
+// _link_error - Looks at what's there to see why a link failed.  Returns the errno or 0 if it isn't clear.
+//    It's for when the LServer doesn't tell us, or just says we don't have access.
+//***********************************************************************
+
+static int _link_error(lio_mk_mv_rm_t *op)
+{
+    char *dir, *file;
+    int ftype;
+
+    if (lio_exists(op->lc, op->creds, op->dest_path) > 0) return(EEXIST);
+
+    if (op->type == 0) {  //** A symlink's target doesn't matter
+        ftype = lio_exists(op->lc, op->creds, op->src_path);
+        if (ftype == 0) return(ENOENT);
+        if ((ftype > 0) && (ftype & OS_OBJECT_DIR_FLAG) && ((ftype & OS_OBJECT_SYMLINK_FLAG) == 0)) return(EPERM);
+    }
+
+    lio_os_path_split(op->dest_path, &dir, &file);
+    ftype = lio_exists(op->lc, op->creds, dir);
+    tbx_free(dir);
+    tbx_free(file);
+    if (ftype == 0) return(ENOENT);
+    return(((ftype > 0) && ((ftype & OS_OBJECT_DIR_FLAG) == 0)) ? ENOTDIR : 0);
+}
+
+//***********************************************************************
+// lio_link_object_fn - Makes the link.  If it fails the error code is why, if that's known
 //***********************************************************************
 
 gop_op_status_t lio_link_object_fn(void *arg, int id)
 {
     lio_mk_mv_rm_t *op = (lio_mk_mv_rm_t *)arg;
-    os_fd_t *dfd;
+    os_fd_t *dfd = NULL;
     gop_opque_t *q;
     int err, i;
     ex_id_t ino;
@@ -1137,14 +1372,20 @@ gop_op_status_t lio_link_object_fn(void *arg, int id)
 
     //** Link the base object
     if (op->type == 1) { //** Symlink
-        err = gop_sync_exec(os_symlink_object(op->lc->os, op->creds, op->src_path, op->dest_path, op->id));
+        status = gop_sync_exec_status(os_symlink_object(op->lc->os, op->creds, op->src_path, op->dest_path, op->id));
     } else {
-        err = gop_sync_exec(os_hardlink_object(op->lc->os, op->creds, op->src_path, op->dest_path, op->id));
+        status = gop_sync_exec_status(os_hardlink_object(op->lc->os, op->creds, op->src_path, op->dest_path, op->id));
     }
-    if (err != OP_STATE_SUCCESS) {
+    if (status.op_status != OP_STATE_SUCCESS) {
         log_printf(15, "ERROR: linking base object sfname=%s dfname=%s\n", op->src_path, op->dest_path);
         notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_link_object_fn - linking base object sfname=%s dfname=%s\n", op->src_path, op->dest_path);
+        err = status.error_code;
         status = gop_failure_status;
+        status.error_code = err;
+        if ((err == 0) || (err == EACCES)) {  //** The access check also fails if something's missing
+            i = _link_error(op);
+            if ((err == 0) || (i == ENOENT) || (i == ENOTDIR)) status.error_code = i;
+        }
         goto finished;
     }
 
@@ -1169,7 +1410,7 @@ gop_op_status_t lio_link_object_fn(void *arg, int id)
 
     //** Now link the exnode and size
     for (i=0; i<6; i++) spath[i] = op->src_path;
-    gop_opque_add(q, os_symlink_multiple_attrs(op->lc->os, op->creds, spath, lkeys, dfd, lkeys, 5));
+    gop_opque_add(q, os_symlink_multiple_attrs(op->lc->os, op->creds, spath, lkeys, dfd, lkeys, 6));
 
     //** Store the owner, inode, and dates
     val[0] = an_cred_get_id(op->creds, &vsize[0]);
@@ -1203,6 +1444,12 @@ open_fail:
     opque_waitall(q);
 
     gop_opque_free(q, OP_DESTROY);
+
+    if (status.op_status != OP_STATE_SUCCESS) {  //** Don't leave a partial symlink behind
+        if (gop_sync_exec(os_remove_object(op->lc->os, op->creds, op->dest_path)) != OP_STATE_SUCCESS) {
+            notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_link_object_fn - Failed to remove the partial symlink! dfname=%s\n", op->dest_path);
+        }
+    }
 
 finished:
     notify_printf(op->lc->notify, 1, op->creds, "LIO_LINK_OBJECT_FN: src=%s dest=%s  symlink=%d  status=%d error_code=%d\n", op->src_path, op->dest_path, op->type, status.op_status, status.error_code);
@@ -1239,17 +1486,6 @@ gop_op_generic_t *lio_symlink_object_gop(lio_config_t *lc, lio_creds_t *creds, c
 {
     return(lio_link_gop(lc, creds, 1, src_path, dest_path, id));
 }
-
-
-//*************************************************************************
-//  lio_hardlink_gop - Create a hard link to another object
-//*************************************************************************
-
-gop_op_generic_t *lio_hardlink_gop(lio_config_t *lc, lio_creds_t *creds, char *src_path, char *dest_path, char *id)
-{
-    return(lio_link_gop(lc, creds, 1, src_path, dest_path, id));
-}
-
 
 
 //*************************************************************************
@@ -1299,16 +1535,11 @@ typedef struct {
     lio_config_t *lc;
     lio_creds_t *creds;
     const char *path;
-    os_fd_t *fd;
     char *id;
-    char **mkeys;
-    void **mvals;
-    int *mv_size;
     char *skey;
     void *sval;
     int *sv_size;
     int n_keys;
-    int no_cache_attrs_if_file;
 } lio_attrs_op_t;
 
 //***********************************************************************
@@ -1328,13 +1559,6 @@ int lio_get_multiple_attrs_fd(lio_config_t *lc, lio_creds_t *creds, os_fd_t *fd,
     }
 
     return(serr);
-}
-
-//***********************************************************************
-
-gop_op_generic_t *lio_get_multiple_attrs_fd_gop(lio_config_t *lc, lio_creds_t *creds, os_fd_t *fd, char **key, void **val, int *v_size, int n_keys)
-{
-    return(os_get_multiple_attrs(lc->os, creds, fd, key, val, v_size, n_keys));
 }
 
 //***********************************************************************
@@ -1387,40 +1611,6 @@ int lio_get_multiple_attrs_lock(lio_config_t *lc, lio_creds_t *creds, const char
 }
 
 //***********************************************************************
-
-gop_op_status_t lio_get_multiple_attrs_fn(void *arg, int id)
-{
-    lio_attrs_op_t *op = (lio_attrs_op_t *)arg;
-    gop_op_status_t status;
-    int err;
-
-    err = lio_get_multiple_attrs(op->lc, op->creds, (char *)op->path, op->id, op->mkeys, op->mvals, op->mv_size, op->n_keys, op->no_cache_attrs_if_file);
-    status.error_code = err;
-    status.op_status = (err == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;
-    return(status);
-}
-
-//***********************************************************************
-
-gop_op_generic_t *lio_get_multiple_attrs_gop(lio_config_t *lc, lio_creds_t *creds, const char *path, char *id, char **key, void **val, int *v_size, int n_keys, int no_cache_attrs_if_file)
-{
-    lio_attrs_op_t *op;
-    tbx_type_malloc_clear(op, lio_attrs_op_t, 1);
-
-    op->lc = lc;
-    op->creds = creds;
-    op->path = path;
-    op->id = id;
-    op->mkeys = key;
-    op->mvals = val;
-    op->mv_size = v_size;
-    op->n_keys = n_keys;
-    op->no_cache_attrs_if_file = no_cache_attrs_if_file;
-
-    return(gop_tp_op_new(lc->tpc_unlimited, NULL, lio_get_multiple_attrs_fn, (void *)op, tbx_free, 1));
-}
-
-//***********************************************************************
 // lio_getattr_fd - Returns an attribute from the object FD
 //***********************************************************************
 
@@ -1437,16 +1627,6 @@ int lio_getattr_fd(lio_config_t *lc, lio_creds_t *creds, os_fd_t *fd, char *key,
     }
 
     return(err);
-}
-
-
-//***********************************************************************
-// lio_getattr_fd_gop - GOP version for fetching an attribute from the object FD
-//***********************************************************************
-
-gop_op_generic_t *lio_getattr_fd_gop(lio_config_t *lc, lio_creds_t *creds, os_fd_t *fd, char *key, void **val, int *v_size)
-{
-    return(os_get_attr(lc->os, creds, fd, key, val, v_size));
 }
 
 
@@ -1535,6 +1715,22 @@ int lio_multiple_setattr_op_real(lio_config_t *lc, lio_creds_t *creds, const cha
 }
 
 //***********************************************************************
+// _can_retry - Returns 1 if setting the attributes again is safe.  A failed append could still have been done, like on
+//    a timeout, so another try could add it twice.
+//***********************************************************************
+
+static int _can_retry(char **key, int n)
+{
+    int i;
+
+    for (i=0; i<n; i++) {
+        if (strncmp(key[i], "os.append.", 10) == 0) return(0);
+    }
+
+    return(1);
+}
+
+//***********************************************************************
 // lio_multiple_setattr_op - Returns an attribute
 //***********************************************************************
 
@@ -1543,49 +1739,12 @@ int lio_multiple_setattr_op(lio_config_t *lc, lio_creds_t *creds, const char *pa
     int err;
 
     err = lio_multiple_setattr_op_real(lc, creds, path, id, key, val, v_size, n);
-    if (err != OP_STATE_SUCCESS) {  //** Got an error
+    if ((err != OP_STATE_SUCCESS) && (_can_retry(key, n))) {  //** Got an error
         sleep(1);  //** Wait a bit before retrying
         err = lio_multiple_setattr_op_real(lc, creds, path, id, key, val, v_size, n);
     }
 
     return(err);
-}
-
-//***********************************************************************
-
-gop_op_status_t lio_multiple_setattr_op_fn(void *arg, int id)
-{
-    lio_attrs_op_t *op = (lio_attrs_op_t *)arg;
-    gop_op_status_t status;
-    int err;
-
-    err = lio_multiple_setattr_op(op->lc, op->creds, op->path, op->id, op->mkeys, op->mvals, op->mv_size, op->n_keys);
-    status.error_code = err;
-    status.op_status = (err == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;
-    if (err != 0) {
-        notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_multiple_setattr_op_fn - fname=%s n_keys=%d\n", op->path, op->n_keys);
-    }
-
-    return(status);
-}
-
-//***********************************************************************
-
-gop_op_generic_t *lio_multiple_setattr_gop(lio_config_t *lc, lio_creds_t *creds, const char *path, char *id, char **key, void **val, int *v_size, int n_keys)
-{
-    lio_attrs_op_t *op;
-    tbx_type_malloc_clear(op, lio_attrs_op_t, 1);
-
-    op->lc = lc;
-    op->creds = creds;
-    op->path = path;
-    op->id = id;
-    op->mkeys = key;
-    op->mvals = val;
-    op->mv_size = v_size;
-    op->n_keys = n_keys;
-
-    return(gop_tp_op_new(lc->tpc_unlimited, NULL, lio_multiple_setattr_op_fn, (void *)op, tbx_free, 1));
 }
 
 //***********************************************************************
@@ -1631,7 +1790,7 @@ int lio_setattr(lio_config_t *lc, lio_creds_t *creds, const char *path, char *id
     int err;
 
     err = lio_setattr_real(lc, creds, path, id, key, val, v_size);
-    if (err != OP_STATE_SUCCESS) {  //** Got an error
+    if ((err != OP_STATE_SUCCESS) && (_can_retry(&key, 1))) {  //** Got an error
         sleep(1);  //** Wait a bit before retrying
         err = lio_setattr_real(lc, creds, path, id, key, val, v_size);
     }
@@ -1678,44 +1837,12 @@ int lio_multiple_setattr_fd_op(lio_config_t *lc, lio_creds_t *creds, os_fd_t *fd
     int err;
 
     err = gop_sync_exec(os_set_multiple_attrs(lc->os, creds, fd, key, val, v_size, n));
-    if (err != OP_STATE_SUCCESS) {  //** Got an error
+    if ((err != OP_STATE_SUCCESS) && (_can_retry(key, n))) {  //** Got an error
         sleep(1);  //** Wait a bit before retrying
         err = gop_sync_exec(os_set_multiple_attrs(lc->os, creds, fd, key, val, v_size, n));
     }
 
     return(err);
-}
-
-//***********************************************************************
-
-gop_op_status_t lio_multiple_setattr_fd_op_fn(void *arg, int id)
-{
-    lio_attrs_op_t *op = (lio_attrs_op_t *)arg;
-    gop_op_status_t status;
-    int err;
-
-    err = lio_multiple_setattr_fd_op(op->lc, op->creds, op->fd, op->mkeys, op->mvals, op->mv_size, op->n_keys);
-    status.error_code = err;
-    status.op_status = (err == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE;
-    return(status);
-}
-
-//***********************************************************************
-
-gop_op_generic_t *lio_multiple_setattr_fd_gop(lio_config_t *lc, lio_creds_t *creds, os_fd_t *fd, char **key, void **val, int *v_size, int n_keys)
-{
-    lio_attrs_op_t *op;
-    tbx_type_malloc_clear(op, lio_attrs_op_t, 1);
-
-    op->lc = lc;
-    op->creds = creds;
-    op->fd = fd;
-    op->mkeys = key;
-    op->mvals = val;
-    op->mv_size = v_size;
-    op->n_keys = n_keys;
-
-    return(gop_tp_op_new(lc->tpc_unlimited, NULL, lio_multiple_setattr_fd_op_fn, (void *)op, tbx_free, 1));
 }
 
 //***********************************************************************
@@ -1727,50 +1854,12 @@ int lio_setattr_fd(lio_config_t *lc, lio_creds_t *creds, os_fd_t *fd, char *key,
     int err;
 
     err = gop_sync_exec(os_set_attr(lc->os, creds, fd, key, val, v_size));
-    if (err != OP_STATE_SUCCESS) {  //** Got an error
+    if ((err != OP_STATE_SUCCESS) && (_can_retry(&key, 1))) {  //** Got an error
         sleep(1);  //** Wait a bit before retrying
         err = gop_sync_exec(os_set_attr(lc->os, creds, fd, key, val, v_size));
     }
 
     return(err);
-}
-
-//***********************************************************************
-
-gop_op_status_t lio_setattr_fd_fn(void *arg, int id)
-{
-    lio_attrs_op_t *op = (lio_attrs_op_t *)arg;
-    gop_op_status_t status;
-
-    status.op_status = lio_setattr_fd(op->lc, op->creds, op->fd, op->skey, op->sval, op->n_keys); //** NOTE: n_keys = v_size
-    status.error_code = 0;
-    return(status);
-}
-
-//***********************************************************************
-
-gop_op_generic_t *lio_setattr_fd_gop(lio_config_t *lc, lio_creds_t *creds, os_fd_t *fd, char *key, void *val, int v_size)
-{
-    lio_attrs_op_t *op;
-    tbx_type_malloc_clear(op, lio_attrs_op_t, 1);
-
-    op->lc = lc;
-    op->creds = creds;
-    op->fd = fd;
-    op->skey = key;
-    op->sval = val;
-    op->n_keys = v_size;  //** Double use for the vaiable
-
-    return(gop_tp_op_new(lc->tpc_unlimited, NULL, lio_setattr_fd_fn, (void *)op, tbx_free, 1));
-}
-
-//***********************************************************************
-// lio_create_attr_iter - Creates an attribute iterator
-//***********************************************************************
-
-os_attr_iter_t *lio_create_attr_iter(lio_config_t *lc, lio_creds_t *creds, const char *path, lio_os_regex_table_t *attr, int v_max)
-{
-    return(os_create_attr_iter(lc->os, creds, (char *)path, attr, v_max));
 }
 
 //***********************************************************************
@@ -1780,15 +1869,6 @@ os_attr_iter_t *lio_create_attr_iter(lio_config_t *lc, lio_creds_t *creds, const
 int lio_next_attr(lio_config_t *lc, os_attr_iter_t *it, char **key, void **val, int *v_size)
 {
     return(os_next_attr(lc->os, it, key, val, v_size));
-}
-
-//***********************************************************************
-// lio_destroy_attr_iter - Destroy the attribute iterator
-//***********************************************************************
-
-void lio_destroy_attr_iter(lio_config_t *lc, os_attr_iter_t *it)
-{
-    os_destroy_attr_iter(lc->os, it);
 }
 
 //*************************************************************************
@@ -1890,7 +1970,7 @@ void lio_parse_stat_vals(char *fname, struct stat *stat, char **val, int *v_size
     len = 0;
     if (val[3] != NULL) sscanf(val[3], XOT, &len);
 
-    stat->st_size = (stat->st_mode & S_IFDIR) ? 1 : len;
+    stat->st_size = S_ISDIR(stat->st_mode) ? 1 : len;
     lio_store_stat_size(stat, stat->st_size);
     stat->st_blksize = 4096;
 
@@ -1909,7 +1989,8 @@ void lio_parse_stat_vals(char *fname, struct stat *stat, char **val, int *v_size
 }
 
 //***********************************************************************
-// lio_stat - Do a simple file stat
+// lio_stat - Do a simple file stat.  If stat_symlink is 1 a symlink itself is used, like lstat().  Otherwise it's what
+//    the link points to, like stat(), and a broken link is -ENOENT.  Either way readlink, if given, gets the link.
 //***********************************************************************
 
 int lio_stat(lio_config_t *lc, lio_creds_t *creds, char *fname, struct stat *stat, char **readlink, int stat_symlink, int no_cache_stat_if_file)
@@ -1918,7 +1999,7 @@ int lio_stat(lio_config_t *lc, lio_creds_t *creds, char *fname, struct stat *sta
     int v_size[_lio_stat_key_size], i, err;
     char *slink;
     char rpath[OS_PATH_MAX];
-    ex_id_t ino;
+    ex_id_t ino = 0;
     int hit, ocl_slot;
 
     log_printf(1, "fname=%s\n", fname);
@@ -1950,22 +2031,23 @@ int lio_stat(lio_config_t *lc, lio_creds_t *creds, char *fname, struct stat *sta
     slink = NULL;
     lio_parse_stat_vals(fname, stat, val, v_size, &slink, NULL);
 
-    //** Now update the fields based on the requested symlink behavior
     if (slink) {
-        if (stat_symlink == 1) {
-            stat->st_size = strlen(slink);
-        } else { //** Get the symlink target values
-            ino = 0;
-            if (lio_get_symlink_inode(lc, creds, fname, rpath, 1, &ino) == 0) {
-                stat->st_ino = ino;
-                lio_update_stat_open_file_size(lc, ino, stat, 1);
-            }
-       }
+        stat->st_size = strlen(slink);
     } else {
-       lio_update_stat_open_file_size(lc, stat->st_ino, stat, 1);
+        lio_update_stat_open_file_size(lc, stat->st_ino, stat, 1);
     }
 
     if (hit == 1) apr_thread_mutex_unlock(lc->open_close_lock[ocl_slot]);  //** Unlock if needed
+
+    //** If they want what the link points to then stat that instead.  A broken link's realpath is still a link
+    if ((slink) && (stat_symlink != 1)) {
+        err = (lio_realpath(lc, creds, fname, rpath) == 0) ? lio_stat(lc, creds, rpath, stat, NULL, 1, no_cache_stat_if_file) : -ENOENT;
+        if ((err == 0) && (S_ISLNK(stat->st_mode))) err = -ENOENT;
+        if (err != 0) {
+            tbx_free(slink);
+            return(err);
+        }
+    }
 
     if (readlink) {
         *readlink = slink;
@@ -1980,161 +2062,198 @@ int lio_stat(lio_config_t *lc, lio_creds_t *creds, char *fname, struct stat *sta
 }
 
 //***********************************************************************
-// lio_stat_iter_destroy - Destroy's the stat iter
-//***********************************************************************
-
-void lio_stat_iter_destroy(lio_stat_iter_t *dit)
-{
-    if (dit->dot.readlink) tbx_free(dit->dot.readlink);
-    if (dit->dotdot.readlink) tbx_free(dit->dotdot.readlink);
-
-    if (dit->it) lio_destroy_object_iter(dit->lc, dit->it);
-    lio_os_regex_table_destroy(dit->path_regex);
-    tbx_free(dit);
-}
-
-//***********************************************************************
-// lio_stat_iter_create - Creates a stat iterator
-//***********************************************************************
-
-lio_stat_iter_t *lio_stat_iter_create(lio_config_t *lc, lio_creds_t *creds, const char *path, int stat_symlink)
-{
-    lio_stat_iter_t *dit;
-    char prefix[OS_PATH_MAX];
-    char *dir, *file;
-    int i;
-
-    tbx_type_malloc_clear(dit, lio_stat_iter_t, 1);
-    dit->lc = lc;
-    dit->creds = creds;
-    dit->stat_symlink = stat_symlink;
-
-    for (i=0; i<_lio_stat_key_size; i++) {
-        dit->v_size[i] = -lc->max_attr;
-        dit->val[i] = NULL;
-    }
-
-    i = strlen(path);
-    if (path[i-1] == '/') {
-        dit->prefix_len = i;
-    } else {
-        dit->prefix_len = i+1;
-    }
-
-    snprintf(prefix, OS_PATH_MAX, "%s/*", path);
-    dit->path_regex = lio_os_path_glob2regex(prefix);
-
-    dit->it = lio_create_object_iter_alist(lc, lc->creds, dit->path_regex, NULL, OS_OBJECT_ANY_FLAG, 0, _lio_stat_keys, (void **)dit->val, dit->v_size, _lio_stat_key_size);
-    if (dit->it == NULL) {
-        lio_stat_iter_destroy(dit);
-        return(NULL);
-    }
-
-    //** Add "."
-    dit->dot.dentry = ".";
-    if (lio_stat(lc, creds, (char *)path, &(dit->dot.stat), &(dit->dot.readlink), stat_symlink, 0) != 0) {
-        lio_stat_iter_destroy(dit);
-        return(NULL);
-    }
-
-    //** And ".."
-    if (strcmp(path, "/") != 0) {
-        lio_os_path_split((char *)path, &dir, &file);
-        tbx_free(file);
-    } else {
-        dir = tbx_stk_strdup(path);
-    }
-
-    dit->dot.dentry = "..";
-    if (lio_stat(lc, creds, (char *)dir, &(dit->dot.stat), &(dit->dot.readlink), stat_symlink, 0) != 0) {
-        if (dir) tbx_free(dir);
-        lio_stat_iter_destroy(dit);
-        return(NULL);
-    }
-
-    return(dit);
-}
-
-//***********************************************************************
-// lio_stat_iter_next - Returns the next entries.  Returns 0 for an entry, 1 at the
-//     end, and -1 if the listing failed.  Calls after a failure return 1.
-//***********************************************************************
-
-int lio_stat_iter_next(lio_stat_iter_t *dit, struct stat *stat, char **dentry, char **readlink)
-{
-    int ftype, prefix_len;
-    char *fname, *flink;
-    _dentry_t *de;
-    char rpath[OS_PATH_MAX];
-    ex_id_t ino;
-
-    if (dit->state < 2) {
-        de = (dit->state == 0) ? &(dit->dot) : &(dit->dotdot);
-        *stat = de->stat;
-        if (dentry) {
-            if (de->dentry) *dentry = tbx_stk_strdup(de->dentry);
-        }
-        if (readlink) {
-            if (de->readlink) *readlink = tbx_stk_strdup(de->readlink);
-        }
-        dit->state++;
-        return(0);
-    }
-
-    if (dit->state == 3) goto finished;
-
-    //** Off . and .. and into regular objects
-    //** Get the next object
-    ftype = lio_next_object(dit->lc, dit->it, &fname, &prefix_len);
-    if (ftype <= 0) {
-        dit->state = 3;
-        if (ftype < 0) {  //** The listing failed.  Say so once and then act like the end
-            log_printf(1, "ERROR getting the next object! ftype=%d\n", ftype);
-            if (dentry) *dentry = NULL;
-            if (readlink) *readlink = NULL;
-            return(-1);
-        }
-        goto finished;
-    }
-
-    //** And parse it
-    lio_parse_stat_vals(fname, stat, dit->val, dit->v_size, &flink, NULL);
-    if (dentry) *dentry = tbx_stk_strdup(fname + prefix_len);
-
-    //** Now update the fields based on the requested symlink behavior
-    if (flink) {
-        if (dit->stat_symlink == 1) {
-            stat->st_size = strlen(flink);
-        } else { //** Get the symlink target values
-            ino = 0;
-            if (lio_get_symlink_inode(dit->lc, dit->creds, fname, rpath, 1, &ino) == 0) {
-                stat->st_ino = ino;
-                lio_update_stat_open_file_size(dit->lc, ino, stat, 1);
-            }
-       }
-    } else {
-        lio_update_stat_open_file_size(dit->lc, ino, stat, 1);
-    }
-
-    if (readlink) {
-        *readlink = flink;
-    } else if (flink) {
-        tbx_free(flink);
-    }
-
-    return(0);
-
-finished:  //** If we make it here we're done
-    if (dentry) *dentry = NULL;
-    if (readlink) *readlink = NULL;
-    return(1);
-}
-
-//***********************************************************************
 //***********************************************************************
 //  FSCK related routines
 //***********************************************************************
 //***********************************************************************
+
+//***********************************************************************
+// _fsck_remove - Removes the object if it's still the one that was checked, which had the inode, or NULL if it didn't
+//    have one.  Returns 0 or the problem it still has if it isn't removed.
+//***********************************************************************
+
+static int _fsck_remove(lio_config_t *lc, lio_creds_t *creds, char *path, char *inode, int ftype, int problem)
+{
+    lio_mk_mv_rm_t *op;
+
+    tbx_type_malloc_clear(op, lio_mk_mv_rm_t, 1);
+
+    op->lc = lc;
+    op->creds = creds;
+    op->src_path = tbx_stk_strdup(path);
+    op->type = ftype;
+    op->only_same = 1;
+    op->want_inode = (inode) ? tbx_stk_strdup(inode) : NULL;
+
+    return((gop_sync_exec(gop_tp_op_new(lc->tpc_unlimited, NULL, lio_remove_object_fn, (void *)op, lio_free_mk_mv_rm, 1)) == OP_STATE_SUCCESS) ? 0 : problem);
+}
+
+//***********************************************************************
+// _fsck_set - Stores a repaired attribute.  Returns 0 or the problem it still has if it can't be stored.
+//***********************************************************************
+
+static int _fsck_set(lio_config_t *lc, lio_creds_t *creds, char *path, char *key, char *val, int problem)
+{
+    return((lio_setattr(lc, creds, path, NULL, key, (void *)val, strlen(val)) == OP_STATE_SUCCESS) ? 0 : problem);
+}
+
+//***********************************************************************
+// _fsck_same - Returns 1 if it's still the object with the inode, and the attribute is still what was checked.
+//    NULL for either is missing.
+//***********************************************************************
+
+static int _fsck_same(lio_config_t *lc, lio_creds_t *creds, char *path, char *inode, char *key, char *old)
+{
+    char *keys[] = { "system.inode", key };
+    char *val[2] = { NULL, NULL };
+    int v_size[2], same;
+
+    v_size[0] = v_size[1] = -lc->max_attr;
+    same = 0;
+    if (lio_get_multiple_attrs(lc, creds, path, NULL, keys, (void **)val, v_size, 2, 0) == OP_STATE_SUCCESS) {
+        same = _same_inode(inode, val[0]);
+        if ((v_size[1] <= 0) || (val[1] == NULL)) {
+            if (old != NULL) same = 0;
+        } else if ((old == NULL) || (strcmp(old, val[1]) != 0)) {
+            same = 0;
+        }
+    }
+
+    if (val[0]) tbx_free(val[0]);
+    if (val[1]) tbx_free(val[1]);
+    return(same);
+}
+
+//***********************************************************************
+// _fsck_set_same - Stores a repaired attribute, but only if it's still the object that was checked and it still has
+//    the bad value.  Someone could have replaced or fixed it and then it's left alone.
+//    Returns 0 or the problem if it isn't stored.
+//***********************************************************************
+
+static int _fsck_set_same(lio_config_t *lc, lio_creds_t *creds, char *path, char *inode, char *key, char *old, char *val, int problem)
+{
+    int i;
+
+    for (i=0; i<2; i++) {
+        if (i > 0) sleep(1);  //** Wait a bit before retrying
+        if (!_fsck_same(lc, creds, path, inode, key, old)) {
+            log_printf(1, "It changed since it was checked so not repairing it. fname=%s key=%s\n", path, key);
+            notify_printf(lc->notify, 1, creds, "ERROR: lio_fsck - It changed since it was checked so not repairing it! fname=%s key=%s\n", path, key);
+            return(problem);
+        }
+        if (lio_setattr_real(lc, creds, path, NULL, key, (void *)val, strlen(val)) == OP_STATE_SUCCESS) return(0);
+    }
+
+    return(problem);
+}
+
+//***********************************************************************
+// _fsck_get_sizes - Gets the size stored for the file, -1 if it's missing or bad, and the size its data has.
+//    Returns 0 or the problem if the size can't be determined.
+//***********************************************************************
+
+static int _fsck_get_sizes(lio_config_t *lc, lio_creds_t *creds, char *path, ex_off_t *attr_size, ex_off_t *size)
+{
+    char *keys[] = { "system.exnode", "system.exnode.size", "system.exnode.data" };
+    char *val[3];
+    int v_size[3], i, problem;
+    ex_off_t md_size, seg_size;
+    lio_exnode_exchange_t *exp;
+    lio_exnode_t *ex;
+    lio_segment_t *seg;
+
+    for (i=0; i<3; i++) {
+        val[i] = NULL;
+        v_size[i] = -lc->max_attr;
+    }
+
+    problem = LIO_FSCK_SIZE_MISMATCH;
+    if (lio_get_multiple_attrs(lc, creds, path, NULL, keys, (void **)val, v_size, 3, 0) != OP_STATE_SUCCESS) goto finished;
+
+    *attr_size = -1;
+    if ((val[1]) && (v_size[1] > 0)) sscanf(val[1], XOT, attr_size);
+    md_size = (v_size[2] > 0) ? v_size[2] : 0;
+
+    problem = LIO_FSCK_MISSING_EXNODE;
+    exp = lio_exnode_exchange_text_parse(val[0]);
+    ex = lio_exnode_create();
+    if (lio_exnode_deserialize(ex, exp, lc->ess_nocache) == 0) {
+        seg = lio_exnode_default_get(ex);
+        if (seg) {
+            seg_size = segment_size(seg);
+            *size = (seg_size == 0) ? md_size : seg_size;
+            problem = ((seg_size > 0) && (md_size > 0)) ? LIO_FSCK_SIZE_MISMATCH : 0;  //** Can't have both kinds of data
+        }
+    }
+    lio_exnode_destroy(ex);
+    if (exp) {
+        val[0] = NULL;  //** It's freed with the exchange.  If it didn't parse we still have it
+        lio_exnode_exchange_destroy(exp);
+    }
+
+finished:
+    for (i=0; i<3; i++) if (val[i] != NULL) tbx_free(val[i]);
+    return(problem);
+}
+
+//***********************************************************************
+// _fsck_set_size - Stores the repaired size.  The file could have been written or replaced since it was checked, so
+//    afterwards see if it's still right and if not redo it.  Returns 0 or the problem it still has.
+//***********************************************************************
+
+static int _fsck_set_size(lio_config_t *lc, lio_creds_t *creds, char *path, ex_off_t size, int problem)
+{
+    char text[128];
+    ex_off_t attr_size;
+    int i, err;
+
+    for (i=0; i<FSCK_SIZE_MAX_TRIES; i++) {
+        snprintf(text, sizeof(text), XOT, size);
+        if (_fsck_set(lc, creds, path, "system.exnode.size", text, problem) != 0) return(problem);
+
+        err = _fsck_get_sizes(lc, creds, path, &attr_size, &size);
+        if (err != 0) return(err);
+        if (attr_size == size) return(0);
+    }
+
+    return(LIO_FSCK_SIZE_MISMATCH);
+}
+
+//***********************************************************************
+// _fsck_relink - A symlink's exnode, size, data and error counts are links to the target's.  This makes any that are
+//    missing again, and fetches the exnode, size and data into val and v_size like the scan does.  Returns 0 if the
+//    link has an exnode now, and LIO_FSCK_MISSING_EXNODE otherwise.
+//***********************************************************************
+
+static int _fsck_relink(lio_config_t *lc, lio_creds_t *creds, char *path, char **val, int *v_size)
+{
+    char *lkeys[] = {"system.exnode", "system.exnode.size", "system.exnode.data", "system.write_errors", "system.soft_errors", "system.hard_errors"};
+    char *spath[6];
+    char rpath[OS_PATH_MAX];
+    os_fd_t *fd;
+    int i;
+
+    //** Where it leads.  The realpath of a broken link is the link itself
+    if ((lio_realpath(lc, creds, path, rpath) != 0) || (lio_exists(lc, creds, rpath) & OS_OBJECT_SYMLINK_FLAG)) return(LIO_FSCK_MISSING_EXNODE);
+
+    if (gop_sync_exec(os_open_object(lc->os, creds, path, OS_MODE_READ_IMMEDIATE, NULL, &fd, lc->timeout)) != OP_STATE_SUCCESS) return(LIO_FSCK_MISSING_EXNODE);
+    for (i=0; i<6; i++) spath[i] = rpath;
+    gop_sync_exec(os_symlink_multiple_attrs(lc->os, creds, spath, lkeys, fd, lkeys, 6));  //** The ones it already has fail and are left alone
+    gop_sync_exec(os_close_object(lc->os, fd));
+
+    for (i=2; i<_n_fsck_keys; i++) {
+        if (val[i]) { tbx_free(val[i]); val[i] = NULL; }
+        v_size[i] = -lc->max_attr;
+    }
+    if (lio_get_multiple_attrs(lc, creds, path, NULL, _fsck_keys + 2, (void **)(val + 2), v_size + 2, _n_fsck_keys - 2, 0) != OP_STATE_SUCCESS) {
+        for (i=2; i<_n_fsck_keys; i++) {
+            if (val[i]) { tbx_free(val[i]); val[i] = NULL; }
+            v_size[i] = 0;
+        }
+    }
+
+    return((v_size[2] > 0) ? 0 : LIO_FSCK_MISSING_EXNODE);
+}
 
 //***********************************************************************
 // lio_fsck_check_file - Checks a file for errors and optionally repairs them
@@ -2143,7 +2262,9 @@ finished:  //** If we make it here we're done
 int lio_fsck_check_object(lio_config_t *lc, lio_creds_t *creds, char *path, int ftype, lio_fsck_repair_t owner_mode, char *owner, lio_fsck_repair_t exnode_mode, char **val, int *v_size)
 {
     int state, err, srepair, index, vs, ex_index;
-    char *dir, *file, ssize[128], *v;
+    char *dir, *file, *v, *inode, *old_ex;
+    char new_inode[64];
+    char rpath[OS_PATH_MAX];
     ex_id_t ino;
     ex_off_t attr_size, md_size, seg_size;
     lio_exnode_exchange_t *exp;
@@ -2154,6 +2275,8 @@ int lio_fsck_check_object(lio_config_t *lc, lio_creds_t *creds, char *path, int 
     ex_index = 2;
     state = 0;
     exnode_retry = 1;
+    inode = (v_size[1] > 0) ? val[1] : NULL;
+    old_ex = NULL;  //** What a replacement exnode is replacing
 
     srepair = exnode_mode & LIO_FSCK_SIZE_REPAIR;
     ex_mode = (srepair > 0) ? exnode_mode - LIO_FSCK_SIZE_REPAIR : exnode_mode;
@@ -2175,11 +2298,13 @@ int lio_fsck_check_object(lio_config_t *lc, lio_creds_t *creds, char *path, int 
             tbx_free(file);
             file = NULL;
             vs = -lc->max_attr;
-            lio_getattr(lc, creds, dir, NULL, "system.owner", (void **)&file, &vs);
+            if (lio_realpath(lc, creds, dir, rpath) == 0) {  //** A symlink to it has its own owner
+                lio_getattr(lc, creds, rpath, NULL, "system.owner", (void **)&file, &vs);
+            }
             log_printf(15, "fname=%s parent=%s owner=%s\n", path, dir, file);
             if (vs > 0) {
                 if (file) {
-                    lio_setattr(lc, creds, path, NULL, "system.owner", (void *)file, strlen(file));
+                    state |= _fsck_set_same(lc, creds, path, inode, "system.owner", NULL, file, LIO_FSCK_MISSING_OWNER);
                     tbx_free(file);
                 }
             } else {
@@ -2188,11 +2313,10 @@ int lio_fsck_check_object(lio_config_t *lc, lio_creds_t *creds, char *path, int 
             tbx_free(dir);
             break;
         case LIO_FSCK_DELETE:
-            gop_sync_exec(lio_remove_gop(lc, creds, path, val[ex_index], ftype));
-            return(state);
+            return(state | _fsck_remove(lc, creds, path, inode, ftype, LIO_FSCK_MISSING_OWNER));
             break;
         case LIO_FSCK_USER:
-            lio_setattr(lc, creds, path, NULL, "system.owner", (void *)owner, strlen(owner));
+            state |= _fsck_set_same(lc, creds, path, inode, "system.owner", NULL, owner, LIO_FSCK_MISSING_OWNER);
             break;
         case LIO_FSCK_SIZE_REPAIR:
             log_printf(0, "ERROR: Got size_repair on the owner repair\n");
@@ -2213,12 +2337,13 @@ int lio_fsck_check_object(lio_config_t *lc, lio_creds_t *creds, char *path, int 
         case LIO_FSCK_USER:
             ino = 0;
             generate_ex_id(&ino);
-            snprintf(ssize, sizeof(ssize),  XIDT, ino);
-            lio_setattr(lc, creds, path, NULL, "system.inode", (void *)ssize, strlen(ssize));
+            snprintf(new_inode, sizeof(new_inode),  XIDT, ino);
+            err = _fsck_set_same(lc, creds, path, NULL, "system.inode", NULL, new_inode, LIO_FSCK_MISSING_INODE);
+            if (err == 0) inode = new_inode;  //** The checks below need the one it has now
+            state |= err;
             break;
         case LIO_FSCK_DELETE:
-            gop_sync_exec(lio_remove_gop(lc, creds, path, val[ex_index], ftype));
-            return(state);
+            return(state | _fsck_remove(lc, creds, path, inode, ftype, LIO_FSCK_MISSING_INODE));
             break;
         case LIO_FSCK_SIZE_REPAIR:
             log_printf(0, "ERROR: Got size_repair on the owner + inode repair\n");
@@ -2226,7 +2351,16 @@ int lio_fsck_check_object(lio_config_t *lc, lio_creds_t *creds, char *path, int 
         }
     }
 
+    //** A symlink's exnode is the target's.  If the link to it is missing it's made again.  The link never gets one of
+    //** its own, which would also make a size repair change the target's size through its link.
+    if ((ftype & OS_OBJECT_SYMLINK_FLAG) && (v_size[ex_index] <= 0) && (ex_mode != LIO_FSCK_MANUAL) && (ex_mode != LIO_FSCK_DELETE)) {
+        err = _fsck_relink(lc, creds, path, val, v_size);
+        if (err) return(state | err);
+    }
+
     //** Check if we have an exnode
+    if ((ex_mode == LIO_FSCK_PARENT) && (v_size[ex_index] > 0)) old_ex = tbx_stk_strdup(val[ex_index]);  //** A failed parse frees it
+
 exnode_again:
     do_clone = 0;
     index = 2;
@@ -2238,6 +2372,11 @@ exnode_again:
             return(state);
             break;
         case LIO_FSCK_PARENT:
+            if (ftype & OS_OBJECT_SYMLINK_FLAG) {  //** The target's doesn't parse.  That's for checking the target
+                state |= LIO_FSCK_MISSING_EXNODE;
+                if (old_ex) tbx_free(old_ex);
+                return(state);
+            }
             lio_os_path_split(path, &dir, &file);
             tbx_free(file);
             file = NULL;
@@ -2249,13 +2388,13 @@ exnode_again:
             } else {
                 state |= LIO_FSCK_MISSING_EXNODE;
                 tbx_free(dir);
+                if (old_ex) tbx_free(old_ex);
                 return(state);
             }
             tbx_free(dir);
             break;
         case LIO_FSCK_DELETE:
-            gop_sync_exec(lio_remove_gop(lc, creds, path, val[ex_index], ftype));
-            return(state);
+            return(state | _fsck_remove(lc, creds, path, inode, ftype, LIO_FSCK_MISSING_EXNODE));
             break;
         case LIO_FSCK_SIZE_REPAIR:
             log_printf(0, "ERROR: Got size_repair on the exnode repair\n");
@@ -2276,19 +2415,24 @@ exnode_again:
     ex = lio_exnode_create();
     if (lio_exnode_deserialize(ex, exp, lc->ess_nocache) != 0) {
         log_printf(15, "ERROR parsing parent exnode path=%s\n", path);
-        state |= LIO_FSCK_MISSING_EXNODE;
         lio_exnode_destroy(ex);
-        lio_exnode_exchange_destroy(exp);
+        if (exp) {
+            lio_exnode_exchange_destroy(exp);
+        } else if (val[ex_index]) {  //** It didn't parse so we still have the text
+            tbx_free(val[ex_index]);
+        }
+        val[ex_index] = NULL;
 
-        //** See if we give it another pass
+        //** See if we give it another pass, handling it like it's missing
         if (exnode_retry == 1) {
             exnode_retry = 0;
-            val[ex_index] = NULL;
             v_size[ex_index] = 0;
             goto exnode_again;
         }
 
+        state |= LIO_FSCK_MISSING_EXNODE;
         log_printf(15, "fname=%s state=%d\n", path, state);
+        if (old_ex) tbx_free(old_ex);
         return(state);
     }
     exp->text.text = NULL;
@@ -2299,14 +2443,19 @@ exnode_again:
         if (err != OP_STATE_SUCCESS) {
             log_printf(15, "ERROR cloning parent path=%s\n", path);
             state |= LIO_FSCK_MISSING_EXNODE;
+            lio_exnode_destroy(cex);
             goto finished;
         }
 
         //** Serialize it for storage
         lio_exnode_serialize(cex, exp);
-        lio_setattr(lc, creds, path, NULL, "system.exnode", (void *)exp->text.text, strlen(exp->text.text));
+        err = _fsck_set_same(lc, creds, path, inode, "system.exnode", old_ex, exp->text.text, LIO_FSCK_MISSING_EXNODE);
         lio_exnode_destroy(ex);
         ex = cex;   //** WE use the clone for size checking
+        if (err != 0) {
+            state |= err;
+            goto finished;
+        }
     }
 
     if ((ftype & OS_OBJECT_DIR_FLAG) > 0) goto finished;  //** Nothing else to do if a directory
@@ -2323,11 +2472,8 @@ exnode_again:
     index = 3;
     v = val[index];
     vs = v_size[index];
-    if (vs <= 0) {
-        attr_size = -1;
-    } else {
-        sscanf(v, XOT, &attr_size);
-    }
+    attr_size = -1;  //** Also used if it isn't a number
+    if (vs > 0) sscanf(v, XOT, &attr_size);
 
     //** Get the size from system.exnode.data
     index = 4;
@@ -2349,6 +2495,8 @@ exnode_again:
             if (attr_size != seg_size) { //** Mismatch so store it
                 state |= LIO_FSCK_SIZE_MISMATCH;
             }
+        } else {  //** Has both kinds of data, which a repair can't fix
+            state |= LIO_FSCK_SIZE_MISMATCH;
         }
         goto finished;
     }
@@ -2356,13 +2504,11 @@ exnode_again:
     //** If we made it here we're going to try and do a repair
     if (seg_size == 0) {  //** Stored as metadata
         if (attr_size != md_size) { //** Mismatch so store it
-            sprintf(ssize, I64T, md_size);
-            lio_setattr(lc, creds, path, NULL, "system.exnode.size", (void *)ssize, strlen(ssize));
+            state |= _fsck_set_size(lc, creds, path, md_size, (attr_size < 0) ? LIO_FSCK_MISSING_EXNODE_SIZE : LIO_FSCK_SIZE_MISMATCH);
         }
     } else if (md_size == 0) {  //** Stored in the exnode
         if (attr_size != seg_size) { //** Mismatch so store it
-            sprintf(ssize, I64T, seg_size);
-            lio_setattr(lc, creds, path, NULL, "system.exnode.size", (void *)ssize, strlen(ssize));
+            state |= _fsck_set_size(lc, creds, path, seg_size, (attr_size < 0) ? LIO_FSCK_MISSING_EXNODE_SIZE : LIO_FSCK_SIZE_MISMATCH);
         }
     } else {  //** Got a size mismatvch and we don't handle those
         state |= LIO_FSCK_SIZE_MISMATCH;
@@ -2371,6 +2517,7 @@ exnode_again:
 
     //** Clean up
 finished:
+    if (old_ex) tbx_free(old_ex);
     lio_exnode_destroy(ex);
     lio_exnode_exchange_destroy(exp);
 
@@ -2416,7 +2563,15 @@ gop_op_status_t lio_fsck_gop_fn(void *arg, int id)
             val[i] = NULL;
             v_size[i] = -op->lc->max_attr;
         }
-        lio_get_multiple_attrs(op->lc, op->creds, op->path, NULL, _fsck_keys, (void **)&val, v_size, _n_fsck_keys, 0);
+        err = lio_get_multiple_attrs(op->lc, op->creds, op->path, NULL, _fsck_keys, (void **)&val, v_size, _n_fsck_keys, 0);
+        if (err != OP_STATE_SUCCESS) {  //** A missing attribute isn't a failure, so we can't tell what the object has.  Leave it alone
+            log_printf(1, "ERROR: Unable to get the attributes! fname=%s\n", op->path);
+            notify_printf(op->lc->notify, 1, op->creds, "ERROR: lio_fsck_gop_fn - Unable to get the attributes so not checking the object! fname=%s\n", op->path);
+            for (i=0; i<_n_fsck_keys; i++) if (val[i] != NULL) tbx_free(val[i]);
+            status = gop_failure_status;
+            status.error_code = LIO_FSCK_ERROR;
+            return(status);
+        }
         err = lio_fsck_check_object(op->lc, op->creds, op->path, op->ftype, op->owner_mode, op->owner, op->exnode_mode, val, v_size);
         for (i=0; i<_n_fsck_keys; i++) if (val[i] != NULL) tbx_free(val[i]);
     } else {
@@ -2590,6 +2745,9 @@ lio_fsck_iter_t *lio_create_fsck_iter(lio_config_t *lc, lio_creds_t *creds, char
     it->it = os_create_object_iter_alist(it->lc->os, creds, it->regex, NULL, OS_OBJECT_ANY_FLAG, 10000, _fsck_keys, (void **)it->val, it->v_size, _n_fsck_keys);
     if (it->it == NULL) {
         log_printf(0, "ERROR: Failed with object_iter creation %s\n", path);
+        lio_os_regex_table_destroy(it->regex);
+        tbx_free(it->path);
+        tbx_free(it);
         return(NULL);
     }
 
@@ -2610,11 +2768,17 @@ void lio_destroy_fsck_iter(lio_config_t *lc, lio_fsck_iter_t *oit)
 {
     lio_fsck_iter_t *it = (lio_fsck_iter_t *)oit;
     gop_op_generic_t *gop;
-    int slot;
+    lio_fsck_task_t *task;
+    int i;
 
+    //** The scan can be stopped early so clean up whatever is still being checked
     while ((gop = opque_waitany(it->q)) != NULL) {
-        slot = gop_get_myid(gop);
-        if (it->task[slot].fname != NULL) tbx_free(it->task[slot].fname);
+        task = &(it->task[gop_get_myid(gop)]);
+        gop_free(gop, OP_DESTROY);
+        if (task->fname != NULL) tbx_free(task->fname);
+        for (i=0; i<_n_fsck_keys; i++) {
+            if (task->val[i] != NULL) tbx_free(task->val[i]);
+        }
     }
     gop_opque_free(it->q, OP_DESTROY);
 

@@ -169,6 +169,7 @@ typedef struct {
     char *src_path;
     char *dest_path;
     char *stash_path;
+    char *inode;
     int ftype;
     char *id;
     char **key;
@@ -1355,7 +1356,7 @@ void ostc_cache_update_attrs(lio_object_service_fn_t *os, char *fname, char **ke
     ostcdb_object_t *obj, *sobj;
     ostcdb_attr_t *attr;
     char *skey;
-    int i;
+    int i, derived;
 
     tbx_stack_init(&tree);
 
@@ -1370,7 +1371,15 @@ void ostc_cache_update_attrs(lio_object_service_fn_t *os, char *fname, char **ke
     if (obj->hard_obj) obj = obj->hard_obj;
 
     for (i=0; i<n; i++) {
-        skey = (strncmp(key[i], "os.timestamp.", 13) == 0) ? key[i] + 13 : key[i];
+        derived = 1;  //** For these the server makes the new value from what's sent
+        if (strncmp(key[i], "os.timestamp.", 13) == 0) {
+            skey = key[i] + 13;
+        } else if (strncmp(key[i], "os.append.", 10) == 0) {
+            skey = key[i] + 10;
+        } else {
+            skey = key[i];
+            derived = 0;
+        }
         if (strcmp(skey, "os.realpath") == 0) {
             if (sobj->realpath) tbx_free(sobj->realpath);
             sobj->realpath = tbx_stk_strdup((char *)val[i]);
@@ -1385,8 +1394,8 @@ void ostc_cache_update_attrs(lio_object_service_fn_t *os, char *fname, char **ke
             if (attr == NULL) continue;  //** Can't follow the link
         }
 
-        //** Delete the attirbute since this is a timestamp
-        if (strncmp(key[i], "os.timestamp.", 13) == 0) {
+        //** Delete the attribute since we don't have the value
+        if (derived) {
             apr_hash_set(obj->attrs, attr->key, APR_HASH_KEY_STRING, NULL);
             free_ostcdb_attr(attr);
             ostc->n_attrs_removed++;
@@ -1705,10 +1714,14 @@ gop_op_status_t ostc_remove_object_fn(void *arg, int tid)
     ostc_priv_t *ostc = (ostc_priv_t *)op->os->priv;
     gop_op_status_t status;
 
-    status = gop_sync_exec_status(os_remove_object(ostc->os_child, op->creds, op->src_path));
+    if (op->inode) {
+        status = gop_sync_exec_status(os_remove_object_inode(ostc->os_child, op->creds, op->src_path, op->inode));
+    } else {
+        status = gop_sync_exec_status(os_remove_object(ostc->os_child, op->creds, op->src_path));
+    }
 
-    //** If it failed just return
-    if (status.op_status == OP_STATE_FAILURE) return(status);
+    //** If it failed just return, unless it's a different file now.  Then what we have for it is stale
+    if ((status.op_status == OP_STATE_FAILURE) && (status.error_code != ESTALE)) return(status);
 
     ostc_cache_remove_object(op->os, op->src_path);
 
@@ -1717,10 +1730,10 @@ gop_op_status_t ostc_remove_object_fn(void *arg, int tid)
 
 
 //***********************************************************************
-// ostc_remove_object - Generates a remove object operation
+// ostc_remove_object_inode - Same as ostc_remove_object() but the object is only removed if it has the inode
 //***********************************************************************
 
-gop_op_generic_t *ostc_remove_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *path)
+gop_op_generic_t *ostc_remove_object_inode(lio_object_service_fn_t *os, lio_creds_t *creds, char *path, char *inode)
 {
     ostc_priv_t *ostc = (ostc_priv_t *)os->priv;
     ostc_object_op_t *op;
@@ -1729,8 +1742,18 @@ gop_op_generic_t *ostc_remove_object(lio_object_service_fn_t *os, lio_creds_t *c
     op->os = os;
     op->creds = creds;
     op->src_path = path;
+    op->inode = inode;
 
     return(gop_tp_op_new(ostc->tpc, NULL, ostc_remove_object_fn, (void *)op, tbx_free, 1));
+}
+
+//***********************************************************************
+// ostc_remove_object - Generates a remove object operation
+//***********************************************************************
+
+gop_op_generic_t *ostc_remove_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *path)
+{
+    return(ostc_remove_object_inode(os, creds, path, NULL));
 }
 
 //***********************************************************************
@@ -2017,7 +2040,22 @@ gop_op_generic_t *ostc_hardlink_object(lio_object_service_fn_t *os, lio_creds_t 
 }
 
 //***********************************************************************
-// ostc_move_object_fn - Handles the actual object move
+// _ostc_cache_moved - Updates the cache for a move or replace.  If stashed is 1 what was in the dest is at the stash.
+//    Otherwise anything that was there is gone.
+//***********************************************************************
+
+static void _ostc_cache_moved(ostc_object_op_t *op, int stashed)
+{
+    if (stashed == 1) {
+        ostc_cache_move_object(op->os, op->creds, op->dest_path, op->stash_path);
+    } else if (strcmp(op->src_path, op->dest_path) != 0) {
+        ostc_cache_remove_object(op->os, op->dest_path);
+    }
+    ostc_cache_move_object(op->os, op->creds, op->src_path, op->dest_path);
+}
+
+//***********************************************************************
+// ostc_move_object_fn - Handles the actual object move.  The stash is optional
 //***********************************************************************
 
 gop_op_status_t ostc_move_object_fn(void *arg, int tid)
@@ -2027,12 +2065,16 @@ gop_op_status_t ostc_move_object_fn(void *arg, int tid)
     gop_op_status_t status;
 
 
-    status = gop_sync_exec_status(os_move_object(ostc->os_child, op->creds, op->src_path, op->dest_path));
+    if (op->stash_path) {
+        status = gop_sync_exec_status(os_move_object_stash(ostc->os_child, op->creds, op->src_path, op->dest_path, op->stash_path));
+    } else {
+        status = gop_sync_exec_status(os_move_object(ostc->os_child, op->creds, op->src_path, op->dest_path));
+    }
 
     //** If it failed just return
     if (status.op_status == OP_STATE_FAILURE) return(status);
 
-    ostc_cache_move_object(op->os, op->creds, op->src_path, op->dest_path);
+    _ostc_cache_moved(op, ((op->stash_path) && (status.error_code == 1)));
 
     return(status);
 }
@@ -2075,11 +2117,32 @@ gop_op_generic_t *ostc_move_object(lio_object_service_fn_t *os, lio_creds_t *cre
     ostc_priv_t *ostc = (ostc_priv_t *)os->priv;
     ostc_object_op_t *op;
 
-    tbx_type_malloc(op, ostc_object_op_t, 1);
+    tbx_type_malloc_clear(op, ostc_object_op_t, 1);
     op->os = os;
     op->creds = creds;
     op->src_path = src_path;
     op->dest_path = dest_path;
+
+    return(gop_tp_op_new(ostc->tpc, NULL, ostc_move_object_fn, (void *)op, tbx_free, 1));
+}
+
+//***********************************************************************
+// ostc_move_object_stash - Same as ostc_move_object() but anything in the dest is kept at the stash
+//***********************************************************************
+
+gop_op_generic_t *ostc_move_object_stash(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *stash_path)
+{
+    ostc_priv_t *ostc = (ostc_priv_t *)os->priv;
+    ostc_object_op_t *op;
+
+    if (ostc->os_child->move_object_stash == NULL) return(ostc_move_object(os, creds, src_path, dest_path));
+
+    tbx_type_malloc_clear(op, ostc_object_op_t, 1);
+    op->os = os;
+    op->creds = creds;
+    op->src_path = src_path;
+    op->dest_path = dest_path;
+    op->stash_path = stash_path;
 
     return(gop_tp_op_new(ostc->tpc, NULL, ostc_move_object_fn, (void *)op, tbx_free, 1));
 }
@@ -2099,9 +2162,7 @@ gop_op_status_t ostc_replace_object_fn(void *arg, int tid)
     //** If it failed just return
     if (status.op_status == OP_STATE_FAILURE) return(status);
 
-    //** What was in the dest is at the stash now
-    if (status.error_code == 1) ostc_cache_move_object(op->os, op->creds, op->dest_path, op->stash_path);
-    ostc_cache_move_object(op->os, op->creds, op->src_path, op->dest_path);
+    _ostc_cache_moved(op, (status.error_code == 1));
 
     return(status);
 }
@@ -3410,10 +3471,12 @@ lio_object_service_fn_t *object_service_timecache_create(lio_service_manager_t *
     os->create_object = ostc_create_object;
     os->create_object_with_attrs = ostc_create_object_with_attrs;
     os->remove_object = ostc_remove_object;
+    os->remove_object_inode = ostc_remove_object_inode;
     os->remove_regex_object = ostc_remove_regex_object;
     os->abort_remove_regex_object = ostc_abort_remove_regex_object;
     os->move_object = ostc_move_object;
     os->replace_object = ostc_replace_object;
+    os->move_object_stash = ostc_move_object_stash;
     os->symlink_object = ostc_symlink_object;
     os->hardlink_object = ostc_hardlink_object;
     os->create_object_iter = ostc_create_object_iter;

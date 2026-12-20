@@ -319,11 +319,79 @@ lio_os_regex_table_t *lio_os_regex2table(char *regex)
     table->regex_entry[0].expression = tbx_stk_strdup(regex);
     err = regcomp(&(table->regex_entry[0].compiled), table->regex_entry[0].expression, REG_NOSUB|REG_EXTENDED);
     if (err != 0) {
+        log_printf(0, "Error with fragment %s err=%d\n", regex, err);
+        table->regex_entry[0].fixed = 1;  //** Nothing was compiled so there's nothing to free
         lio_os_regex_table_destroy(table);
-        log_printf(0, "Error with fragment %s err=%d\n", table->regex_entry[0].expression, err);
         return(NULL);
     }
 
+    return(table);
+}
+
+//***********************************************************************
+// lio_os_path_regex2table - Creates a path regex table from a regular expression for the whole path.  It's split at
+//    each '/' into one entry per path level, and each level has to match the whole name, so ^ and $ are added if
+//    missing.  Levels without any regex characters are matched as is, like the fixed parts of a glob.  Returns NULL
+//    if a level isn't a valid regex.
+//***********************************************************************
+
+lio_os_regex_table_t *lio_os_path_regex2table(const char *path)
+{
+    lio_os_regex_table_t *table;
+    lio_os_regex_entry_t *re;
+    char *p2, *frag, *bstate, *f2;
+    int i, j, n, err, head, tail;
+
+    if (path == NULL) return(NULL);
+
+    //** At most one entry per level, plus the one after the last that's looked at for a trailing fixed level
+    j = 1;
+    for (i=0; path[i] != '\0'; i++) {
+        if (path[i] == '/') j++;
+    }
+    table = os_regex_table_create(j+1);
+
+    p2 = tbx_stk_strdup(path);
+    i = 0;
+    for (frag = strtok_r(p2, "/", &bstate); frag != NULL; frag = strtok_r(NULL, "/", &bstate)) {
+        re = &(table->regex_entry[i]);
+        if (strpbrk(frag, ".[]()*+?{}|^$\\") == NULL) {  //** Nothing special so it's fixed
+            if (re->expression != NULL) {  //** Add it to the fixed levels before it
+                n = strlen(re->expression);
+                re->fixed_prefix = n;
+                n = n + strlen(frag) + 2;
+                tbx_type_malloc(f2, char, n);
+                snprintf(f2, n, "%s/%s", re->expression, frag);
+                tbx_free(re->expression);
+                re->expression = f2;
+            } else {
+                re->fixed_prefix = 0;
+                re->expression = tbx_stk_strdup(frag);
+            }
+            re->fixed = 1;
+        } else {
+            if (re->fixed == 1) { i++; re = &(table->regex_entry[i]); }
+
+            n = strlen(frag);
+            head = (frag[0] == '^') ? 0 : 1;
+            tail = ((frag[n-1] == '$') && ((n < 2) || (frag[n-2] != '\\'))) ? 0 : 1;
+            tbx_type_malloc(re->expression, char, n + 3);
+            snprintf(re->expression, n+3, "%s%s%s", (head) ? "^" : "", frag, (tail) ? "$" : "");
+            err = regcomp(&(re->compiled), re->expression, REG_NOSUB|REG_EXTENDED);
+            if (err != 0) {
+                log_printf(0, "Error with fragment %s err=%d\n", re->expression, err);
+                re->fixed = 1;   //** Nothing was compiled so there's nothing to free
+                table->n = i+1;
+                lio_os_regex_table_destroy(table);
+                tbx_free(p2);
+                return(NULL);
+            }
+            i++;
+        }
+    }
+
+    table->n = (table->regex_entry[i].fixed == 1) ? i+1 : i;
+    tbx_free(p2);
     return(table);
 }
 
@@ -634,6 +702,26 @@ int os_local_filetype_stat(const char *path, struct stat *stat_link, struct stat
     }
 
     return(ftype);
+}
+
+//***********************************************************************
+// lio_os_removable_name - Returns 1 if the path ends in the name of an object and 0 if it's the root, or ends in . or ..
+//    which aren't an entry that can be removed
+//***********************************************************************
+
+int lio_os_removable_name(const char *path)
+{
+    int n, start;
+
+    n = strlen(path);
+    while ((n > 0) && (path[n-1] == '/')) n--;
+    start = n;
+    while ((start > 0) && (path[start-1] != '/')) start--;
+
+    if (n == start) return(0);
+    if ((n - start == 1) && (path[start] == '.')) return(0);
+    if ((n - start == 2) && (path[start] == '.') && (path[start+1] == '.')) return(0);
+    return(1);
 }
 
 //***********************************************************************

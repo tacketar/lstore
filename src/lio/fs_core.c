@@ -822,7 +822,9 @@ int lio_fs_access(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int
 }
 
 //*************************************************************************
-// lio_fs_stat_full - Does a stat on the file/dir.
+// lio_fs_stat_full - Does a stat on the file/dir.  If stat_symlink is 1 a symlink itself is used, like lstat().
+//    Otherwise it's what the link points to, like stat(), and a broken link is -ENOENT.  Either way symlink, if
+//    given, gets the link.
 //*************************************************************************
 
 int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, struct stat *stat, int *ftype, char **symlink, int stat_symlink, int no_cache_stat_if_file)
@@ -831,7 +833,7 @@ int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
     int v_size[fs->_inode_key_size], i, err, lflags;
     char rpath[OS_PATH_MAX];
     fs_open_file_t *fop;
-    ex_id_t inode;
+    ex_id_t inode = 0;
     int hit, ocl_slot;
 
     FS_MON_OBJ_CREATE("FS_STAT: fname=%s", fname);
@@ -900,13 +902,25 @@ int lio_fs_stat_full(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
 
     //** The whole remote fetch and merging with open files is locked to
     //** keep quickly successive stat calls to not get stale information
-    *ftype = _fs_parse_stat_vals(fs, (char *)fname, stat, val, v_size, symlink, stat_symlink, 1);
+    *ftype = _fs_parse_stat_vals(fs, (char *)fname, stat, val, v_size, symlink, 1, 1);
 
     if (hit == 1) {  //** Unlock if needed
         apr_thread_mutex_unlock(fs->lc->open_close_lock[ocl_slot]);
     }
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_STAT].finished);
+
+    //** If they want what the link points to then stat that instead.  A broken link's realpath is still a link
+    if ((*ftype & OS_OBJECT_SYMLINK_FLAG) && (stat_symlink != 1)) {
+        FS_MON_OBJ_DESTROY_MESSAGE("following the symlink");
+        err = (lio_realpath(fs->lc, fs->lc->creds, fname, rpath) == 0) ? lio_fs_stat_full(fs, ug, rpath, stat, ftype, NULL, 1, no_cache_stat_if_file) : -ENOENT;
+        if ((err == 0) && (*ftype & OS_OBJECT_SYMLINK_FLAG)) err = -ENOENT;
+        if ((err != 0) && (symlink) && (*symlink)) {
+            tbx_free(*symlink);
+            *symlink = NULL;
+        }
+        return(err);
+    }
 
     FS_MON_OBJ_DESTROY_MESSAGE("size=" XOT, stat->st_size);
 
@@ -942,12 +956,7 @@ int lio_fs_fadvise(lio_fs_t *fs, lio_fd_t *fd, off_t offset, off_t len, int advi
 
 int lio_fs_dir_is_empty(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path)
 {
-    lio_os_regex_table_t *rp;
-    os_object_iter_t *it;
-    char wpath[PATH_MAX];
-    char *fname;
-    int prefix_len, is_empty;
-    int obj_types = OS_OBJECT_FILE_FLAG | OS_OBJECT_DIR_FLAG | OS_OBJECT_SYMLINK_FLAG;
+    int err;
 
     FS_MON_OBJ_CREATE("FS_DIR_IS_EMPTY: fname=%s", path);
 
@@ -956,24 +965,14 @@ int lio_fs_dir_is_empty(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *path
         return(-1);
     }
 
-    snprintf(wpath, PATH_MAX, "%s/*", path);
-    rp = lio_os_path_glob2regex(wpath);
-    it = lio_create_object_iter(fs->lc, fs->lc->creds, rp, NULL, obj_types, NULL, 1,  NULL, 0);
-    if (it == NULL) {
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ERROR: iter create failed");
+    err = lio_dir_empty(fs->lc, fs->lc->creds, (char *)path);
+    if (err < 0) {
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ERROR: listing failed");
         return(-1);
-    };
-
-    fname = NULL;
-    is_empty = lio_next_object(fs->lc, it, &fname, &prefix_len);
-    is_empty = (is_empty == 0) ? 1 : ((is_empty < 0) ? -1 : 0);
-    if (fname) tbx_free(fname);
-
-    lio_destroy_object_iter(fs->lc, it);
-    lio_os_regex_table_destroy(rp);
+    }
 
     FS_MON_OBJ_DESTROY();
-    return(is_empty);
+    return((err == 0) ? 1 : 0);
 }
 
 //*************************************************************************
@@ -1887,11 +1886,14 @@ int _fs_pending_delete_relocate_object(lio_fs_t *fs, const char *fname)
 
 int fs_actual_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, int ftype)
 {
-    int err;
-    err = gop_sync_exec(lio_remove_gop(fs->lc, fs->lc->creds, (char *)fname, NULL, 0));
+    gop_op_status_t status;
 
-    if (err == OP_STATE_SUCCESS) {
+    status = gop_sync_exec_status(lio_remove_gop(fs->lc, fs->lc->creds, (char *)fname, NULL, 0));
+
+    if (status.op_status == OP_STATE_SUCCESS) {
         return(0);
+    } else if (status.error_code > 0) {  //** An older LServer doesn't tell us why
+        return(-status.error_code);
     } else if ((ftype & OS_OBJECT_DIR_FLAG) > 0) { //** Most likey the dirs not empty
         return(-ENOTEMPTY);
     }
@@ -1916,10 +1918,11 @@ int lio_fs_object_remove(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fna
 
     //** Make sure we can access it
     if (!fs_osaz_object_remove(fs, ug, fname)) {
-        log_printf(0, "Invalid access: path=%s\n", fname);
+        err = (lio_fs_exists(fs, fname) == 0) ? ENOENT : EACCES;  //** It also fails if it's missing
+        log_printf(0, "Invalid access: path=%s errno=%d\n", fname, err);
         TBX_STATS_INC(fs->stats.op[slot].errors);
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
-        return(-EACCES);
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("%s", strerror(err));
+        return(-err);
     }
 
     //** Check if it's open.  If so do a delayed removal
@@ -3238,7 +3241,24 @@ void fs_move_back(lio_fs_t *fs, fs_open_file_t *fop, const char *fname)
 }
 
 //*************************************************************************
-// lio_fs_rename - Renames a file
+// _fs_same_file - Returns 1 if the 2 paths are the same name, or hard links of the same file, and 0 otherwise
+//    or if it's missing
+//*************************************************************************
+
+static int _fs_same_file(lio_fs_t *fs, const char *a, const char *b)
+{
+    char rpath[OS_PATH_MAX];
+    ex_id_t ia, ib;
+
+    if (strcmp(a, b) == 0) return(lio_fs_exists(fs, a) > 0);
+    if ((lio_fs_exists(fs, b) & OS_OBJECT_HARDLINK_FLAG) == 0) return(0);
+    if (lio_get_symlink_inode(fs->lc, fs->lc->creds, a, rpath, 0, &ia) != 0) return(0);
+    if (lio_get_symlink_inode(fs->lc, fs->lc->creds, b, rpath, 0, &ib) != 0) return(0);
+    return(ia == ib);
+}
+
+//*************************************************************************
+// lio_fs_rename - Renames a file.  Like rename(), if both names are the same file nothing is done.
 //*************************************************************************
 
 int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, const char *newname)
@@ -3247,7 +3267,7 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
     tbx_stack_t *files;
     const char *path[4];
     char *moving[4], *rold, *rnew;
-    int err, relocated, ftype;
+    int err, relocated, ftype, same;
 
     log_printf(2, "oldname=%s newname=%s\n", oldname, newname);
 
@@ -3281,7 +3301,8 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
     //** If we're replacing an open file then handle it the same as removing an open file.
     //** It's moved out of the way and gets removed when it's closed
     err = relocated = 0;
-    if (dest) {
+    same = _fs_same_file(fs, rold, rnew);
+    if ((dest) && (!same)) {
         ftype = lio_fs_exists(fs, rold);
         if (ftype == 0) {
             err = -ENOENT;
@@ -3296,7 +3317,7 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
     }
 
     //** Do the move
-    if (err == 0) {
+    if ((err == 0) && (!same)) {
         err = fs_move_object(fs, rold, rnew);
         if (relocated) {
             if ((err) && (lio_fs_exists(fs, rnew) == 0)) {
@@ -4630,31 +4651,75 @@ already_have_a_lock:
 }
 
 //*************************************************************************
+// fs_link_error - Returns the error for a link that failed.  Anything that isn't an error a link can give is EIO.
+//*************************************************************************
+
+static int fs_link_error(gop_op_status_t status)
+{
+    switch (status.error_code) {
+    case EEXIST:
+    case ENOENT:
+    case ENOTDIR:
+    case EACCES:
+    case EPERM:
+    case EMLINK:
+    case ENAMETOOLONG:
+    case ENOSPC:
+        return(status.error_code);
+    }
+    return(EIO);
+}
+
+//*************************************************************************
+// fs_link_denied - Returns the error for a link that failed the access check, which also fails if something's missing.
+//    oldname is NULL for a symlink since its target doesn't matter.
+//*************************************************************************
+
+static int fs_link_denied(lio_fs_t *fs, const char *oldname, const char *newname)
+{
+    char *dir, *file;
+    int ftype;
+
+    if ((oldname) && (lio_fs_exists(fs, oldname) == 0)) return(ENOENT);
+
+    lio_os_path_split(newname, &dir, &file);
+    ftype = lio_fs_exists(fs, dir);
+    if (dir) tbx_free(dir);
+    if (file) tbx_free(file);
+
+    if (ftype == 0) return(ENOENT);
+    return(((ftype > 0) && ((ftype & OS_OBJECT_DIR_FLAG) == 0)) ? ENOTDIR : EACCES);
+}
+
+//*************************************************************************
 // lio_fs_hardlink - Creates a hardlink to an existing file
 //*************************************************************************
 
 int lio_fs_hardlink(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, const char *newname)
 {
+    gop_op_status_t status;
     int err;
 
     FS_MON_OBJ_CREATE("FS_HARDLINK: oldname=%s newname=%s", oldname, newname);
 
     //** Make sure we can access it
     if (!(fs_osaz_object_remove(fs, ug, oldname) && fs_osaz_object_create(fs, ug, newname))) {
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
+        err = fs_link_denied(fs, oldname, newname);
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("%s", strerror(err));
         TBX_STATS_INC(fs->stats.op[FS_SLOT_HARDLINK].errors);
-        return(-EACCES);
+        return(-err);
     }
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_HARDLINK].submitted);
 
     //** Now do the hard link
-    err = gop_sync_exec(lio_link_gop(fs->lc, fs->lc->creds, 0, (char *)oldname, (char *)newname, fs->id));
+    status = gop_sync_exec_status(lio_link_gop(fs->lc, fs->lc->creds, 0, (char *)oldname, (char *)newname, fs->id));
     TBX_STATS_INC(fs->stats.op[FS_SLOT_HARDLINK].finished);
-    if (err != OP_STATE_SUCCESS) {
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EIO");
+    if (status.op_status != OP_STATE_SUCCESS) {
+        err = fs_link_error(status);
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("%s", strerror(err));
         TBX_STATS_INC(fs->stats.op[FS_SLOT_HARDLINK].errors);
-        return(-EIO);
+        return(-err);
     }
 
     FS_MON_OBJ_DESTROY();
@@ -4720,31 +4785,29 @@ int lio_fs_readlink(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
 
 int lio_fs_symlink(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *link, const char *newname)
 {
+    gop_op_status_t status;
     int err;
 
     FS_MON_OBJ_CREATE("FS_SYMLINK: link=%s newname=%s", link, newname);
 
     //** Make sure we can access it
     if (!fs_osaz_object_create(fs, ug, newname)) {
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
+        err = fs_link_denied(fs, NULL, newname);
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("%s", strerror(err));
         TBX_STATS_INC(fs->stats.op[FS_SLOT_SYMLINK].errors);
-        return(-EACCES);
+        return(-err);
     }
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_SYMLINK].submitted);
 
     //** Now do the sym link
-    err = gop_sync_exec(lio_link_gop(fs->lc, fs->lc->creds, 1, (char *)link, (char *)newname, fs->id));
-    if (err != OP_STATE_SUCCESS) {
+    status = gop_sync_exec_status(lio_link_gop(fs->lc, fs->lc->creds, 1, (char *)link, (char *)newname, fs->id));
+    if (status.op_status != OP_STATE_SUCCESS) {
         TBX_STATS_INC(fs->stats.op[FS_SLOT_SYMLINK].errors);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_SYMLINK].finished);
-        if (lio_fs_exists(fs, newname) != 0) {
-            FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EEXIST");
-            return(-EEXIST);
-        }
-
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EIO");
-        return(-EIO);
+        err = fs_link_error(status);
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("%s", strerror(err));
+        return(-err);
     }
 
     //**See if the OSAZ wants to mangle the UID/GID

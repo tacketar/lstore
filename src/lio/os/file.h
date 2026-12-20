@@ -118,6 +118,7 @@ struct lio_osfile_priv_t {
     tbx_notify_t *rlog;
     gop_thread_pool_context_t *tpc;
     apr_thread_mutex_t **internal_lock;
+    apr_thread_mutex_t **names_lock;     //** Held while a file gets or loses a name, picked by its local inode
     lio_os_authz_t *osaz;
     lio_authn_t *authn;
     apr_pool_t *mpool;

@@ -488,22 +488,31 @@ gop_op_generic_t *osrc_abort_remove_regex_object(lio_object_service_fn_t *os, go
 }
 
 //***********************************************************************
-// osrc_remove_object - Makes a remove object operation
+// osrc_remove_object_inode - Makes a remove object operation.  If inode isn't NULL the object is only removed if it has it.
+//    The inode follows the path's NULL terminator, so an older server just sees the path and doesn't check it.
 //***********************************************************************
 
-gop_op_generic_t *osrc_remove_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *path)
+gop_op_generic_t *osrc_remove_object_inode(lio_object_service_fn_t *os, lio_creds_t *creds, char *path, char *inode)
 {
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
     mq_msg_t *msg;
     gop_op_generic_t *gop;
+    char *buf;
+    int n, ni;
 
-    log_printf(5, "START fname=%s\n", path);
+    log_printf(5, "START fname=%s inode=%s\n", path, inode);
+
+    n = strlen(path) + 1;
+    ni = (inode) ? strlen(inode) + 1 : 0;
+    tbx_type_malloc(buf, char, n + ni);
+    memcpy(buf, path, n);
+    if (ni > 0) memcpy(buf + n, inode, ni);
 
     //** Form the message
     msg = gop_mq_make_exec_core_msg(osrc->remote_host, 1);
     gop_mq_msg_append_mem(msg, OSR_REMOVE_OBJECT_KEY, OSR_REMOVE_OBJECT_SIZE, MQF_MSG_KEEP_DATA);
     osrc_add_creds(os, creds, msg);
-    gop_mq_msg_append_mem(msg, path, strlen(path)+1, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, buf, n + ni, MQF_MSG_AUTO_FREE);
     gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
 
     OSRC_DEBUG_MQ_PRINTF(msg, "fname=%s\n", path);
@@ -514,6 +523,15 @@ gop_op_generic_t *osrc_remove_object(lio_object_service_fn_t *os, lio_creds_t *c
     log_printf(5, "END\n");
 
     return(gop);
+}
+
+//***********************************************************************
+// osrc_remove_object - Makes a remove object operation
+//***********************************************************************
+
+gop_op_generic_t *osrc_remove_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *path)
+{
+    return(osrc_remove_object_inode(os, creds, path, NULL));
 }
 
 
@@ -1234,6 +1252,48 @@ gop_op_generic_t *osrc_replace_object(lio_object_service_fn_t *os, lio_creds_t *
     op->stash_path = stash_path;
 
     return(gop_tp_op_new(osrc->tpc, NULL, osrc_replace_object_fn, (void *)op, tbx_free, 1));
+}
+
+//***********************************************************************
+// osrc_move_object_stash - Same as osrc_move_object() but if something's at the dest it's kept at the stash and the
+//    error code is 1.  The stash follows the dest's NULL terminator, so an older server just sees the dest and replaces
+//    what's there.  That way it doesn't need the probe, which an older server takes the full timeout to fail.
+//***********************************************************************
+
+gop_op_generic_t *osrc_move_object_stash(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *stash_path)
+{
+    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
+    mq_msg_t *msg;
+    gop_op_generic_t *gop;
+    char *buf;
+    int n, ns;
+
+    //** If we already know the server can replace objects then use that
+    if ((tbx_atomic_get(osrc->replace_object) == 1) && (tbx_atomic_get(osrc->replace_probed) == 1)) {
+        return(osrc_replace_object(os, creds, src_path, dest_path, stash_path));
+    }
+
+    n = strlen(dest_path) + 1;
+    ns = strlen(stash_path) + 1;
+    tbx_type_malloc(buf, char, n + ns);
+    memcpy(buf, dest_path, n);
+    memcpy(buf + n, stash_path, ns);
+
+    //** Form the message
+    msg = gop_mq_make_exec_core_msg(osrc->remote_host, 1);
+    gop_mq_msg_append_mem(msg, OSR_MOVE_OBJECT_KEY, OSR_MOVE_OBJECT_SIZE, MQF_MSG_KEEP_DATA);
+    osrc_add_creds(os, creds, msg);
+    gop_mq_msg_append_mem(msg, src_path, strlen(src_path)+1, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, buf, n + ns, MQF_MSG_AUTO_FREE);
+    gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
+
+    OSRC_DEBUG_MQ_PRINTF(msg, "src=%s dest=%s stash=%s\n", src_path, dest_path, stash_path);
+
+    //** Make the gop
+    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_status, os, NULL, osrc->timeout);
+    tbx_monitor_obj_label(gop_mo(gop), "OS:MOVE src_path=%s dest_path=%s stash_path=%s", src_path, dest_path, stash_path);
+
+    return(gop);
 }
 
 //***********************************************************************
@@ -3113,10 +3173,12 @@ lio_object_service_fn_t *object_service_remote_client_create(lio_service_manager
     os->create_object = osrc_create_object;
     os->create_object_with_attrs = osrc_create_object_with_attrs;
     os->remove_object = osrc_remove_object;
+    os->remove_object_inode = osrc_remove_object_inode;
     os->remove_regex_object = osrc_remove_regex_object;
     os->abort_remove_regex_object = osrc_abort_remove_regex_object;
     os->move_object = osrc_move_object;
     os->replace_object = osrc_replace_object;
+    os->move_object_stash = osrc_move_object_stash;
     os->symlink_object = osrc_symlink_object;
     os->hardlink_object = osrc_hardlink_object;
     os->create_object_iter = osrc_create_object_iter;

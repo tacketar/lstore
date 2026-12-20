@@ -835,9 +835,9 @@ void osrs_remove_object_cb(void *arg, gop_mq_task_t *task)
     lio_object_service_fn_t *os = (lio_object_service_fn_t *)arg;
     lio_osrs_priv_t *osrs = (lio_osrs_priv_t *)os->priv;
     gop_mq_frame_t *fid, *fname, *fcred;
-    char *name;
+    char *name, *inode;
     lio_creds_t *creds;
-    int fsize;
+    int fsize, n;
     mq_msg_t *msg, *response;
     gop_op_generic_t *gop;
     gop_op_status_t status;
@@ -858,8 +858,12 @@ void osrs_remove_object_cb(void *arg, gop_mq_task_t *task)
     fname = mq_msg_pop(msg);  //** This has the filename
     gop_mq_get_frame(fname, (void **)&name, &fsize);
 
+    //** The inode the file has to have can follow the name
+    n = strlen(name) + 1;
+    inode = ((fsize > n+1) && (name[fsize-1] == '\0')) ? name + n : NULL;
+
     if (creds != NULL) {
-        gop = os_remove_object(osrs->os_child, creds, name);
+        gop = (inode) ? os_remove_object_inode(osrs->os_child, creds, name, inode) : os_remove_object(osrs->os_child, creds, name);
         gop_waitall(gop);
         status = gop_get_status(gop);
         gop_free(gop, OP_DESTROY);
@@ -1233,9 +1237,9 @@ void osrs_move_object_cb(void *arg, gop_mq_task_t *task)
     lio_object_service_fn_t *os = (lio_object_service_fn_t *)arg;
     lio_osrs_priv_t *osrs = (lio_osrs_priv_t *)os->priv;
     gop_mq_frame_t *fid, *fsname, *fdname, *fcred;
-    char *src_name, *dest_name;
+    char *src_name, *dest_name, *stash_name;
     lio_creds_t *creds;
-    int fsize;
+    int fsize, n;
     mq_msg_t *msg, *response;
     gop_op_generic_t *gop;
     gop_op_status_t status;
@@ -1258,8 +1262,16 @@ void osrs_move_object_cb(void *arg, gop_mq_task_t *task)
     fdname = mq_msg_pop(msg);  //** Destination file
     gop_mq_get_frame(fdname, (void **)&dest_name, &fsize);
 
+    //** Where to keep anything that's in the destination can follow the name
+    n = strlen(dest_name) + 1;
+    stash_name = ((fsize > n+1) && (dest_name[fsize-1] == '\0')) ? dest_name + n : NULL;
+
     if (creds != NULL) {
-        gop = os_move_object(osrs->os_child, creds, src_name, dest_name);
+        if ((stash_name) && (osrs->os_child->move_object_stash)) {
+            gop = os_move_object_stash(osrs->os_child, creds, src_name, dest_name, stash_name);
+        } else {
+            gop = os_move_object(osrs->os_child, creds, src_name, dest_name);
+        }
         gop_waitall(gop);
         status = gop_get_status(gop);
         gop_free(gop, OP_DESTROY);

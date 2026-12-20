@@ -1796,6 +1796,7 @@ lio_config_t *lio_create_nl(tbx_inip_file_t *ifd, char *section, char *user, cha
 
     assert_result(tbx_apr_pool_create(&(lio->mpool), NULL), APR_SUCCESS);
     apr_thread_mutex_create(&(lio->lock), APR_THREAD_MUTEX_DEFAULT, lio->mpool);
+    apr_thread_mutex_create(&(lio->hardlink_remove_lock), APR_THREAD_MUTEX_DEFAULT, lio->mpool);
 
     //** Make the open/close coordination locks
     lio->open_close_lock_size = tbx_inip_get_integer(lio->ifd, section, "open_close_lock_size", 1000);
@@ -1917,7 +1918,7 @@ int lio_parse_path_options(int *argc, char **argv, int auto_mode, lio_path_tuple
             i++;
             *tuple = lio_path_resolve(auto_mode, argv[i]);  //** Pick off the user/host
             path_options_tuple_check(tuple, argv[i]);
-            *rp = lio_os_regex2table(tuple->path);
+            *rp = lio_os_path_regex2table(tuple->path);
             i++;
         } else if (strcmp(argv[i], "-ro") == 0) {  //** Regex for object
             lio_option_values_check(*argc, argv, i, 1);

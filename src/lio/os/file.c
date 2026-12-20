@@ -322,6 +322,7 @@ typedef struct {
     char *src_path;
     char *dest_path;
     char *stash_path;    //** Only used by replace_object
+    char *inode;         //** Only used by remove_object_inode
     char **key;
     void **val;
     int *v_size;
@@ -371,6 +372,7 @@ typedef struct {
     int mode;
 } osfile_fsck_iter_t;
 
+#define OSF_IS_REAL_DIR(ftype) (((ftype) & OS_OBJECT_DIR_FLAG) && (((ftype) & OS_OBJECT_SYMLINK_FLAG) == 0))
 #define osf_obj_lock(lock)  apr_thread_mutex_lock(lock)
 #define osf_obj_unlock(lock)  apr_thread_mutex_unlock(lock)
 #define REBALANCE_LOCK(os, osf, path, didlock) \
@@ -432,6 +434,7 @@ int lowlevel_set_attr(lio_object_service_fn_t *os, char *attr_dir, char *attr, v
 char *object_attr_dir(lio_object_service_fn_t *os, const char *prefix, const char *path, int ftype);
 int osf_purge_dir(lio_object_service_fn_t *os, const char *path, int depth);
 int safe_remove(lio_object_service_fn_t *os, const char *path);
+int osf_store_attr(lio_object_service_fn_t *os, const char *fname, const void *val, int v_size, int append);
 gop_op_status_t osfile_abort_lock_user_object_fn(void *arg, int id);
 int osf_get_inode(lio_object_service_fn_t  *os, lio_creds_t *creds, const char *rpath, int ftype, char *inode, int *inode_len);
 //** Who's reading or writing through an attribute link, so osf_resolve_attr_path() can check their access to what it leads to
@@ -650,7 +653,6 @@ int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
     osf_attr_access_t acc;
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     osfile_fd_t *fd = (osfile_fd_t *)ofd;
-    FILE *afd;
     ex_id_t ino, parent, vparent, p2;
     char inode[64], pinode[64];
     int n, ftype, ilen, plen, len, at2, simple_change, got_parent, got_pino, err;
@@ -744,14 +746,10 @@ int va_inode_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, li
     }
 
     *atype |= OS_OBJECT_VIRTUAL_FLAG;
-    afd = tbx_io_fopen(fname, "w");
-    if (afd == NULL) {
-        log_printf(0, "ERROR opening attr file attr=%s val=%p v_size=%d fname=%s\n", "system.inode", inode, ilen, fname);
+    if (osf_store_attr(os, fname, inode, ilen, 0) != 0) {
         err = -1;
         goto failed;
     }
-    tbx_io_fwrite(inode, ilen, 1, afd);
-    tbx_io_fclose(afd);
 
     //** Now we have all the bits to do the update.  Without the parent the DB is left alone
     if (got_pino) {
@@ -2994,16 +2992,17 @@ int va_timestamp_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os
     if (fd->object_name == NULL) { *atype = OS_OBJECT_VIRTUAL_FLAG;  return(1); }
 
     n = (int)(long)va->priv;  //** HACKERY ** to get the attribute prefix length
-    key = &(fullkey[n+1]);
 
-    if ((int)strlen(fullkey) < n) {  //** Nothing to do so return;
+    if ((fullkey[n] != '.') || (fullkey[n+1] == '\0')) {  //** No attribute specified so nothing to do
         *atype = OS_OBJECT_VIRTUAL_FLAG;
         return(1);
     }
 
+    key = &(fullkey[n+1]);
     curr_time = apr_time_sec(apr_time_now());
     if (v_size > 0) {
-        n = snprintf(buffer, sizeof(buffer), I64T "|%s", curr_time, (char *)val);
+        n = snprintf(buffer, sizeof(buffer), I64T "|%.*s", curr_time, v_size, (char *)val);
+        if (n >= (int)sizeof(buffer)) n = sizeof(buffer) - 1;  //** A long one gets cut short
     } else {
         n = snprintf(buffer, sizeof(buffer), I64T, curr_time);
     }
@@ -3089,19 +3088,18 @@ int va_timestamp_get_link_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_
 int va_append_set_attr(lio_os_virtual_attr_t *va, lio_object_service_fn_t *os, lio_creds_t *creds, os_fd_t *ofd, char *fullkey, void *val, int v_size, int *atype)
 {
     osfile_fd_t *fd = (osfile_fd_t *)ofd;
-    char buffer[512];
     char *key;
     int n;
 
     n = (int)(long)va->priv;  //** HACKERY ** to get the attribute prefix length
-    key = &(fullkey[n+1]);
 
-    if ((int)strlen(fullkey) < n) {  //** Nothing to do so return;
+    if ((fullkey[n] != '.') || (fullkey[n+1] == '\0')) {  //** No attribute specified so nothing to do
         *atype = OS_OBJECT_VIRTUAL_FLAG;
         return(1);
     }
 
-    n = osf_set_attr(os, creds, fd, key, (void *)buffer, n, atype, 1);
+    key = &(fullkey[n+1]);
+    n = osf_set_attr(os, creds, fd, key, val, v_size, atype, 1);
     *atype |= OS_OBJECT_VIRTUAL_FLAG;
 
     return(n);
@@ -3238,6 +3236,100 @@ void osf_internal_fd_unlock(lio_object_service_fn_t *os, osfile_fd_t *fd)
     s2 = tbx_atomic_get(fd->ilock_rp);
     apr_thread_mutex_unlock(osf->internal_lock[s1]);
     if (s1 != s2) apr_thread_mutex_unlock(osf->internal_lock[s2]);
+}
+
+//***********************************************************************
+// osf_names_lock - Locks the names of a file so none can be added or removed until it's unlocked.  All the names
+//     share a local inode, and it's kept when a file is converted to a hard link, so that's what picks the lock.
+//     Returns the lock, with the file's local info in s, or NULL if it isn't there.
+//     NOTE: Get this before any object locks.
+//***********************************************************************
+
+apr_thread_mutex_t *osf_names_lock(lio_object_service_fn_t *os, const char *fname, struct stat *s)
+{
+    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
+    apr_thread_mutex_t *lock;
+    struct stat s2;
+
+    while (lstat(fname, s) == 0) {
+        lock = osf->names_lock[s->st_ino % osf->internal_lock_size];
+        apr_thread_mutex_lock(lock);
+        if ((lstat(fname, &s2) == 0) && (s2.st_ino == s->st_ino) && (s2.st_dev == s->st_dev)) {
+            *s = s2;
+            return(lock);
+        }
+        apr_thread_mutex_unlock(lock);  //** It was replaced or removed while we waited
+    }
+
+    return(NULL);
+}
+
+//***********************************************************************
+// osf_store_attr - Stores the value in the attribute's file.  It's written next to the attribute first and then
+//     renamed over it, so if it fails, like for a full disk, the attribute still has the value it had.  If append is
+//     set the value is added to the end instead.
+//     Returns 0 on success and 1 otherwise.
+//     NOTE: The caller should hold the locks for the object.
+//***********************************************************************
+
+int osf_store_attr(lio_object_service_fn_t *os, const char *fname, const void *val, int v_size, int append)
+{
+    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
+    static tbx_atomic_int_t count = 0;
+    char rpath[OS_PATH_MAX], tname[OS_PATH_MAX];
+    const char *dest, *slash;
+    struct stat s;
+    FILE *fd;
+    int err, eno, exists, in_place;
+
+    //** An attribute linked to another one is changed there, so the link has to stay
+    dest = fname;
+    in_place = append;
+    exists = (lstat(fname, &s) == 0);
+    if (exists && S_ISLNK(s.st_mode)) {
+        if (realpath(fname, rpath) != NULL) {
+            dest = rpath;
+        } else {
+            in_place = 1;  //** The target doesn't exist yet so opening the link makes it
+        }
+        exists = (stat(fname, &s) == 0);
+    }
+
+    //** No object or attribute listing shows names with the prefix, and the prefix twice can't be an object's attributes
+    tname[0] = '\0';
+    slash = strrchr(dest, '/');
+    if ((!in_place) && (slash)) {
+        if (snprintf(tname, OS_PATH_MAX, "%.*s/" FILE_ATTR_PREFIX FILE_ATTR_PREFIX "set-" AIT, (int)(slash - dest), dest, tbx_atomic_inc(count)) >= OS_PATH_MAX) tname[0] = '\0';
+    }
+
+    err = 0;
+    eno = 0;
+    fd = tbx_io_fopen((tname[0]) ? tname : dest, (append) ? "a" : "w");
+    if (fd == NULL) {
+        eno = errno;
+        err = 1;
+    } else {
+        if ((v_size > 0) && (tbx_io_fwrite(val, v_size, 1, fd) != 1)) { eno = errno; err = 1; }
+        if (tbx_io_fclose(fd) != 0) { if (!err) eno = errno; err = 1; }
+
+        if (tname[0]) {
+            if ((!err) && (tbx_io_rename(tname, dest) != 0)) { eno = errno; err = 1; }
+            if (err) remove(tname);
+        } else if ((err) && (append)) {  //** Drop the part that was added
+            if (exists) {
+                if (truncate(dest, s.st_size) != 0) log_printf(0, "ERROR: can't undo a failed append! fname=%s errno=%d\n", dest, errno);
+            } else {
+                remove(dest);
+            }
+        }
+    }
+
+    if (err) {
+        log_printf(0, "ERROR storing attribute! fname=%s v_size=%d append=%d errno=%d\n", fname, v_size, append, eno);
+        notify_printf(osf->olog, 1, NULL, "ERROR: OSF_STORE_ATTR failed fname=%s v_size=%d append=%d errno=%d\n", fname, v_size, append, eno);
+    }
+
+    return(err);
 }
 
 //***********************************************************************
@@ -4096,6 +4188,7 @@ void osfile_free_mk_mv_rm(void *arg)
     if (op->src_path != NULL) tbx_free(op->src_path);
     if (op->dest_path != NULL) tbx_free(op->dest_path);
     if (op->stash_path != NULL) tbx_free(op->stash_path);
+    if (op->inode != NULL) tbx_free(op->inode);
     if (op->id != NULL) tbx_free(op->id);
 
     tbx_free(op);
@@ -4219,6 +4312,86 @@ gop_op_generic_t *osfile_object_exec_modify(lio_object_service_fn_t *os, lio_cre
 }
 
 //***********************************************************************
+// osf_dir_remove - Removes the directory at the local path, if it's empty, and returns 0 or the errno.  If src isn't
+//     NULL it's the local path of a directory that replaces it in one step.  Things can be made in it right up to the
+//     rmdir() or rename(), which fails if there are any.  So nothing in it is touched and its attributes are just set
+//     aside until it's gone.  If it isn't then they're put back.
+//***********************************************************************
+
+static int osf_dir_remove(lio_object_service_fn_t *os, const char *path, const char *src)
+{
+    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
+    char dpath[OS_PATH_MAX], fattr[OS_PATH_MAX], aside[OS_PATH_MAX], alink[OS_PATH_MAX];
+    char *dir, *base;
+    ex_id_t id;
+    int n, eno, atype;
+
+    //** A trailing slash would put the attributes in the directory itself if they're set aside next to it
+    snprintf(dpath, sizeof(dpath), "%s", path);
+    n = strlen(dpath);
+    while ((n > 1) && (dpath[n-1] == '/')) dpath[--n] = '\0';
+
+    if (n <= SAFE_MIN_LEN) {
+        notify_printf(osf->olog, 1, NULL, "ERROR: OSF_DIR_REMOVE(%s) safe_len=%d\n", dpath, SAFE_MIN_LEN);
+        return(EINVAL);
+    }
+
+    //** Set the attributes aside.  If it's on a shard this is just the symlink to them.
+    id = 0;
+    tbx_random_get_bytes(&id, sizeof(id));
+    snprintf(fattr, sizeof(fattr), "%s/%s", dpath, FILE_ATTR_PREFIX);
+    snprintf(aside, sizeof(aside), "%s/" FILE_ATTR_PREFIX "rmdir-" XIDT, osf->hardlink_path, id);
+    eno = (rename(fattr, aside) == 0) ? 0 : errno;
+    if (eno == EXDEV) {  //** It has to be on the same file system so put it next to the directory.  Listings skip it.
+        lio_os_path_split(dpath, &dir, &base);
+        snprintf(aside, sizeof(aside), "%s/" FILE_ATTR_PREFIX "rmdir-" XIDT, dir, id);
+        tbx_free(dir);
+        tbx_free(base);
+        eno = (rename(fattr, aside) == 0) ? 0 : errno;
+    }
+    if (eno == ENOENT) {  //** It doesn't have any
+        aside[0] = '\0';
+    } else if (eno != 0) {
+        notify_printf(osf->olog, 1, NULL, "ERROR: OSF_DIR_REMOVE(%s) -- can't set the attributes aside. errno=%d aside=%s\n", dpath, eno, aside);
+        log_printf(0, "ERROR: can't set the attributes aside. path=%s errno=%d aside=%s\n", dpath, eno, aside);
+        return(eno);
+    }
+
+    if (((src) ? rename(src, dpath) : rmdir(dpath)) != 0) {
+        eno = errno;
+        if (eno == EEXIST) eno = ENOTEMPTY;  //** Either can be used for a directory with something in it
+        if ((aside[0] != '\0') && (rename(aside, fattr) != 0)) {
+            notify_printf(osf->olog, 1, NULL, "ERROR: OSF_DIR_REMOVE(%s) -- can't put the attributes back! They're in %s errno=%d\n", dpath, aside, errno);
+            log_printf(0, "ERROR: can't put the attributes back! path=%s They're in %s errno=%d\n", dpath, aside, errno);
+        }
+        notify_printf(osf->olog, 1, NULL, "ERROR: OSF_DIR_REMOVE(%s) -- can't remove it. src=%s errno=%d\n", dpath, (src) ? src : "", eno);
+        log_printf(1, "ERROR: can't remove the directory. path=%s src=%s errno=%d\n", dpath, (src) ? src : "", eno);
+        return(eno);
+    }
+
+    if (aside[0] == '\0') return(0);
+
+    //** It's gone so now the attributes can be removed.  Any errors are logged, but the directory was removed.
+    atype = lio_os_local_filetype(aside);
+    if (atype & OS_OBJECT_SYMLINK_FLAG) {  //** They're on a shard
+        n = readlink(aside, alink, sizeof(alink)-1);
+        if (n == -1) {
+            notify_printf(osf->olog, 1, NULL, "ERROR: OSF_DIR_REMOVE(%s) -- readlink error=%d aside=%s\n", dpath, errno, aside);
+            log_printf(0, "ERROR: failed to remove the shard attr dir. path=%s aside=%s\n", dpath, aside);
+        } else {
+            alink[n] = '\0';
+            osf_purge_dir(os, alink, 1);
+            safe_remove(os, alink);
+        }
+    } else {
+        osf_purge_dir(os, aside, 1);
+    }
+    safe_remove(os, aside);
+
+    return(0);
+}
+
+//***********************************************************************
 // osf_object_remove - Removes the current dir or object (non-recursive)
 //***********************************************************************
 
@@ -4289,28 +4462,7 @@ int osf_object_remove(lio_object_service_fn_t *os, char *path, int ftype)
             return(err_cnt);
         }
     } else if (ftype & OS_OBJECT_DIR_FLAG) {  //** A directory
-        log_printf(15, "dir removal\n");
-        snprintf(fattr, OS_PATH_MAX, "%s/%s", path,  FILE_ATTR_PREFIX);
-
-        //** See if we have a shard.  If so we need to remove it
-        atype = lio_os_local_filetype(fattr);
-        if (atype & OS_OBJECT_SYMLINK_FLAG) {
-            n = readlink(fattr, alink, OS_PATH_MAX-1);
-            if (n == -1) {
-                err_cnt++;
-                notify_printf(osf->olog, 1, NULL, "ERROR: REMOVE(%d, %s) -- readlink error=%d fattr=%s\n", ftype, path, errno, fattr);
-                log_printf(0, "ERROR: failed to remove shard attr dir=%s\n", fattr);
-            } else {
-                alink[n] = '\0';
-                err_cnt += osf_purge_dir(os, alink, 1);
-                err_cnt += safe_remove(os, alink);
-            }
-        } else {
-            err_cnt += osf_purge_dir(os, path, 0);  //** Removes all the files
-            err_cnt += osf_purge_dir(os, fattr, 1); //** And the attr directory
-        }
-        err_cnt += safe_remove(os, fattr);
-        err_cnt += safe_remove(os, path);
+        err_cnt = osf_dir_remove(os, path, NULL);
     }
 
     return(err_cnt);
@@ -4343,46 +4495,93 @@ int osf_get_inode(lio_object_service_fn_t  *os, lio_creds_t *creds, const char *
 }
 
 //***********************************************************************
-// osfile_remove_object - Removes an object
+// osfile_remove_object_fn - Removes an object.  On success the error code is how many names the object had, including
+//     the one removed, so 1 means it was the last one and nothing else is using the data.  A 0 is from an LServer that
+//     doesn't report it.  Removing something that isn't there is a failure.
+//     If op->inode is set the object has to have it, since the name can be something else by now.  Otherwise it's ESTALE.
 //***********************************************************************
 
 gop_op_status_t osfile_remove_object_fn(void *arg, int id)
 {
     osfile_mk_mv_rm_t *op = (osfile_mk_mv_rm_t *)arg;
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)op->os->priv;
-    int ftype, inode_len, did_lock;
+    int ftype, inode_len, did_lock, names, err;
     char fname[OS_PATH_MAX];
     char rp[OS_PATH_MAX];
     char inode[64];
     gop_op_status_t status;
-    apr_thread_mutex_t *lock;
+    apr_thread_mutex_t *lock, *nlock;
+    struct stat s, s2;
+    ex_id_t want, got;
+
+    if (lio_os_removable_name(op->src_path) == 0) {
+        notify_printf(osf->olog, 1, op->creds, "ERROR: REMOVE(%s) -- It isn't a name that can be removed\n", op->src_path);
+        _op_set_status(status, OP_STATE_FAILURE, EINVAL);
+        return(status);
+    }
 
     snprintf(fname, OS_PATH_MAX, "%s%s", osf->file_path, op->src_path);
-    ftype = lio_os_local_filetype(fname);
-    if (osaz_object_remove(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->src_path, rp, ((ftype&OS_OBJECT_SYMLINK_FLAG)?0:1) )) == 0)  return(gop_failure_status);
 
+try_again:
+    ftype = lio_os_local_filetype(fname);
+    if (osaz_object_remove(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->src_path, rp, ((ftype&OS_OBJECT_SYMLINK_FLAG)?0:1) )) == 0) {
+        _op_set_status(status, OP_STATE_FAILURE, (rp[0] == '\0') ? ENOENT : EACCES);  //** There's no realpath if the directory's missing
+        return(status);
+    }
+
+    nlock = ((ftype == 0) || OSF_IS_REAL_DIR(ftype)) ? NULL : osf_names_lock(op->os, fname, &s);
     lock = osf_retrieve_lock(op->os, rp, NULL);
     osf_obj_lock(lock);
+
+    //** It could have been linked, replaced or removed before we got the locks so see what it is now
+    ftype = lio_os_local_filetype(fname);
+    names = 1;
+    if ((ftype != 0) && (!OSF_IS_REAL_DIR(ftype))) {
+        if ((nlock == NULL) || (lstat(fname, &s2) != 0) || (s2.st_ino != s.st_ino) || (s2.st_dev != s.st_dev)) {
+            osf_obj_unlock(lock);
+            if (nlock) apr_thread_mutex_unlock(nlock);
+            goto try_again;
+        }
+        if (s2.st_nlink > 1) names = s2.st_nlink - 1;  //** A hard linked file also has an entry in the hardlink directory
+    }
+
     REBALANCE_LOCK(op->os, osf, rp, did_lock);
 
-    inode[0] = '0'; inode[1] = '\0'; inode_len = sizeof(inode);
+    memset(inode, 0, sizeof(inode)); inode[0] = '0'; inode_len = sizeof(inode) - 1;
+    if (ftype != 0) osf_get_inode(op->os, op->creds, op->src_path, ftype, inode, &inode_len);
+
+    if ((op->inode) && (ftype != 0)) {  //** See if it's still the same object.  It could even be a directory now
+        want = got = 0;
+        sscanf(op->inode, XIDT, &want);
+        sscanf(inode, XIDT, &got);
+        if (want != got) {
+            osf_obj_unlock(lock);
+            if (nlock) apr_thread_mutex_unlock(nlock);
+            REBALANCE_UNLOCK(osf, did_lock);
+            log_printf(1, "A different object has the name now fname=%s\n", op->src_path);
+            _op_set_status(status, OP_STATE_FAILURE, ESTALE);
+            return(status);
+        }
+    }
+
     if (ftype & (OS_OBJECT_FILE_FLAG|OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_FIFO_FLAG|OS_OBJECT_SOCKET_FLAG)) {  //** Regular file so rm the attributes dir and the object
         log_printf(15, "Simple file removal: fname=%s\n", op->src_path);
-        osf_get_inode(op->os, op->creds, op->src_path, ftype, inode, &inode_len);
         status = (osf_object_remove(op->os, fname, ftype) == 0) ? gop_success_status : gop_failure_status;
     } else {  //** Directory so make sure it's empty
         if (osf_is_empty(fname) != 1) {
             osf_obj_unlock(lock);
+            if (nlock) apr_thread_mutex_unlock(nlock);
             REBALANCE_UNLOCK(osf, did_lock);
             notify_printf(osf->olog, 1, op->creds, "ERROR: REMOVE(%d, %s, UNKNOWN)  Oops! Trying to remove a non-empty dir!\n", ftype, op->src_path);
-            return(gop_failure_status);
+            _op_set_status(status, OP_STATE_FAILURE, (ftype == 0) ? ENOENT : ENOTEMPTY);
+            return(status);
         }
 
         log_printf(15, "Remove an empty dir: fname=%s\n", op->src_path);
-        osf_get_inode(op->os, op->creds, op->src_path, ftype, inode, &inode_len);
 
-        //** The directory is empty so can safely remove it
-        status = (osf_object_remove(op->os, fname, ftype) == 0) ? gop_success_status : gop_failure_status;
+        //** It was empty.  If something's been made in it since then this fails and it's left alone
+        err = osf_object_remove(op->os, fname, ftype);
+        _op_set_status(status, (err == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE, err);
     }
 
     char *etext = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', ((ftype & OS_OBJECT_SYMLINK_FLAG) ? op->src_path : rp));
@@ -4395,9 +4594,30 @@ gop_op_status_t osfile_remove_object_fn(void *arg, int id)
     if (etext) tbx_free(etext);
 
     osf_obj_unlock(lock);
+    if (nlock) apr_thread_mutex_unlock(nlock);
     REBALANCE_UNLOCK(osf, did_lock);
 
+    if (status.op_status == OP_STATE_SUCCESS) status.error_code = names;
     return(status);
+}
+
+//***********************************************************************
+// osfile_remove_object_inode - Makes a remove object operation where the object is only removed if it has the inode
+//***********************************************************************
+
+gop_op_generic_t *osfile_remove_object_inode(lio_object_service_fn_t *os, lio_creds_t *creds, char *path, char *inode)
+{
+    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
+    osfile_mk_mv_rm_t *op;
+
+    tbx_type_malloc_clear(op, osfile_mk_mv_rm_t, 1);
+
+    op->os = os;
+    op->creds = creds;
+    op->src_path = tbx_stk_strdup(path);
+    op->inode = (inode) ? tbx_stk_strdup(inode) : NULL;
+
+    return(gop_tp_op_new(osf->tpc, NULL, osfile_remove_object_fn, (void *)op, osfile_free_mk_mv_rm, 1));
 }
 
 //***********************************************************************
@@ -4433,6 +4653,7 @@ gop_op_status_t osfile_remove_regex_fn(void *arg, int id)
     char rp[OS_PATH_MAX];
     gop_op_status_t status, op_status;
 
+    memset(&rm_op, 0, sizeof(rm_op));
     rm_op.os = op->os;
     rm_op.creds = op->creds;
 
@@ -5045,7 +5266,10 @@ gop_op_status_t osfile_symlink_object_fn(void *arg, int id)
     apr_thread_mutex_t *lock;
     int err, eno, did_lock;
 
-    if (osaz_object_create(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->dest_path, rpath, 0)) == 0) return(gop_failure_status);
+    if (osaz_object_create(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->dest_path, rpath, 0)) == 0) {
+        _op_set_status(status, OP_STATE_FAILURE, EACCES);
+        return(status);
+    }
 
     char *etext1 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', op->src_path);
     char *etext2 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', op->dest_path);
@@ -5089,11 +5313,12 @@ gop_op_status_t osfile_symlink_object_fn(void *arg, int id)
         notify_printf(osf->olog, 1, op->creds, "SYMLINK(%s, %s)\n", etext1, etext2);
     }
 
+    eno = 0;
     err = symlink(sfname, dfname);
     if (err != 0) {
         eno = errno;
         log_printf(15, "Failed making symlink %s -> %s  err=%d\n", sfname, dfname, eno);
-        notify_printf(osf->olog, 1, op->creds, "ERROR: SYMLINK(%s, %s) errno=%d\n", etext1, etext2, errno);
+        notify_printf(osf->olog, 1, op->creds, "ERROR: SYMLINK(%s, %s) errno=%d\n", etext1, etext2, eno);
     } else {
         notify_printf(osf->olog, 1, op->creds, "SYMLINK(%s, %s)\n", etext1, etext2);
     }
@@ -5103,7 +5328,8 @@ gop_op_status_t osfile_symlink_object_fn(void *arg, int id)
     osf_obj_unlock(lock);
     REBALANCE_UNLOCK(osf, did_lock);
 
-    return((err == 0) ? gop_success_status : gop_failure_status);
+    _op_set_status(status, (err == 0) ? OP_STATE_SUCCESS : OP_STATE_FAILURE, eno);
+    return(status);
 }
 
 
@@ -5133,7 +5359,9 @@ gop_op_generic_t *osfile_symlink_object(lio_object_service_fn_t *os, lio_creds_t
 }
 
 //***********************************************************************
-// osf_file2hardlink - Converts a normal file to a hardlink version
+// osf_file2hardlink - Converts a normal file to a hardlink version.  The file's name never goes missing, but the
+//    attributes do for a moment.
+//    NOTE: The caller should hold the lock for the file, which keeps anyone from using the attributes
 //***********************************************************************
 
 int osf_file2hardlink(lio_object_service_fn_t *os, char *src_path)
@@ -5196,21 +5424,12 @@ int osf_file2hardlink(lio_object_service_fn_t *os, char *src_path)
         goto failed_1;
     }
 
-    //** Move the source to the hardlink proxy
-    err = rename_object(os, sfname, fullname);
-    if (err != 0) {
-        log_printf(0, "rename_object(%s,%s) FAILED! err=%d\n", sfname, fullname, err);
-        notify_printf(osf->olog, 1, NULL, "ERROR: OSF_FILE2HARDLINK src_path=%s error  failed moving the src to the hardlink proxy sfname=%s fullname=%s\n", src_path, sfname, fullname);
-        goto failed_2;
-    }
-
-    //** Link the src file to the hardlink proxy
-    err = link(fullname, sfname);
-    if (err != 0) {
+    //** Link the hardlink proxy to the source
+    if (link(sfname, fullname) != 0) {
         err = errno;
-        log_printf(0, "link(%s,%s)=%d FAILED!\n", fullname, sfname, err);
+        log_printf(0, "link(%s,%s)=%d FAILED!\n", sfname, fullname, err);
         notify_printf(osf->olog, 1, NULL, "ERROR: OSF_FILE2HARDLINK src_path=%s error with link(%s, %s)=%d\n", src_path, sfname, fullname, err);
-        goto failed_3;
+        goto failed_2;
     }
 
     tbx_free(hattr);
@@ -5219,9 +5438,6 @@ int osf_file2hardlink(lio_object_service_fn_t *os, char *src_path)
     return(0);   //** Success so return
 
     //** Everything below is to undo a failed hardlink
-failed_3:
-    rename_object(os, fullname, sfname);
-
 failed_2:
     safe_remove(os, sattr);
 
@@ -5284,7 +5500,27 @@ char *resolve_hardlink(lio_object_service_fn_t *os, char *src_path, int add_pref
 }
 
 //***********************************************************************
-// osfile_hardlink_object_fn - hard links two objects
+// osf_check_new_name - Returns 0 if a new entry can be made at the local path and the errno otherwise
+//***********************************************************************
+
+static int osf_check_new_name(const char *fname)
+{
+    struct stat s;
+    char *dir, *base;
+    int err;
+
+    if (lstat(fname, &s) == 0) return(EEXIST);
+    if (errno != ENOENT) return(errno);
+
+    lio_os_path_split(fname, &dir, &base);
+    err = (stat(dir, &s) == 0) ? 0 : errno;
+    tbx_free(dir);
+    tbx_free(base);
+    return(err);
+}
+
+//***********************************************************************
+// osfile_hardlink_object_fn - hard links two objects.  If it fails the error code is the errno, if there is one.
 //***********************************************************************
 
 gop_op_status_t osfile_hardlink_object_fn(void *arg, int id)
@@ -5292,34 +5528,59 @@ gop_op_status_t osfile_hardlink_object_fn(void *arg, int id)
     osfile_mk_mv_rm_t *op = (osfile_mk_mv_rm_t *)arg;
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)op->os->priv;
     gop_op_status_t status;
-    apr_thread_mutex_t *hlock, *dlock;
+    apr_thread_mutex_t *hlock, *dlock, *nlock;
+    struct stat s;
     int hslot, dslot;
     char sfname[OS_PATH_MAX];
     char dfname[OS_PATH_MAX];
     char rp_src[OS_PATH_MAX];
     char rp_dest[OS_PATH_MAX];
     char *sapath, *dapath, *link_path;
-    int err, ftype, did_lock;
+    int err, eno, ftype, did_lock;
 
     //** The new name can be in a place where the caller can write so it takes write access to the source, like Linux's protected_hardlinks
     if ((osaz_object_access(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->src_path, rp_src, 1), OS_MODE_WRITE_IMMEDIATE) < 2) ||
-            (osaz_object_create(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->dest_path, rp_dest, 0)) == 0)) return(gop_failure_status);
+            (osaz_object_create(osf->osaz, op->creds, NULL, _osf_realpath(op->os, op->dest_path, rp_dest, 0)) == 0)) {
+        _op_set_status(status, OP_STATE_FAILURE, EACCES);
+        return(status);
+    }
 
-    //** Verify the source exists
+    //** Verify the source exists, and keep its names from changing.  Otherwise a remove could take it as having just the
+    //** one name while we add another, and then get rid of the attributes and data they share
     snprintf(sfname, OS_PATH_MAX, "%s%s", osf->file_path, op->src_path);
-    ftype = lio_os_local_filetype(sfname);
+    nlock = osf_names_lock(op->os, sfname, &s);
+    ftype = (nlock) ? lio_os_local_filetype(sfname) : 0;
     if (ftype == 0) {
+        if (nlock) apr_thread_mutex_unlock(nlock);
         log_printf(15, "ERROR source file missing sfname=%s dfname=%s\n", op->src_path, op->dest_path);
         notify_printf(osf->olog, 1, op->creds, "ERROR: OSFILE_HARDLINK_OBJECT_FN src_path=%s is missing.\n", op->src_path);
-        return(gop_failure_status);
+        _op_set_status(status, OP_STATE_FAILURE, ENOENT);
+        return(status);
+    }
+
+    //** See if it's going to work before changing the source
+    snprintf(dfname, OS_PATH_MAX, "%s%s", osf->file_path, op->dest_path);
+    eno = (OSF_IS_REAL_DIR(ftype)) ? EPERM : osf_check_new_name(dfname);
+    if (eno != 0) {
+        apr_thread_mutex_unlock(nlock);
+        log_printf(15, "ERROR can't make the link sfname=%s dfname=%s errno=%d\n", op->src_path, op->dest_path, eno);
+        notify_printf(osf->olog, 1, op->creds, "ERROR: OSFILE_HARDLINK_OBJECT_FN src=%s dest=%s errno=%d\n", op->src_path, op->dest_path, eno);
+        _op_set_status(status, OP_STATE_FAILURE, eno);
+        return(status);
     }
 
     //** Check if the source is already a hardlink
     if ((ftype & OS_OBJECT_HARDLINK_FLAG) == 0) { //** If not convert it to a hard link
+        hlock = osf_retrieve_lock(op->os, rp_src, NULL);
+        osf_obj_lock(hlock);
+        REBALANCE_LOCK(op->os, osf, rp_src, did_lock);
         err = osf_file2hardlink(op->os, op->src_path);
+        REBALANCE_UNLOCK(osf, did_lock);
+        osf_obj_unlock(hlock);
         if (err != 0) {
             log_printf(15, "ERROR converting source file to a hard link sfname=%s\n", op->src_path);
             notify_printf(osf->olog, 1, op->creds, "ERROR: OSFILE_HARDLINK_OBJECT_FN osf_file2hardlink error src=%s dest=%s\n", op->src_path, op->dest_path);
+            apr_thread_mutex_unlock(nlock);
             return(gop_failure_status);
         }
 
@@ -5331,12 +5592,9 @@ gop_op_status_t osfile_hardlink_object_fn(void *arg, int id)
     if (link_path == NULL) {
         log_printf(15, "ERROR resolving src hard link sfname=%s dfname=%s\n", op->src_path, op->dest_path);
         notify_printf(osf->olog, 1, op->creds, "ERROR: OSFILE_HARDLINK_OBJECT_FN error resolving the hardlink path src=%s dest=%s\n", op->src_path, op->dest_path);
-        tbx_free(link_path);
+        apr_thread_mutex_unlock(nlock);
         return(gop_failure_status);
     }
-
-    //** Make the dest path
-    snprintf(dfname, OS_PATH_MAX, "%s%s", osf->file_path, op->dest_path);
 
     //** Acquire the locks
     hlock = osf_retrieve_lock(op->os, link_path, &hslot);   //FIXME what should this rp be????
@@ -5354,9 +5612,10 @@ gop_op_status_t osfile_hardlink_object_fn(void *arg, int id)
 
     //** Hardlink the proxy
     if (link(link_path, dfname) != 0) {
-        notify_printf(osf->olog, 1, op->creds, "ERROR: OSFILE_HARDLINK_OBJECT_FN error with making hardlink proxy -- link(%s,%s)=%d src=%s dest=%s\n", link_path, dfname, errno, op->src_path, op->dest_path);
+        eno = errno;
+        notify_printf(osf->olog, 1, op->creds, "ERROR: OSFILE_HARDLINK_OBJECT_FN error with making hardlink proxy -- link(%s,%s)=%d src=%s dest=%s\n", link_path, dfname, eno, op->src_path, op->dest_path);
         log_printf(15, "ERROR making proxy hardlink link_path=%s sfname=%s dfname=%s\n", link_path, op->src_path, dfname);
-        status = gop_failure_status;
+        _op_set_status(status, OP_STATE_FAILURE, eno);
         goto finished;
     }
 
@@ -5387,6 +5646,7 @@ finished:
     REBALANCE_UNLOCK(osf, did_lock);
     apr_thread_mutex_unlock(hlock);
     if (hslot != dslot)  apr_thread_mutex_unlock(dlock);
+    apr_thread_mutex_unlock(nlock);
     tbx_free(link_path);
 
     return(status);
@@ -5401,11 +5661,6 @@ gop_op_generic_t *osfile_hardlink_object(lio_object_service_fn_t *os, lio_creds_
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     osfile_mk_mv_rm_t *op;
-
-    //** Make sure the files are different
-    if (strcmp(src_path, dest_path) == 0) {
-        return(gop_dummy(gop_failure_status));
-    }
 
     tbx_type_malloc_clear(op, osfile_mk_mv_rm_t, 1);
 
@@ -5433,7 +5688,6 @@ void osf_attr_fname(const char *fname, char *attr_fname)
 }
 
 #define OSF_ATTR_DIR_TYPES (OS_OBJECT_FILE_FLAG|OS_OBJECT_SYMLINK_FLAG|OS_OBJECT_FIFO_FLAG|OS_OBJECT_SOCKET_FLAG)
-#define OSF_IS_REAL_DIR(ftype) (((ftype) & OS_OBJECT_DIR_FLAG) && (((ftype) & OS_OBJECT_SYMLINK_FLAG) == 0))
 
 //***********************************************************************
 // osf_replace_entry - Puts the source namespace entry in place of the dest one and keeps what was at the
@@ -5523,13 +5777,16 @@ undo_main:
 //***********************************************************************
 // osf_move_object - Actually Moves an object.  If something is already at the dest it's kept at
 //     stash_path and *stashed is set to 1.  If stash_path is NULL the move fails with EEXIST instead.
-//     Anything but a directory is replaced in one step so the dest name never goes missing.
+//     Like rename(), a directory can only replace an empty directory, and nothing else can replace a directory.  An
+//     empty directory doesn't have anything worth keeping so it's just removed, and *stashed is 0.
+//     It's replaced in one step so the dest name never goes missing.
+//     If both paths lead to the same object nothing's done and it's a success, like rename().
 //***********************************************************************
 
 gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds, char *src_path, char *dest_path, char *stash_path, int *stashed, int id, int dolock)
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
-    int ftype, dtype, rename_errno, swapped, sub_stashed;
+    int ftype, dtype, rename_errno, swapped, dir_replaced, inode_len;
     int n_locks = 0;
     int max_locks = 1024;
     int ilock_table[max_locks];
@@ -5540,6 +5797,7 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
     char srpath[OS_PATH_MAX];
     char drpath[OS_PATH_MAX];
     char trpath[OS_PATH_MAX];
+    char inode[64];
     int err, did_lock;
     gop_op_status_t status;
 
@@ -5547,6 +5805,8 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
     rename_errno = 0;
     *stashed = 0;
     swapped = 0;
+    dir_replaced = 0;
+    inode_len = 0;
     dtype = 0;
     err = 0;
 
@@ -5577,6 +5837,21 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
 
     //** Figure out what we are trying to move now that we have the locks
     ftype = lio_os_local_filetype(sfname);
+    if (strcmp(srpath, drpath) == 0) {  //** It's the same object, maybe through a symlinked directory
+        if (dolock == 1) {
+            osf_match_open_fd_unlock(os, n_locks, ilock);
+            if (ilock != ilock_table) tbx_free(ilock);
+            REBALANCE_UNLOCK(osf, did_lock);
+        }
+        if (ftype != 0) return(gop_success_status);
+        _op_set_status(status, OP_STATE_FAILURE, ENOENT);
+        return(status);
+    }
+
+    if (ftype == 0) {  //** Nothing to move so leave the dest alone
+        err = 1; rename_errno = ENOENT;
+        goto fail;
+    }
 
     // ** check if the dest already exists. If so we keep it at the stash
     dtype = lio_os_local_filetype(dfname);
@@ -5594,13 +5869,22 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
             goto fail;
         }
 
-        if (OSF_IS_REAL_DIR(ftype) || OSF_IS_REAL_DIR(dtype)) {  //** A directory can't be swapped in one step so just move the dest out of the way
-            status = osf_move_object(os, creds, dest_path, stash_path, NULL, &sub_stashed, id, 0);
-            if (status.op_status != OP_STATE_SUCCESS) {
-                err = 1; rename_errno = status.error_code;
-                goto fail;
+        if (OSF_IS_REAL_DIR(dtype)) {
+            if (!OSF_IS_REAL_DIR(ftype)) {
+                err = 1; rename_errno = EISDIR;
+            } else if (osf_is_empty(dfname) != 1) {
+                err = 1; rename_errno = ENOTEMPTY;
+            } else {  //** If something's made in it before it's replaced then this fails and it's left alone
+                memset(inode, 0, sizeof(inode)); inode[0] = '0'; inode_len = sizeof(inode) - 1;
+                osf_get_inode(os, creds, dest_path, dtype, inode, &inode_len);
+                err = osf_dir_remove(os, dfname, sfname);
+                rename_errno = err;
+                if (err == 0) dir_replaced = 1;
             }
-            *stashed = 1;
+            goto fail;
+        } else if (OSF_IS_REAL_DIR(ftype)) {
+            err = 1; rename_errno = ENOTDIR;
+            goto fail;
         } else {
             snprintf(tfname, OS_PATH_MAX, "%s%s", osf->file_path, stash_path);
             err = osf_replace_entry(os, creds, sfname, dfname, tfname, ftype, dtype);
@@ -5641,22 +5925,18 @@ gop_op_status_t osf_move_object(lio_object_service_fn_t *os, lio_creds_t *creds,
         }
     }
 
-    if ((*stashed == 1) && (err != 0)) {  //** Move failed so put back what was in the dest
-        osf_move_object(os, creds, stash_path, dest_path, NULL, &sub_stashed, id, 0);
-        *stashed = 0;
-    }
-
 fail:
     //** Update the inode DB while we still hold the locks.  Otherwise an update on the new path, like an
     //** exec-modify, can read the old record first and then write it back over ours.
     if ((err == 0) && (osf->inode_ctx)) {
         if (swapped) osf_inode_ctx_move(os, creds, drpath, trpath, dtype);
+        if (dir_replaced) osf_inode_ctx_remove(os, creds, drpath, dtype, inode, inode_len);
         osf_inode_ctx_move(os, creds, srpath, drpath, ftype);
     }
 
     if (dolock == 1) {
         if (err == 0) {
-            if (*stashed) {  //** What was in the dest is now at the stash so its open FDs and locks go with it
+            if (*stashed || dir_replaced) {  //** What was in the dest is now at the stash, or gone, so its open FDs and locks go with it
                 _osf_update_fobj_path(os, osf->os_lock, drpath, trpath);
                 _osf_update_fobj_path(os, osf->os_lock_user, drpath, trpath);
                 _osf_update_open_fd_path(os, drpath, trpath);
@@ -5678,7 +5958,12 @@ fail:
 
     if (err == 0) {
         char *etext1, *etext2;
-        if (swapped) {  //** The directory version logs its own stash move
+        if (dir_replaced) {
+            etext1 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', drpath);
+            notify_printf(osf->olog, 1, creds, "REMOVE(%d, %s, %s)\n", dtype, etext1, inode);
+            if (etext1) tbx_free(etext1);
+        }
+        if (swapped) {
             etext1 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', drpath);
             etext2 = tbx_stk_escape_text(OS_FNAME_ESCAPE, '\\', trpath);
             notify_printf(osf->olog, 1, creds, "MOVE(%d, %s, %s)\n", dtype, etext1, etext2);
@@ -5732,7 +6017,8 @@ gop_op_status_t osfile_move_object_fn(void *arg, int id)
 }
 
 //***********************************************************************
-// osfile_replace_object_fn - Moves an object over another keeping the original at the stash
+// osfile_replace_object_fn - Moves an object over another keeping the original at the stash.  The error code is 1 if
+//     there's something at the stash and 0 otherwise.
 //***********************************************************************
 
 gop_op_status_t osfile_replace_object_fn(void *arg, int id)
@@ -5757,7 +6043,7 @@ gop_op_generic_t *osfile_replace_object(lio_object_service_fn_t *os, lio_creds_t
     osfile_mk_mv_rm_t *op;
 
     //** The stash has to be a different name than both
-    if ((strcmp(src_path, dest_path) == 0) || (strcmp(stash_path, dest_path) == 0) || (strcmp(stash_path, src_path) == 0)) {
+    if ((strcmp(stash_path, dest_path) == 0) || (strcmp(stash_path, src_path) == 0)) {
         return(gop_dummy(gop_failure_status));
     }
 
@@ -6447,7 +6733,6 @@ gop_op_generic_t *osfile_get_multiple_attrs_immediate(lio_object_service_fn_t *o
 int lowlevel_set_attr(lio_object_service_fn_t *os, char *attr_dir, char *attr, void *val, int v_size)
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
-    FILE *fd;
     char fname[OS_PATH_MAX];
 
     snprintf(fname, OS_PATH_MAX, "%s/%s", attr_dir, attr);
@@ -6456,10 +6741,7 @@ int lowlevel_set_attr(lio_object_service_fn_t *os, char *attr_dir, char *attr, v
             notify_printf(osf->olog, 1, NULL, "ERROR: LOWLEVEL_SET_ATTR Failed removing attribute attr=%s attr_dir=%s\n", attr, attr_dir);
         }
     } else {
-        fd = tbx_io_fopen(fname, "w");
-        if (fd == NULL) return(-1);
-        if (v_size > 0) tbx_io_fwrite(val, v_size, 1, fd);
-        tbx_io_fclose(fd);
+        if (osf_store_attr(os, fname, val, v_size, 0) != 0) return(-1);
     }
 
     return(0);
@@ -6474,7 +6756,6 @@ int osf_set_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
 {
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
     tbx_list_iter_t it;
-    FILE *fd;
     lio_os_virtual_attr_t *va;
     osaz_attr_filter_t filter;
     osf_attr_access_t acc;
@@ -6535,13 +6816,7 @@ int osf_set_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
         if (osaz_attr_create(osf->osaz, creds, NULL, ofd->realpath, attr) == 0) return(1);
     }
 
-    fd = tbx_io_fopen(fname, (append_val == 0) ? "w" : "a");
-    if (fd == NULL) log_printf(0, "ERROR opening attr file attr=%s val=%p v_size=%d fname=%s append=%d\n", attr, val, v_size, fname, append_val);
-    if (fd == NULL) return(-1);
-    if (v_size > 0) tbx_io_fwrite(val, v_size, 1, fd);
-    tbx_io_fclose(fd);
-
-    return(0);
+    return(osf_store_attr(os, fname, val, v_size, append_val));
 }
 
 //***********************************************************************
@@ -6563,7 +6838,7 @@ gop_op_status_t osf_set_multiple_attr_fn(void *arg, int id)
 
     err = 0;
     for (i=0; i<op->n; i++) {
-        err += osf_set_attr(op->os, op->creds, op->fd, op->key[i], op->val[i], op->v_size[i], &atype, 0);
+        if (osf_set_attr(op->os, op->creds, op->fd, op->key[i], op->val[i], op->v_size[i], &atype, 0) != 0) err++;
     }
 
     os_log_warm_if_needed(osf->olog, op->creds, op->fd->realpath, op->fd->ftype, op->n, op->key, op->v_size);
@@ -6677,7 +6952,7 @@ gop_op_status_t osf_set_multiple_attr_immediate_fn(void *arg, int id)
 
     err = 0;
     for (i=0; i<op->n; i++) {
-        err += osf_set_attr(op->os, op->creds, fd, op->key[i], op->val[i], op->v_size[i], &atype, 0);
+        if (osf_set_attr(op->os, op->creds, fd, op->key[i], op->val[i], op->v_size[i], &atype, 0) != 0) err++;
     }
 
     os_log_warm_if_needed(osf->olog, op->creds, fd->realpath, fd->ftype, op->n, op->key, op->v_size);
@@ -9122,8 +9397,10 @@ void osfile_destroy(lio_object_service_fn_t *os)
 
     for (i=0; i<osf->internal_lock_size; i++) {
         apr_thread_mutex_destroy(osf->internal_lock[i]);
+        apr_thread_mutex_destroy(osf->names_lock[i]);
     }
     tbx_free(osf->internal_lock);
+    tbx_free(osf->names_lock);
 
     if (osf->rebalance_notify_section) tbx_free(osf->rebalance_notify_section);
     if (osf->rebalance_config_fname) tbx_free(osf->rebalance_config_fname);
@@ -9363,7 +9640,9 @@ next:
     osf->hardlink_path_len = strlen(osf->hardlink_path);
 
     tbx_type_malloc_clear(osf->internal_lock, apr_thread_mutex_t *, osf->internal_lock_size);
+    tbx_type_malloc_clear(osf->names_lock, apr_thread_mutex_t *, osf->internal_lock_size);
     for (i=0; i<osf->internal_lock_size; i++) {
+        apr_thread_mutex_create(&(osf->names_lock[i]), APR_THREAD_MUTEX_DEFAULT, osf->mpool);
         apr_thread_mutex_create(&(osf->internal_lock[i]), APR_THREAD_MUTEX_DEFAULT, osf->mpool);
     }
     if (osf->shard_enable) apr_thread_mutex_create(&(osf->rebalance_lock), APR_THREAD_MUTEX_DEFAULT, osf->mpool);
@@ -9492,10 +9771,12 @@ next:
     os->create_object = osfile_create_object;
     os->create_object_with_attrs = osfile_create_object_with_attrs;
     os->remove_object = osfile_remove_object;
+    os->remove_object_inode = osfile_remove_object_inode;
     os->remove_regex_object = osfile_remove_regex_object;
     os->abort_remove_regex_object = osfile_abort_remove_regex_object;
     os->move_object = osfile_move_object;
     os->replace_object = osfile_replace_object;
+    os->move_object_stash = osfile_replace_object;
     os->symlink_object = osfile_symlink_object;
     os->hardlink_object = osfile_hardlink_object;
     os->create_object_iter = osfile_create_object_iter;
