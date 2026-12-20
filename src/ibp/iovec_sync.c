@@ -28,39 +28,47 @@
 
 
 //*************************************************************
-// ibp_sync_execute - Handles the sync iovec operations
+// ibp_sync_execute - Executes the que's tasks with at most nthreads running at
+//    a time and waits for them all to complete.  The que shouldn't have been started.
+//    When done the tasks are on the que's finished list, just like opque_waitall().
 //*************************************************************
 
 int ibp_sync_execute(gop_opque_t *q, int nthreads)
 {
-    tbx_stack_t *tasks;
+    tbx_stack_t *tasks, *done;
+    gop_callback_t *cb;
     gop_op_generic_t *gop;
+    int err;
 
     log_printf(15, "ibp_sync_execute: Start! ncommands=%d\n", tbx_stack_count(q->qd.list));
     gop_default_sort_ops(NULL, q);
 
-    q = gop_opque_new();
-    opque_start_execution(q);
+    if (nthreads < 1) nthreads = 1;
 
+    //** Take the tasks so we control when they start
     tasks = q->qd.list;
     q->qd.list = tbx_stack_new();
+    done = tbx_stack_new();
 
-    while ((  gop = (gop_op_generic_t *)tbx_stack_pop(tasks)) != NULL) {
-        gop_opque_add(q, gop);
-        if (gop_opque_tasks_left(q) >= nthreads) {
-            opque_waitany(q);
+    while ((cb = (gop_callback_t *)tbx_stack_pop(tasks)) != NULL) {  //** The task owns the callback
+        gop_start_execution((gop_op_generic_t *)cb->priv);
+
+        //** Those still in tasks are also counted as left
+        while ((gop_opque_tasks_left(q) - tbx_stack_count(tasks)) >= nthreads) {
+            gop = opque_waitany(q);
+            if (gop != NULL) tbx_stack_push(done, gop);
         }
-
-        tbx_stack_pop(tasks);
     }
 
+    err = opque_waitall(q);
 
-    if (gop_opque_tasks_failed(q) == 0) {
-        return(IBP_OK);
-    } else {
-        return(IBP_E_GENERIC);
+    //** Everything has completed so it's safe to put them back
+    while ((gop = (gop_op_generic_t *)tbx_stack_pop(done)) != NULL) {
+        tbx_stack_push(q->qd.finished, gop);
     }
 
+    tbx_stack_free(tasks, 0);
+    tbx_stack_free(done, 0);
 
+    return((err == OP_STATE_SUCCESS) ? IBP_OK : IBP_E_GENERIC);
 }
-
