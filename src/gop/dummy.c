@@ -62,7 +62,7 @@ static void *gd_thread_func(apr_thread_t *th, void *data)
     tbx_monitor_thread_create(MON_MY_THREAD, "dummy-thread-handler");
 
     apr_thread_mutex_lock(gd_lock);
-    while (gd_shutdown == 0) {
+    for (;;) {
         //** Execute everything on the stack
         while ((gop = (gop_op_generic_t *)tbx_stack_pop(gd_stack)) != NULL) {
             log_printf(15, "DUMMY gid=%d status=%d\n", gop_id(gop), gop->base.status.op_status);
@@ -70,6 +70,8 @@ static void *gd_thread_func(apr_thread_t *th, void *data)
             gop_mark_completed(gop, gop->base.status);
             apr_thread_mutex_lock(gd_lock);
         }
+
+        if (gd_shutdown != 0) break;  //** It could have been set while we were completing an op
 
         //** Wait for more work
         apr_thread_cond_wait(gd_cond, gd_lock);
@@ -92,6 +94,7 @@ void gop_dummy_init()
     assert_result(apr_thread_mutex_create(&gd_lock, APR_THREAD_MUTEX_DEFAULT, gd_pool), APR_SUCCESS);
     assert_result(apr_thread_cond_create(&gd_cond, gd_pool), APR_SUCCESS);
     gd_stack = tbx_stack_new();
+    gd_shutdown = 0;
 
     gop_dummy_pc = gop_hp_context_create(&gop_dummy_portal, "DUMMY");  //** Really just used for the submit
 
