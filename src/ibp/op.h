@@ -122,6 +122,7 @@ int ibp_op_id(ibp_op_t *op);
 //** ibp_config.c **
 int ibp_rw_submit_coalesce(tbx_stack_t *stack, tbx_stack_ele_t *ele);
 int ibp_rw_coalesce(gop_op_generic_t *gop);
+void ibp_rw_drop_coalesce(gop_op_generic_t *gop);
 
 //void set_ibp_config(ibp_config_t *cfg);
 void default_ibp_config(ibp_context_t *ic);

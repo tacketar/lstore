@@ -282,6 +282,7 @@ void init_ibp_base_op(ibp_op_t *iop, char *logstr, int timeout_sec, int workload
     cmd->recv_phase = NULL;
     cmd->on_submit = NULL;
     cmd->before_exec = NULL;
+    cmd->on_drop = NULL;
     cmd->destroy_command = NULL;
 
     cmd->coalesced_ops = NULL;
@@ -475,12 +476,14 @@ void set_ibp_rw_gop(ibp_op_t *op, int rw_type, ibp_cap_t *cap, ibp_off_t offset,
         gop->op->cmd.recv_phase = write_recv;
         gop->op->cmd.on_submit = ibp_rw_submit_coalesce;
         gop->op->cmd.before_exec = ibp_rw_coalesce;
+        gop->op->cmd.on_drop = ibp_rw_drop_coalesce;
     } else {
         gop->op->cmd.send_command = read_command;
         gop->op->cmd.send_phase = NULL;
         gop->op->cmd.recv_phase = read_recv;
         gop->op->cmd.on_submit = ibp_rw_submit_coalesce;
         gop->op->cmd.before_exec = ibp_rw_coalesce;
+        gop->op->cmd.on_drop = ibp_rw_drop_coalesce;
     }
 
     op->ncs = op->ic->ncs;  //** Copy the default network chksum

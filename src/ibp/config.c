@@ -215,6 +215,41 @@ int ibp_rw_submit_coalesce(tbx_stack_t *stack, tbx_stack_ele_t *ele)
 }
 
 //*************************************************************
+// ibp_rw_drop_coalesce - Removes the op from the ops available for
+//   coalescing.  Needed if it's failed without being executed.
+//*************************************************************
+
+void ibp_rw_drop_coalesce(gop_op_generic_t *gop)
+{
+    ibp_op_t *iop = ibp_get_iop(gop);
+    ibp_context_t *ic = iop->ic;
+    ibp_op_rw_t *cmd = &(iop->ops.rw_op);
+    rw_coalesce_t *rwc;
+    tbx_stack_ele_t *ele;
+
+    apr_thread_mutex_lock(ic->lock);
+
+    rwc = (rw_coalesce_t *)tbx_list_search(ic->coalesced_ops, cmd->cap);
+    if (rwc != NULL) {
+        tbx_stack_move_to_top(&(rwc->list_stack));
+        while ((ele = (tbx_stack_ele_t *)tbx_stack_get_current_data(&(rwc->list_stack))) != NULL) {
+            if ((gop_op_generic_t *)tbx_stack_ele_get_data(ele) == gop) {
+                tbx_stack_delete_current(&(rwc->list_stack), 0, 0);
+                break;
+            }
+            tbx_stack_move_down(&(rwc->list_stack));
+        }
+
+        if (tbx_stack_count(&(rwc->list_stack)) == 0) {  //** Nothing left so free it
+            tbx_list_remove(ic->coalesced_ops, cmd->cap, NULL);
+            tbx_pch_release(ic->coalesced_stacks, &(rwc->pch));
+        }
+    }
+
+    apr_thread_mutex_unlock(ic->lock);
+}
+
+//*************************************************************
 // ibp_rw_coalesce - Coalesces read or write op with other pending ops
 //*************************************************************
 
