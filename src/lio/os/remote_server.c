@@ -43,7 +43,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <string.h>
 #include <tbx/assert_result.h>
 #include <tbx/fmttypes.h>
 #include <tbx/iniparse.h>
@@ -237,6 +236,19 @@ void osrs_release_creds(lio_object_service_fn_t *os, lio_creds_t *creds)
 }
 
 //***********************************************************************
+// osrs_frame_string - Returns the frame's data if it holds a NULL terminated
+//    string and NULL otherwise.  len is set to the frame size.
+//***********************************************************************
+
+static char *osrs_frame_string(gop_mq_frame_t *f, int *len)
+{
+    char *s;
+
+    gop_mq_get_frame(f, (void **)&s, len);
+    return(((s) && (*len > 0) && (memchr(s, 0, *len))) ? s : NULL);
+}
+
+//***********************************************************************
 // osrs_get_creds - Retreives the creds from the message
 //
 // =====NOTE: this routine is a hack to pass around the userid and host ===
@@ -416,15 +428,15 @@ void osrs_exists_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fname = mq_msg_pop(msg);  //** This has the filename
-    gop_mq_get_frame(fname, (void **)&name, &fsize);
+    name = osrs_frame_string(fname, &fsize);
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (name)) {
         gop = os_exists(osrs->os_child, creds, name);
         gop_waitall(gop);
         status = gop_get_status(gop);
         gop_free(gop, OP_DESTROY);
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
     osrs_release_creds(os, creds);
@@ -473,12 +485,12 @@ void osrs_realpath_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fname = mq_msg_pop(msg);  //** This has the filename
-    gop_mq_get_frame(fname, (void **)&name, &fsize);
+    name = osrs_frame_string(fname, &fsize);
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (name)) {
         status = gop_sync_exec_status(os_realpath(osrs->os_child, creds, name, realpath));
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
     osrs_release_creds(os, creds);
@@ -581,17 +593,17 @@ void osrs_object_exec_modify_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fname = mq_msg_pop(msg);  //** This has the filename
-    gop_mq_get_frame(fname, (void **)&name, &fsize);
+    name = osrs_frame_string(fname, &fsize);
 
     f = mq_msg_pop(msg);  //** This has the Object type
     gop_mq_get_frame(f, (void **)&data, &nbytes);
     tbx_zigzag_decode((unsigned char *)data, nbytes, &exec_mode);
     gop_mq_frame_destroy(f);
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (name)) {
         status = gop_sync_exec_status(os_object_exec_modify(osrs->os_child, creds, name, exec_mode));
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
     osrs_release_creds(os, creds);
@@ -641,7 +653,7 @@ void osrs_create_object_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fname = mq_msg_pop(msg);  //** This has the filename
-    gop_mq_get_frame(fname, (void **)&name, &fsize);
+    name = osrs_frame_string(fname, &fsize);
 
     f = mq_msg_pop(msg);  //** This has the Object type
     gop_mq_get_frame(f, (void **)&data, &nbytes);
@@ -651,7 +663,7 @@ void osrs_create_object_cb(void *arg, gop_mq_task_t *task)
     f = mq_msg_pop(msg);  //** This has the ID used for the create attribute
     gop_mq_get_frame(f, (void **)&data, &nbytes);
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (name)) {
         data = gop_mq_frame_strdup(f);
         gop = os_create_object(osrs->os_child, creds, name, ftype, data);
         gop_waitall(gop);
@@ -659,7 +671,7 @@ void osrs_create_object_cb(void *arg, gop_mq_task_t *task)
         status = gop_get_status(gop);
         gop_free(gop, OP_DESTROY);
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
     osrs_release_creds(os, creds);
@@ -716,7 +728,7 @@ void osrs_create_object_with_attrs_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fname = mq_msg_pop(msg);  //** This has the filename
-    gop_mq_get_frame(fname, (void **)&name, &fsize);
+    name = osrs_frame_string(fname, &fsize);
 
     f = mq_msg_pop(msg);  //** This has the Object type
     gop_mq_get_frame(f, (void **)&data, &nbytes);
@@ -724,7 +736,7 @@ void osrs_create_object_with_attrs_cb(void *arg, gop_mq_task_t *task)
     gop_mq_frame_destroy(f);
 
     f = mq_msg_pop(msg);  //** This has the ID used for the create attribute
-    gop_mq_get_frame(f, (void **)&id, &nbytes);
+    id = osrs_frame_string(f, &nbytes);
 
     //** Parse the attr list
     fdata = mq_msg_pop(msg);  //** attr list to set
@@ -788,11 +800,11 @@ void osrs_create_object_with_attrs_cb(void *arg, gop_mq_task_t *task)
         log_printf(5, "i=%d v_size=%d bpos=%d\n", i, v_size[i], bpos);
     }
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (name) && (id)) {
         status = gop_sync_exec_status(os_create_object_with_attrs(osrs->os_child, creds, name, ftype, id, key, (void **)val, v_size, n_keys));
 //        if (id != NULL) tbx_free(id);
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
 fail:
@@ -856,19 +868,19 @@ void osrs_remove_object_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fname = mq_msg_pop(msg);  //** This has the filename
-    gop_mq_get_frame(fname, (void **)&name, &fsize);
+    name = osrs_frame_string(fname, &fsize);
 
     //** The inode the file has to have can follow the name
-    n = strlen(name) + 1;
-    inode = ((fsize > n+1) && (name[fsize-1] == '\0')) ? name + n : NULL;
+    n = (name) ? strlen(name) + 1 : 0;
+    inode = ((name) && (fsize > n+1) && (name[fsize-1] == '\0')) ? name + n : NULL;
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (name)) {
         gop = (inode) ? os_remove_object_inode(osrs->os_child, creds, name, inode) : os_remove_object(osrs->os_child, creds, name);
         gop_waitall(gop);
         status = gop_get_status(gop);
         gop_free(gop, OP_DESTROY);
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
     osrs_release_creds(os, creds);
@@ -1131,14 +1143,14 @@ void osrs_symlink_object_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fsname = mq_msg_pop(msg);  //** Source file
-    gop_mq_get_frame(fsname, (void **)&src_name, &fsize);
+    src_name = osrs_frame_string(fsname, &fsize);
 
     fdname = mq_msg_pop(msg);  //** Destination file
-    gop_mq_get_frame(fdname, (void **)&dest_name, &fsize);
+    dest_name = osrs_frame_string(fdname, &fsize);
 
     fuserid = mq_msg_pop(msg);  //** User ID
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (src_name) && (dest_name)) {
         userid = gop_mq_frame_strdup(fuserid);
         gop = os_symlink_object(osrs->os_child, creds, src_name, dest_name, userid);
         gop_waitall(gop);
@@ -1146,7 +1158,7 @@ void osrs_symlink_object_cb(void *arg, gop_mq_task_t *task)
         gop_free(gop, OP_DESTROY);
         if (userid != NULL) tbx_free(userid);
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
     osrs_release_creds(os, creds);
@@ -1194,14 +1206,14 @@ void osrs_hardlink_object_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fsname = mq_msg_pop(msg);  //** Source file
-    gop_mq_get_frame(fsname, (void **)&src_name, &fsize);
+    src_name = osrs_frame_string(fsname, &fsize);
 
     fdname = mq_msg_pop(msg);  //** Destination file
-    gop_mq_get_frame(fdname, (void **)&dest_name, &fsize);
+    dest_name = osrs_frame_string(fdname, &fsize);
 
     fuserid = mq_msg_pop(msg);  //** User ID
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (src_name) && (dest_name)) {
         userid = gop_mq_frame_strdup(fuserid);
         gop = os_hardlink_object(osrs->os_child, creds, src_name, dest_name, userid);
         gop_waitall(gop);
@@ -1209,7 +1221,7 @@ void osrs_hardlink_object_cb(void *arg, gop_mq_task_t *task)
         gop_free(gop, OP_DESTROY);
         if (userid != NULL) tbx_free(userid);
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
     osrs_release_creds(os, creds);
@@ -1257,16 +1269,16 @@ void osrs_move_object_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fsname = mq_msg_pop(msg);  //** Source file
-    gop_mq_get_frame(fsname, (void **)&src_name, &fsize);
+    src_name = osrs_frame_string(fsname, &fsize);
 
     fdname = mq_msg_pop(msg);  //** Destination file
-    gop_mq_get_frame(fdname, (void **)&dest_name, &fsize);
+    dest_name = osrs_frame_string(fdname, &fsize);
 
     //** Where to keep anything that's in the destination can follow the name
-    n = strlen(dest_name) + 1;
-    stash_name = ((fsize > n+1) && (dest_name[fsize-1] == '\0')) ? dest_name + n : NULL;
+    n = (dest_name) ? strlen(dest_name) + 1 : 0;
+    stash_name = ((dest_name) && (fsize > n+1) && (dest_name[fsize-1] == '\0')) ? dest_name + n : NULL;
 
-    if (creds != NULL) {
+    if ((creds != NULL) && (src_name) && (dest_name)) {
         if ((stash_name) && (osrs->os_child->move_object_stash)) {
             gop = os_move_object_stash(osrs->os_child, creds, src_name, dest_name, stash_name);
         } else {
@@ -1276,7 +1288,7 @@ void osrs_move_object_cb(void *arg, gop_mq_task_t *task)
         status = gop_get_status(gop);
         gop_free(gop, OP_DESTROY);
     } else {
-        status = bad_creds_status;
+        status = (creds) ? gop_failure_status : bad_creds_status;  //** Bad name if we have creds
     }
 
     osrs_release_creds(os, creds);
@@ -1324,13 +1336,13 @@ void osrs_replace_object_cb(void *arg, gop_mq_task_t *task)
     creds = osrs_get_creds(os, fcred);
 
     fsname = mq_msg_pop(msg);  //** Source file
-    gop_mq_get_frame(fsname, (void **)&src_name, &fsize);
+    src_name = osrs_frame_string(fsname, &fsize);
 
     fdname = mq_msg_pop(msg);  //** Destination file
-    gop_mq_get_frame(fdname, (void **)&dest_name, &fsize);
+    dest_name = osrs_frame_string(fdname, &fsize);
 
     ftname = mq_msg_pop(msg);  //** Where to keep what's in the destination
-    gop_mq_get_frame(ftname, (void **)&stash_name, &fsize);
+    stash_name = osrs_frame_string(ftname, &fsize);
 
     if (creds == NULL) {
         status = bad_creds_status;
@@ -1338,6 +1350,8 @@ void osrs_replace_object_cb(void *arg, gop_mq_task_t *task)
         _op_set_status(status, OP_STATE_FAILURE, EOPNOTSUPP);
     } else if ((src_name == NULL) || (src_name[0] == 0)) {  //** It's the client's probe to see if we support it
         status = gop_success_status;
+    } else if ((dest_name == NULL) || (stash_name == NULL)) {
+        status = gop_failure_status;
     } else {
         gop = os_replace_object(osrs->os_child, creds, src_name, dest_name, stash_name);
         gop_waitall(gop);
@@ -1398,7 +1412,7 @@ void osrs_open_object_cb(void *arg, gop_mq_task_t *task)
     fuid = mq_msg_pop(msg);  //** User ID for storing in lock attribute
 
     fsname = mq_msg_pop(msg);  //** Source file
-    gop_mq_get_frame(fsname, (void **)&src_name, &fsize);
+    src_name = osrs_frame_string(fsname, &fsize);
 
     fmode = mq_msg_pop(msg);  //** Mode and max wait
     gop_mq_get_frame(fmode, (void **)&data, &fsize);
@@ -1411,8 +1425,8 @@ void osrs_open_object_cb(void *arg, gop_mq_task_t *task)
 
     fhb = mq_msg_pop(msg);  //** Heartbeat frame on success
     fhandle = mq_msg_pop(msg);  //** Handle for aborts
-    if (err != 0) {
-        log_printf(1, "ERROR: Bad mode or max_wait! fname=%s\n", src_name);
+    if ((err != 0) || (src_name == NULL)) {
+        log_printf(1, "ERROR: Bad name, mode or max_wait! fname=%s\n", (src_name) ? src_name : "NULL");
         status = gop_failure_status;
     } else if (creds != NULL) {
         gop_mq_get_frame(fhandle, (void **)&(ah.handle), &n);
