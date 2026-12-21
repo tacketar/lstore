@@ -173,6 +173,9 @@ typedef void *(tcfree_t)();
 tcfree_t *_tcfree = NULL;
 
 char **myargv = NULL;  // ** This is used to hold the new argv we return from lio_init so we can properly clean it up
+//** Path of the credential tuples kept in the object table.  They're matched by address so a file name can never be mistaken for one.
+static char _anon_tuple_path[] = "ANONYMOUS";
+
 static char **_lio_env_argv = NULL;  //** argv with the options from LIO_OPTIONS* added.  Freed by lio_shutdown()
 static char *_lio_env_args = NULL;   //** Those options.  The arguments point into it
 
@@ -336,6 +339,8 @@ void lio_monitor_fn(void *arg, FILE *fd)
     lio_config_t *lc = (lio_config_t *)arg;
     char buffer[OS_PATH_MAX];
 
+    if (lc->monitor_fname == NULL) return;  //** This context doesn't run the monitor
+
     snprintf(buffer, sizeof(buffer), "%s-enable", lc->monitor_fname);
     buffer[OS_PATH_MAX-1] = '\0';
     if (lio_os_local_filetype(buffer)) {
@@ -363,16 +368,22 @@ void lio_monitor_fn(void *arg, FILE *fd)
 //***************************************************************
 // check_for_section - Checks to make sure the section
 //    exists in the config file and if it doesn't it complains
-//    and exists
+//    and exits with EINVAL.  It's called while the context is being made, after
+//    lio_init() has started the thread pools, so it uses _exit().  exit() would run
+//    apr_terminate(), which hangs destroying the condition variables the idle pool
+//    threads are still waiting on.
 //***************************************************************
 
 void check_for_section(tbx_inip_file_t *fd, char *section, char *err_string)
 {
     if (tbx_inip_group_find(fd, section) == NULL) {
+        log_printf(0, "ERROR: Missing section! section=%s\n", section);
+        tbx_log_flush();
         fprintf(stderr, "Missing section! section=%s\n", section);
         fprintf(stderr, "%s", err_string);
         fflush(stderr);
-        exit(EINVAL);
+        fflush(stdout);
+        _exit(EINVAL);
     }
 }
 
@@ -512,10 +523,14 @@ void _lio_load_plugins(lio_config_t *lio, tbx_inip_file_t *fd)
             if (handle == NULL) {
                 if (apr_dso_load(&handle, library, _lc_mpool) != APR_SUCCESS) goto fail;
                 _lc_object_put(buffer, handle);
-                add_service(lio->ess, "plugin", buffer, handle);
             }
-            if (apr_dso_sym(&sym, handle, symbol) != APR_SUCCESS) goto fail;
+            if (apr_dso_sym(&sym, handle, symbol) != APR_SUCCESS) {  //** Drop our reference on the library
+                if (_lc_object_destroy(buffer) <= 0) apr_dso_unload(handle);
+                goto fail;
+            }
 
+            //** Every context using it has it so whichever drops the last reference can unload it
+            if (lio_lookup_service(lio->ess, "plugin", buffer) == NULL) add_service(lio->ess, "plugin", buffer, handle);
             if (lio->plugin_stack == NULL) lio->plugin_stack = tbx_stack_new();
             log_printf(5, "library=%s\n", buffer);
             tbx_stack_push(lio->plugin_stack, tbx_stk_strdup(buffer));
@@ -562,6 +577,26 @@ void _lio_destroy_plugins(lio_config_t *lio)
 //     internal table for use by the path commands
 //***************************************************************
 
+//***************************************************************
+// _mount_field_unescape - Decodes the octal escapes, like \040 for a space, /proc/mounts uses in its fields.  It's
+//     done in place since the result is never longer.
+//***************************************************************
+
+static void _mount_field_unescape(char *s)
+{
+    char *in, *out;
+
+    for (in = out = s; *in; out++) {
+        if ((in[0] == '\\') && (in[1] >= '0') && (in[1] <= '3') && (in[2] >= '0') && (in[2] <= '7') && (in[3] >= '0') && (in[3] <= '7')) {
+            *out = ((in[1] - '0') << 6) | ((in[2] - '0') << 3) | (in[3] - '0');
+            in += 4;
+        } else {
+            *out = *in++;
+        }
+    }
+    *out = '\0';
+}
+
 void lio_find_lfs_mounts()
 {
     tbx_stack_t *stack;
@@ -582,8 +617,10 @@ void lio_find_lfs_mounts()
                 shortcut = tbx_stk_string_token(text, " ", &bstate, &fin);
                 prefix = tbx_stk_string_token(NULL, " ", &bstate, &fin);
                 if (prefix != NULL) { //** Add it
+                    _mount_field_unescape(prefix);
                     tbx_type_malloc_clear(entry, lfs_mount_t, 1);
                     if (shortcut) {
+                        _mount_field_unescape(shortcut);
                         entry->shortcut = tbx_stk_strdup(shortcut + 4);
                     }
                     entry->prefix = tbx_stk_strdup(prefix);
@@ -598,6 +635,7 @@ void lio_find_lfs_mounts()
         }
         if (text != NULL)
             free(text);  //** Getline() always returns something... and we always use the builtin free
+        tbx_io_fclose(fd);
     }
     //** Convert it to a simple array
     _lfs_mount_count = tbx_stack_count(stack);
@@ -629,7 +667,32 @@ void lio_find_lfs_mounts_free()
 }
 
 //***************************************************************
-//  lio_path_release - Decrs a path tuple object
+// _tuple_container_find - Returns the object table entry for the credential tuple with the given context and creds
+//     or NULL if there isn't one.  It's matched on the pointers, not the account name, so it's the same entry the
+//     tuple was resolved from.  _lc_lock must be held.
+//***************************************************************
+
+static lc_object_container_t *_tuple_container_find(lio_config_t *lc, lio_creds_t *creds)
+{
+    tbx_list_iter_t it;
+    lc_object_container_t *lcc;
+    lio_path_tuple_t *t;
+    char *key;
+
+    it = tbx_list_iter_search(_lc_object_list, "tuple:", 0);
+    while ((tbx_list_next(&it, (tbx_list_key_t **)&key, (tbx_list_data_t **)&lcc)) == 0) {
+        if (strncmp(lcc->key, "tuple:", 6) != 0) break;  //** No more tuples
+        t = lcc->object;
+        if ((t->lc == lc) && (t->creds == creds)) return(lcc);
+    }
+
+    return(NULL);
+}
+
+//***************************************************************
+//  lio_path_release - Drops the reference the path tuple holds on its credential tuple.  When that's the last one
+//     the credential tuple is removed, along with its creds unless they're the context's own, which go with the
+//     context, and its reference on the context.
 //***************************************************************
 
 void lio_path_release(lio_path_tuple_t *tuple)
@@ -637,10 +700,11 @@ void lio_path_release(lio_path_tuple_t *tuple)
     char buffer[1024];
     lio_path_tuple_t *tuple2;
     lio_config_t *lc2 = NULL;
+    lc_object_container_t *lcc;
     int anon = 0;
 
     if (tuple->path != NULL) {
-        if (strcmp(tuple->path, "ANONYMOUS") == 1) {
+        if (tuple->path == _anon_tuple_path) {
             anon = 1;
         } else {
             tbx_free(tuple->path);
@@ -649,16 +713,23 @@ void lio_path_release(lio_path_tuple_t *tuple)
     if (tuple->lc == NULL) return;
 
     apr_thread_mutex_lock(_lc_lock);
-    snprintf(buffer, sizeof(buffer), "%s", tuple->lc->creds_name);
+    lcc = _tuple_container_find(tuple->lc, tuple->creds);
+    if (lcc == NULL) {  //** Already gone so nothing to drop
+        log_printf(0, "ERROR: No credential tuple for lc=%s\n", tuple->lc->obj_name);
+        if (anon == 0) tuple->lc = NULL;
+        apr_thread_mutex_unlock(_lc_lock);
+        return;
+    }
+    snprintf(buffer, sizeof(buffer), "%s", lcc->key);
 
     log_printf(15, "START object=%s\n", buffer); tbx_log_flush();
     if (_lc_object_destroy_ptr(buffer, (void **)&tuple2) == 0) {
         if (tuple2) {
+            if (tuple2->creds != tuple2->lc->creds) an_cred_destroy(tuple2->creds);  //** The context's own go with it
             if (_lc_object_destroy_ptr(tuple2->lc->obj_name, (void **)&lc2) == 0) {
                 lio_destroy_nl(lc2);
             }
             tbx_free(tuple2);
-            if (anon) tbx_free(tuple);
         }
     }
 
@@ -715,8 +786,8 @@ wildcard:
             last_slash = 0;
         }
 
+        if (pp == NULL) return;  //** Can't get the CWD, e.g. it was removed, so leave the path alone
         if (last_slash != n) {
-            if (pp == NULL) i = 0;  //** This is a NULL statement but it makes the compiler happy about not using the return of realpath
             i = strlen(path);
             path[i] = '/';  //** Need to add the trailing / to the path
             path[i+1] = 0;
@@ -757,7 +828,7 @@ int lio_path_wildcard_auto_append(lio_path_tuple_t *tuple)
     if ((tuple->path == NULL) || (tuple->lc->path_is_literal)) return(0);
 
     n = strlen(tuple->path);
-    if (tuple->path[n-1] == '/') {
+    if ((n > 0) && (tuple->path[n-1] == '/')) {
         tbx_type_realloc(tuple->path, char, n+1+1);
         tuple->path[n] = '*';
         tuple->path[n+1] = 0;
@@ -776,20 +847,20 @@ int lio_path_wildcard_auto_append(lio_path_tuple_t *tuple)
 lio_path_tuple_t lio_path_tuple_copy(lio_path_tuple_t *curr, char *fname)
 {
     lio_path_tuple_t tuple;
-    lio_path_tuple_t *t2;
-    char buffer[4096];
+    lc_object_container_t *lcc;
 
     tuple = *curr;
     tuple.path = fname;    //** We don't use the helper because this routine would be called after the tuple parsing
 
-    snprintf(buffer, sizeof(buffer), "tuple:%s@%s", an_cred_get_account(curr->creds, NULL), curr->lc->obj_name);
+    //** Take a reference on the same credential tuple lio_path_release() drops
     apr_thread_mutex_lock(_lc_lock);
-    t2 = _lc_object_get(buffer);
+    lcc = _tuple_container_find(curr->lc, curr->creds);
+    if (lcc) lcc->count++;
     apr_thread_mutex_unlock(_lc_lock);
 
-    if (t2 == NULL) {
-        log_printf(0, "ERROR: missing tuple! obj=%s\n", buffer);
-        fprintf(stderr, "ERROR: missing tuple! obj=%s\n", buffer);
+    if (lcc == NULL) {
+        log_printf(0, "ERROR: missing tuple! lc=%s account=%s\n", curr->lc->obj_name, an_cred_get_account(curr->creds, NULL));
+        fprintf(stderr, "ERROR: missing tuple! lc=%s account=%s\n", curr->lc->obj_name, an_cred_get_account(curr->creds, NULL));
         abort();
     }
     return(tuple);
@@ -829,7 +900,7 @@ lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
     tbx_inip_file_t *ifd;
     char uri[1024];
     char buffer[2048];
-    int n, is_lio, pp_port;
+    int is_lio, pp_port;
     time_t ts;
 
     ts = 0;
@@ -869,7 +940,7 @@ lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
             pp_cfg = tbx_stk_strdup("LOCAL");
         }
 
-        snprintf(uri, sizeof(uri), "lstore://%s|%s:%d:%s:%s", pp_mq, pp_host, pp_port, pp_cfg, pp_section);
+        snprintf(uri, sizeof(uri), "lstore://%s|%s:%d:%s:%s", pp_mq, (pp_host) ? pp_host : "", pp_port, pp_cfg, pp_section);
     }
 
     log_printf(15, "START: lpath=%s user=%s uri=%s path=%s\n", lpath, userid, uri, fname);
@@ -890,11 +961,12 @@ lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
     }
 
     //** Get the LC
-    n = 0;
     tuple.lc = _lc_object_get(uri);
     if (tuple.lc == NULL) { //** Doesn't exist so need to load it
         if (pp_host == NULL) {
-            tuple.lc = lio_create_nl(lio_gc->ifd, pp_section, userid, uri, _lio_exe_name, 0, &tuple2);  //** Use the non-locking routine
+            //** lio_create_nl() frees the user it's given.  With none given use the global context's account, the one the
+            //** tuple was looked up under above, instead of the config's default user.
+            tuple.lc = lio_create_nl(lio_gc->ifd, pp_section, tbx_stk_strdup((userid) ? userid : an_cred_get_account(lio_gc->creds, NULL)), uri, _lio_exe_name, 0, &tuple2);  //** Use the non-locking routine
             if (tuple.lc == NULL) {
                 memset(&tuple, 0, sizeof(tuple));
                 if (fname != NULL) tbx_free(fname);
@@ -906,7 +978,11 @@ lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
             tuple.path = tuple_fname_helper(tuple.lc, fname);
             goto finished;
         } else { //** Look up using the remote config query
+            config = NULL;
+            obj_name = NULL;
             if (rc_client_get_config(NULL, NULL, uri, NULL,  &config, &hints_string, &obj_name, NULL, &ts) != 0) {
+                if (obj_name) tbx_free(obj_name);
+                if (config) tbx_free(config);
                 memset(&tuple, 0, sizeof(tuple));
                 if (fname != NULL) tbx_free(fname);
                 goto finished;
@@ -915,39 +991,44 @@ lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
             tbx_stk_strncpy(uri, obj_name, sizeof(uri), sizeof(uri));
             tbx_free(obj_name);
 
-            ifd = tbx_inip_string_read_with_hints_string(config, hints_string, 1);
-            if (config) tbx_free(config);
-            if (hints_string) tbx_free(hints_string);
-            if (ifd == NULL) {
-                memset(&tuple, 0, sizeof(tuple));
-                if (fname) tbx_free(fname);
+            //** The server's name for the config can differ from the one we looked up so it may already be loaded under it
+            tuple.lc = _lc_object_get(uri);
+            if (tuple.lc != NULL) {
+                if (config) tbx_free(config);
+                if (hints_string) { tbx_free(hints_string); hints_string = NULL; }
+            } else {
+                ifd = tbx_inip_string_read_with_hints_string(config, hints_string, 1);
+                if (config) tbx_free(config);
+                if (hints_string) { tbx_free(hints_string); hints_string = NULL; }
+                if (ifd == NULL) {
+                    memset(&tuple, 0, sizeof(tuple));
+                    if (fname) tbx_free(fname);
+                    goto finished;
+                }
+
+                //** Still no user so see if there is a default user for the shortcut in the accounts file
+                if (userid == NULL) { userid = lio_get_shortcut_user("account"); }
+
+                tuple.lc = lio_create_nl(ifd, pp_section, (userid) ? tbx_stk_strdup(userid) : NULL, uri, _lio_exe_name, 0, &tuple2);  //** Use the non-locking routine
+                if (tuple.lc == NULL) {
+                    memset(&tuple, 0, sizeof(tuple));
+                    tbx_inip_destroy(ifd);
+                    if (fname != NULL) tbx_free(fname);
+                    goto finished;
+                }
+
+                tuple = *tuple2;  //** Copy the one we just created over sine it also has the creds
+                tuple.lc->anonymous_creation = 1;
+                tuple.path = tuple_fname_helper(tuple.lc, fname);
                 goto finished;
             }
-
-            //** Still no user so see if there is a default user for the shortcut in the accounts file
-            if (userid == NULL) { userid = lio_get_shortcut_user("account"); }
-
-            tuple.lc = lio_create_nl(ifd, pp_section, tbx_stk_strdup(userid), uri, _lio_exe_name, 0, &tuple2);  //** Use the non-locking routine
-            if (tuple.lc == NULL) {
-                memset(&tuple, 0, sizeof(tuple));
-                tbx_inip_destroy(ifd);
-                if (fname != NULL) tbx_free(fname);
-                goto finished;
-            }
-
-            tuple = *tuple2;  //** Copy the one we just created over sine it also has the creds
-            tuple.lc->anonymous_creation = 1;
-            tuple.path = tuple_fname_helper(tuple.lc, fname);
-            goto finished;
         }
-
-        tuple.lc->anonymous_creation = 1;
-        n = 1; //** Flag as anon for cred check
     }
 
     //** Now determine the user
-    if (userid == NULL) {
-        userid = an_cred_get_account(tuple.lc->creds, NULL);  //** IF not specified default to the one in the LC
+    if (userid == NULL) {  //** Not specified so a local config uses the global context's account and a remote one the LC's default
+        userid = an_cred_get_account((pp_host) ? tuple.lc->creds : lio_gc->creds, NULL);
+        if (userid) userid = tbx_stk_strdup(userid);  //** It's freed below
     }
 
     snprintf(buffer, sizeof(buffer), "tuple:%s@%s", userid, uri);
@@ -958,12 +1039,11 @@ lio_path_tuple_t lio_path_resolve_base_full(char *lpath, int path_is_literal)
         tbx_type_malloc_clear(tuple2, lio_path_tuple_t, 1);
         tuple2->creds = tuple.creds;
         tuple2->lc = tuple.lc;
-        tuple2->path = "ANONYMOUS";
+        tuple2->path = _anon_tuple_path;
         log_printf(15, "adding anon creds tuple=%s ptr=%p\n", buffer, tuple2);
         _lc_object_put(buffer, tuple2);  //** Add it to the table
-    } else if (n==1) {//** This is default user tuple just created so mark it as anon as well
-        log_printf(15, "marking anon creds tuple=%s\n", buffer);
-        tuple2->path = "ANONYMOUS-DEFAULT";
+    } else {  //** The tuple holds its own reference on the context so drop the one we took looking it up
+        _lc_object_destroy(tuple.lc->obj_name);
     }
 
     tuple.creds = tuple2->creds;
@@ -1103,15 +1183,17 @@ void lc_object_remove_unused(int remove_all_unused)
             log_printf(15, "user_lc adding key=%s lc=%s\n", lcc->key, tuple->lc->obj_name);
         } else {
             log_printf(15, "user_lc marking creds key=%s for removal\n", lcc->key);
-            if (strcmp(tuple->path, "ANONYMOUS") == 0) tbx_stack_push(stack, lcc);
+            if (tuple->path == _anon_tuple_path) tbx_stack_push(stack, lcc);
         }
     }
 
     //** Go ahead and delete the anonymously created creds (as long as they aren't the LC default
     while ((lcc = tbx_stack_pop(stack)) != NULL) {
         tuple = lcc->object;
-        _lc_object_destroy(lcc->key);
-        an_cred_destroy(tuple->creds);
+        if (_lc_object_destroy(lcc->key) <= 0) {  //** Only if no path still uses them
+            an_cred_destroy(tuple->creds);
+            tbx_free(tuple);
+        }
     }
 
     //** Now iterate through all the LC's
@@ -1161,6 +1243,28 @@ void lio_option_values_check(int argc, char **argv, int i, int n)
 }
 
 //***************************************************************
+// lio_np_value_check - Returns the -np value if it's a whole number from 1 to LIO_NP_MAX.  The tools size their
+//   task arrays with it so anything else would overflow them or try a huge allocation.  So like
+//   lio_option_values_check() it says so and quits with EINVAL.  It's called while lio_init() parses the options,
+//   before there's a lio_gc to log out.
+//***************************************************************
+
+#define LIO_NP_MAX 10000
+
+static int lio_np_value_check(const char *value)
+{
+    char *end;
+    long n;
+
+    errno = 0;
+    n = strtol(value, &end, 10);
+    if ((errno == 0) && (end != value) && (*end == '\0') && (n >= 1) && (n <= LIO_NP_MAX)) return(n);
+
+    fprintf(stderr, "Invalid value for -np: %s  It must be a whole number from 1 to %d\n", value, LIO_NP_MAX);
+    exit(EINVAL);
+}
+
+//***************************************************************
 // lio_print_options - Prints the standard supported lio options
 //   Use "LIO_COMMON_OPTIONS" in the arg list
 //***************************************************************
@@ -1178,9 +1282,9 @@ void lio_print_options(FILE *fd)
     fprintf(fd, "                            Local INI config file\n");
     fprintf(fd, "          file:///path/to/file\n");
     fprintf(fd, "                            File with a single line containing either an lstore or init URI\n");
-    fprintf(fd, "       -lc user@config    - Use the user and config section specified for making the default LIO\n");
+    fprintf(fd, "       -lc section        - Config section to use for making the default LIO.  Defaults to lio\n");
     fprintf(fd, "       -u userid          - User account to use\n");
-    fprintf(fd, "       -np N              - Number of simultaneous operations. Default is %d.\n", lio_parallel_task_count);
+    fprintf(fd, "       -np N              - Number of simultaneous operations, 1 to %d. Default is %d.\n", LIO_NP_MAX, lio_parallel_task_count);
     fprintf(fd, "       -i N               - Print information messages of level N or greater. No header is printed\n");
     fprintf(fd, "       -it N              - Print information messages of level N or greater. Thread ID header is used\n");
     fprintf(fd, "       -if N              - Print information messages of level N or greater. Full header is used\n");
@@ -1433,8 +1537,11 @@ lio_config_t *lio_create_nl(tbx_inip_file_t *ifd, char *section, char *user, cha
     //** Add the LC first cause it may already exist
     log_printf(1, "START: Creating LIO context %s user=%s\n", obj_name, user);
 
+    if (lc_tuple) *lc_tuple = NULL;
+
     lio = _lc_object_get(obj_name);
-    if (lio != NULL) {  //** Already loaded so can skip this part
+    if (lio != NULL) {  //** Already loaded so can skip this part.  We still own the user.
+        if (user) tbx_free(user);
         return(lio);
     }
 
@@ -1632,8 +1739,7 @@ lio_config_t *lio_create_nl(tbx_inip_file_t *ifd, char *section, char *user, cha
 
     //** Check and see if we need to enable the blacklist
     lio->blacklist_section = tbx_inip_get_string(lio->ifd, section, "blacklist", lio_default_options.blacklist_section);
-    if (lio->blacklist_section != NULL) { //** Yup we need to parse and load those params
-        check_for_section(lio->ifd, section, "No blacklist section found!\n");
+    if (lio->blacklist_section != NULL) { //** Yup we need to parse and load those params.  They all have defaults so the section's optional
         lio->blacklist = blacklist_load(lio->ifd, lio->blacklist_section, lio->notify);
         add_service(lio->ess, ESS_RUNNING, "blacklist", lio->blacklist);
     }
@@ -1744,8 +1850,8 @@ lio_config_t *lio_create_nl(tbx_inip_file_t *ifd, char *section, char *user, cha
     if (tuple == NULL) {  //** Need to load it
         lio->creds = authn_cred_init(lio->authn, AUTHN_INIT_DEFAULT, (void **)cred_args);
         if (lio->creds == NULL) {
-            log_printf(0, "ERROR: Failed getting creds! creds_user=%s\n", lio->creds_user); tbx_log_flush();
-            fprintf(stderr, "ERROR: Failed getting creds! creds_user=%s\n", lio->creds_user); fflush(stderr);
+            log_printf(0, "ERROR: Failed getting creds! creds_user=%s\n", (ctype) ? ctype : "(none)"); tbx_log_flush();
+            fprintf(stderr, "ERROR: Failed getting creds! creds_user=%s\n", (ctype) ? ctype : "(none)"); fflush(stderr);
         }
         tbx_type_malloc_clear(tuple, lio_path_tuple_t, 1);
         tuple->creds = lio->creds;
@@ -1803,6 +1909,7 @@ lio_config_t *lio_create_nl(tbx_inip_file_t *ifd, char *section, char *user, cha
     if (lio->open_close_lock_size <= 0) {
         log_printf(0, "ERROR:  Invalid open_close_lock_size! got=%d should be greater than zero!  Adjusting to 1000\n", lio->open_close_lock_size);
         fprintf(stderr, "ERROR:  Invalid open_close_lock_size! got=%d should be greater than zero!  Adjusting to 1000\n", lio->open_close_lock_size);
+        lio->open_close_lock_size = 1000;
     }
     tbx_type_malloc_clear(lio->open_close_lock, apr_thread_mutex_t *, lio->open_close_lock_size);
     for (i=0; i<lio->open_close_lock_size; i++) {
@@ -2116,7 +2223,7 @@ int lio_init(int *argc, char ***argvp)
         } else if (strcmp(argv[i], "-np") == 0) { //** Parallel task count
             lio_option_values_check(*argc, argv, i, 1);
             i++;
-            lio_parallel_task_count = atoi(argv[i]);
+            lio_parallel_task_count = lio_np_value_check(argv[i]);
             i++;
         } else if (strcmp(argv[i], "-i") == 0) { //** Info level w/o header
             lio_option_values_check(*argc, argv, i, 1);
@@ -2219,8 +2326,8 @@ no_args:
             if (lio_os_local_filetype(var) & OS_OBJECT_FILE_FLAG) {  //* $HOME default
                 snprintf(cname, sizeof(cname), "file://%s", var);
                 cfg_name = cname;
-            } else if (lio_os_local_filetype(var) & OS_OBJECT_FILE_FLAG) {  //* $HOME INI file
-                snprintf(cname, sizeof(cname), "file://%s", buffer);
+            } else if (lio_os_local_filetype(buffer) & OS_OBJECT_FILE_FLAG) {  //* $HOME INI file
+                snprintf(cname, sizeof(cname), "ini://%s", buffer);
                 cfg_name = cname;
             } else if (lio_os_local_filetype("/etc/lio/default") & OS_OBJECT_FILE_FLAG) {
                 cfg_name = "file:///etc/lio/default";
@@ -2238,7 +2345,7 @@ no_args:
     if (strncasecmp(cfg_name, "file://", 7) == 0) { //** Load the default and see what we have
         fd = tbx_io_fopen(cfg_name+7, "r");
         if (!fd) {
-            printf("Failed to open config file: %s  errno=%d\n", cfg_name+8, errno);
+            printf("Failed to open config file: %s  errno=%d\n", cfg_name+7, errno);
             exit(1);
         }
         if (!fgets(text, sizeof(text), fd)) {
@@ -2265,10 +2372,9 @@ no_args:
     //** See what we load for default
     if ((strncasecmp(cfg_name, "ini://", 6) == 0) || (cfg_name[0] == '/')) { //** It's a local file to load
         ifd = (cfg_name[0] == '/') ? tbx_inip_file_read(cfg_name, 0) : tbx_inip_file_read(cfg_name+6, 0);
-        i = 9 + 2 + 1 + 6 + 1 + 6 + 6 + 1 + sizeof(section_name) + 20;
+        i = 9 + strlen(LIO_MQ_NAME_DEFAULT) + 1 + 1 + 6 + 1 + 5 + 1 + strlen(section_name) + 1;
         tbx_type_malloc(obj_name, char, i);
-        dummy = NULL;
-        snprintf(obj_name, i, "lstore://%s|%s:%d:%s:%s", LIO_MQ_NAME_DEFAULT, dummy, 6711, "LOCAL", section_name);
+        snprintf(obj_name, i, "lstore://%s|%s:%d:%s:%s", LIO_MQ_NAME_DEFAULT, "", 6711, "LOCAL", section_name);
     } else {            //** Try and load a remote config
         ts = 0;
         if (rc_client_get_config(NULL, NULL, cfg_name, NULL, &config, &hints_string, &obj_name, &userid, &ts) == 0) {
@@ -2418,13 +2524,80 @@ void lio_shutdown_hook_remove(lio_shutdown_hook_fn_t fn, void *arg)
 }
 
 //***************************************************************
+// _lio_release_leftovers - Cleans up what the paths that were never released still hold so lio_gc can be destroyed.
+//     Their credential tuples for other accounts hold references on their contexts, which keeps lio_destroy() from
+//     destroying them, and the contexts made for paths keep running, like the shared ongoing client's heartbeat,
+//     after the GOP and cache they use are gone.  So the tuples for other accounts and their creds are destroyed,
+//     then the contexts made for paths, and the references left on lio_gc and its tuple are dropped.
+//***************************************************************
+
+static void _lio_release_leftovers()
+{
+    tbx_list_iter_t it;
+    lc_object_container_t *lcc;
+    lio_path_tuple_t *tuple;
+    lio_config_t *lc, *lc2;
+    tbx_stack_t *stack;
+    char *key;
+    void *obj;
+
+    stack = tbx_stack_new();
+    apr_thread_mutex_lock(_lc_lock);
+
+    //** The tuples for other accounts.  Each holds a reference on its context
+    it = tbx_list_iter_search(_lc_object_list, "tuple:", 0);
+    while ((tbx_list_next(&it, (tbx_list_key_t **)&key, (tbx_list_data_t **)&lcc)) == 0) {
+        if (strncmp(lcc->key, "tuple:", 6) != 0) break;  //** No more tuples
+        tuple = lcc->object;
+        if (tuple->path == _anon_tuple_path) tbx_stack_push(stack, lcc);
+    }
+    while ((lcc = tbx_stack_pop(stack)) != NULL) {
+        tuple = lcc->object;
+        lc = tuple->lc;
+        log_printf(1, "Unreleased path tuple=%s count=%d\n", lcc->key, lcc->count);
+        lcc->count = 1;
+        _lc_object_destroy_ptr(lcc->key, &obj);
+        an_cred_destroy(tuple->creds);
+        tbx_free(tuple);
+        if (_lc_object_destroy_ptr(lc->obj_name, (void **)&lc2) == 0) {
+            if (lc2) lio_destroy_nl(lc2);
+        }
+    }
+
+    //** Then the contexts made for paths that are still left.  Their own tuples go with them
+    it = tbx_list_iter_search(_lc_object_list, "lstore://", 0);
+    while ((tbx_list_next(&it, (tbx_list_key_t **)&key, (tbx_list_data_t **)&lcc)) == 0) {
+        if (strncmp(lcc->key, "lstore://", 9) != 0) break;  //** No more LCs
+        if (lcc->object != lio_gc) tbx_stack_push(stack, lcc);
+    }
+    while ((lcc = tbx_stack_pop(stack)) != NULL) {
+        lc = lcc->object;
+        log_printf(1, "Unreleased context=%s count=%d\n", lcc->key, lcc->count);
+        lcc->count = 1;
+        lcc = tbx_list_search(_lc_object_list, lc->creds_name);
+        if (lcc) lcc->count = 1;
+        lio_destroy_nl(lc);
+    }
+
+    //** And what's left on lio_gc and its own tuple from paths using it
+    lcc = tbx_list_search(_lc_object_list, lio_gc->obj_name);
+    if (lcc) lcc->count = 1;
+    lcc = tbx_list_search(_lc_object_list, lio_gc->creds_name);
+    if (lcc) lcc->count = 1;
+
+    apr_thread_mutex_unlock(_lc_lock);
+    tbx_stack_free(stack, 0);
+}
+
+//***************************************************************
 
 int lio_shutdown()
 {
     log_printf(1, "SHUTDOWN started\n");
 
+    if (lio_gc == NULL) return(0);  //** Never initialized or already shut down
     lio_gc->ref_cnt--;
-    if(NULL != lio_gc && lio_gc->ref_cnt > 0) {
+    if (lio_gc->ref_cnt > 0) {
         return 0;
     }
 
@@ -2443,6 +2616,8 @@ int lio_shutdown()
         tbx_stack_move_down(_shutdown_hooks);
     }
     apr_thread_mutex_unlock(_shutdown_hook_lock);
+
+    _lio_release_leftovers();  //** So lio_destroy() below can destroy lio_gc
 
     rc_server_destroy();
     if (lio_gc->rc_section) tbx_free(lio_gc->rc_section);
