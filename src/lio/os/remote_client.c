@@ -231,13 +231,11 @@ int osrc_add_creds(lio_object_service_fn_t *os, lio_creds_t *creds, mq_msg_t *ms
 }
 
 //***********************************************************************
-// osrc_response_status - Handles a response that just returns the status
+// _osrc_response_status - Returns the status in the response for the object service os
 //***********************************************************************
 
-gop_op_status_t osrc_response_status(void *task_arg, int tid)
+static gop_op_status_t _osrc_response_status(lio_object_service_fn_t *os, gop_mq_task_t *task)
 {
-    gop_mq_task_t *task = (gop_mq_task_t *)task_arg;
-    lio_object_service_fn_t *os = (lio_object_service_fn_t *)task->arg;
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
     gop_op_status_t status;
 
@@ -257,6 +255,33 @@ gop_op_status_t osrc_response_status(void *task_arg, int tid)
 }
 
 //***********************************************************************
+// osrc_response_status - Handles a response that just returns the status.
+//     The task's arg is the object service.
+//***********************************************************************
+
+gop_op_status_t osrc_response_status(void *task_arg, int tid)
+{
+    gop_mq_task_t *task = (gop_mq_task_t *)task_arg;
+
+    return(_osrc_response_status((lio_object_service_fn_t *)task->arg, task));
+}
+
+gop_op_status_t osrc_response_lock_user(void *task_arg, int tid);
+
+//***********************************************************************
+// osrc_response_mult_attr - Handles the status response to a request whose
+//     task arg is its osrc_mult_attr_t
+//***********************************************************************
+
+gop_op_status_t osrc_response_mult_attr(void *task_arg, int tid)
+{
+    gop_mq_task_t *task = (gop_mq_task_t *)task_arg;
+    osrc_mult_attr_t *ma = (osrc_mult_attr_t *)task->arg;
+
+    return(_osrc_response_status(ma->os, task));
+}
+
+//***********************************************************************
 // osrc_response_stream_status - Handles getting a stream status response
 //***********************************************************************
 
@@ -267,7 +292,7 @@ gop_op_status_t osrc_response_stream_status(void *task_arg, int tid)
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
     gop_mq_stream_t *mqs;
     gop_op_status_t status;
-    int err;
+    int err, err2;
 
     log_printf(5, "START\n");
 
@@ -281,7 +306,8 @@ gop_op_status_t osrc_response_stream_status(void *task_arg, int tid)
     //** Parse the status
     status.op_status = gop_mq_stream_read_varint(mqs, &err);
     log_printf(15, "op_status=%d\n", status.op_status);
-    status.error_code = gop_mq_stream_read_varint(mqs, &err);
+    status.error_code = gop_mq_stream_read_varint(mqs, &err2);
+    if (err == 0) err = err2;  //** A bad op_status can't be hidden by a good error_code
     log_printf(15, "error_code%d\n", status.error_code);
 
     if ((status.op_status == OP_STATE_FAILURE) && (status.error_code == -ENOKEY)) {
@@ -309,7 +335,7 @@ gop_op_status_t osrc_remove_regex_object_func(void *arg, int id)
     osrc_remove_regex_t *op = (osrc_remove_regex_t *)arg;
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)op->os->priv;
     int bpos, bufsize, again, n;
-    unsigned char *buffer;
+    unsigned char *buffer, *spin_id;
     mq_msg_t *msg, *spin;
     gop_op_generic_t *gop, *g;
     gop_op_status_t status;
@@ -403,7 +429,9 @@ gop_op_status_t osrc_remove_regex_object_func(void *arg, int id)
         gop_mq_msg_append_mem(spin, OSR_SPIN_HB_KEY, OSR_SPIN_HB_SIZE, MQF_MSG_KEEP_DATA);
         gop_mq_msg_append_mem(spin, osrc->host_id, osrc->host_id_len, MQF_MSG_KEEP_DATA);
         osrc_add_creds(op->os, op->creds, spin);
-        gop_mq_msg_append_mem(spin, &(op->my_id), sizeof(op->my_id), MQF_MSG_KEEP_DATA);
+        tbx_type_malloc(spin_id, unsigned char, sizeof(op->my_id));  //** The heartbeat can outlive op
+        memcpy(spin_id, &(op->my_id), sizeof(op->my_id));
+        gop_mq_msg_append_mem(spin, spin_id, sizeof(op->my_id), MQF_MSG_AUTO_FREE);
 
         //** And send it
         g = gop_mq_op_new(osrc->mqc, spin, NULL, NULL, NULL, osrc->timeout);
@@ -447,6 +475,7 @@ gop_op_generic_t *osrc_remove_regex_object(lio_object_service_fn_t *os, lio_cred
     tbx_random_get_bytes(&(op->my_id), sizeof(op->my_id));
 
     gop = gop_tp_op_new(osrc->tpc, NULL, osrc_remove_regex_object_func, (void *)op, tbx_free, 1);
+    gop_set_private(gop, op);  //** For the abort
     return(gop);
 }
 
@@ -458,10 +487,10 @@ gop_op_generic_t *osrc_abort_remove_regex_object(lio_object_service_fn_t *os, go
 {
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
     mq_msg_t *msg;
-    unsigned char buf[512];
+    unsigned char *buf;
     int bpos;
     gop_op_generic_t *g;
-    osrc_set_regex_t *op;
+    osrc_remove_regex_t *op;
 
     log_printf(5, "START\n");
     op = gop_get_private(gop);
@@ -472,10 +501,11 @@ gop_op_generic_t *osrc_abort_remove_regex_object(lio_object_service_fn_t *os, go
     gop_mq_msg_append_mem(msg, osrc->host_id, osrc->host_id_len, MQF_MSG_KEEP_DATA);
     osrc_add_creds(os, op->creds, msg);
 
+    tbx_type_malloc(buf, unsigned char, 10 + sizeof(op->my_id));  //** The message is sent after we return
     bpos = tbx_zigzag_encode(sizeof(op->my_id), buf);
     memcpy(&(buf[bpos]), &(op->my_id), sizeof(op->my_id));
     bpos += sizeof(op->my_id);
-    gop_mq_msg_append_mem(msg, buf, bpos, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, buf, bpos, MQF_MSG_AUTO_FREE);
 
     gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
 
@@ -547,7 +577,7 @@ gop_op_status_t osrc_regex_object_set_multiple_attrs_func(void *arg, int id)
     osrc_set_regex_t *op = (osrc_set_regex_t *)arg;
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)op->os->priv;
     int bpos, bufsize, again, n, i, len, attr_bytes;
-    unsigned char *buffer;
+    unsigned char *buffer, *spin_id;
     mq_msg_t *msg, *spin;
     gop_op_generic_t *gop, *g;
     gop_op_status_t status;
@@ -681,7 +711,9 @@ gop_op_status_t osrc_regex_object_set_multiple_attrs_func(void *arg, int id)
         gop_mq_msg_append_mem(spin, OSR_SPIN_HB_KEY, OSR_SPIN_HB_SIZE, MQF_MSG_KEEP_DATA);
         gop_mq_msg_append_mem(spin, osrc->host_id, osrc->host_id_len, MQF_MSG_KEEP_DATA);
         osrc_add_creds(op->os, op->creds, spin);
-        gop_mq_msg_append_mem(spin, &(op->my_id), sizeof(op->my_id), MQF_MSG_KEEP_DATA);
+        tbx_type_malloc(spin_id, unsigned char, sizeof(op->my_id));  //** The heartbeat can outlive op
+        memcpy(spin_id, &(op->my_id), sizeof(op->my_id));
+        gop_mq_msg_append_mem(spin, spin_id, sizeof(op->my_id), MQF_MSG_AUTO_FREE);
 
         //** And send it
         g = gop_mq_op_new(osrc->mqc, spin, NULL, NULL, NULL, osrc->timeout);
@@ -742,7 +774,7 @@ gop_op_generic_t *osrc_abort_regex_object_set_multiple_attrs(lio_object_service_
 {
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
     mq_msg_t *msg;
-    unsigned char buf[512];
+    unsigned char *buf;
     int bpos;
     gop_op_generic_t *g;
     osrc_set_regex_t *op;
@@ -756,10 +788,11 @@ gop_op_generic_t *osrc_abort_regex_object_set_multiple_attrs(lio_object_service_
     gop_mq_msg_append_mem(msg, osrc->host_id, osrc->host_id_len, MQF_MSG_KEEP_DATA);
     osrc_add_creds(os, op->creds, msg);
 
+    tbx_type_malloc(buf, unsigned char, 10 + sizeof(op->my_id));  //** The message is sent after we return
     bpos = tbx_zigzag_encode(sizeof(op->my_id), buf);
     memcpy(&(buf[bpos]), &(op->my_id), sizeof(op->my_id));
     bpos += sizeof(op->my_id);
-    gop_mq_msg_append_mem(msg, buf, bpos, MQF_MSG_KEEP_DATA);
+    gop_mq_msg_append_mem(msg, buf, bpos, MQF_MSG_AUTO_FREE);
 
     gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
 
@@ -986,9 +1019,10 @@ gop_op_generic_t *osrc_create_object_with_attrs(lio_object_service_fn_t *os, lio
     }
 
     //** Form the attribute frame
-    nmax = 8;  //** Add just a little extra
-    for (i=0; i<n_keys; i++) {
-        nmax += strlen(key[i]) + 4 + v_size[i] + 4;
+    nmax = 10;  //** The count.  A zigzag encoded integer takes at most 10 bytes
+    for (i=0; i<n_keys; i++) {  //** Both lengths, the key, and the value.  A negative size sends no value
+        nmax += 20 + strlen(key[i]);
+        if (v_size[i] > 0) nmax += v_size[i];
     }
     tbx_type_malloc(data, char, nmax);
     bpos = 0;
@@ -1350,7 +1384,7 @@ gop_op_generic_t *osrc_copy_mult_attrs_internal(lio_object_service_fn_t *os, osr
     OSRC_DEBUG_MQ_PRINTF(msg, "FIXME=MISSING\n");
 
     //** Make the gop
-    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_status, ma, tbx_free, osrc->timeout);
+    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_mult_attr, ma, tbx_free, osrc->timeout);
     tbx_monitor_obj_label(gop_mo(gop), "OS:COPY_ATTRS");
 
     log_printf(5, "END\n");
@@ -1459,7 +1493,7 @@ gop_op_generic_t *osrc_symlink_mult_attrs_internal(lio_object_service_fn_t *os, 
     OSRC_DEBUG_MQ_PRINTF(msg, "FIXME=MISSING\n");
 
     //** Make the gop
-    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_status, ma, tbx_free, osrc->timeout);
+    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_mult_attr, ma, tbx_free, osrc->timeout);
 
     log_printf(5, "END\n");
 
@@ -1559,7 +1593,7 @@ gop_op_generic_t *osrc_move_mult_attrs_internal(lio_object_service_fn_t *os, osr
     gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
 
     //** Make the gop
-    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_status, ma, tbx_free, osrc->timeout);
+    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_mult_attr, ma, tbx_free, osrc->timeout);
 
     log_printf(5, "END\n");
 
@@ -1609,7 +1643,27 @@ gop_op_generic_t *osrc_move_attr(lio_object_service_fn_t *os, lio_creds_t *creds
 
 
 //*************************************************************
-//  osf_store_val - Stores the return attribute value
+// osrc_stream_skip - Reads and drops len bytes from the stream.  The stream
+//     reader needs a buffer so this reads through a local one.
+//*************************************************************
+
+static int osrc_stream_skip(gop_mq_stream_t *mqs, int len)
+{
+    unsigned char buf[4096];
+    int n, err;
+
+    err = 0;
+    while ((len > 0) && (err == 0)) {
+        n = (len > (int)sizeof(buf)) ? (int)sizeof(buf) : len;
+        err = gop_mq_stream_read(mqs, buf, n);
+        len -= n;
+    }
+
+    return(err);
+}
+
+//*************************************************************
+//  osrc_store_val - Stores the return attribute value
 //     Returns -1 if the value couldn't be read from the stream
 //*************************************************************
 
@@ -1625,7 +1679,7 @@ int osrc_store_val(gop_mq_stream_t *mqs, int src_size, void **dest, int *v_size)
             return(0);
         } else if (*v_size < src_size) {
             *v_size = -src_size;
-            err = gop_mq_stream_read(mqs, NULL, src_size);  //** This drops the values
+            err = osrc_stream_skip(mqs, src_size);  //** This drops the values
             return((err == 0) ? 1 : -1);
         } else if (dest && (*v_size > src_size)) {
             buf = *dest;
@@ -1640,7 +1694,7 @@ int osrc_store_val(gop_mq_stream_t *mqs, int src_size, void **dest, int *v_size)
         } else {
             *v_size = src_size;
             if (dest) *dest = NULL;
-            err = (src_size > 0) ? gop_mq_stream_read(mqs, NULL, src_size) : 0;  //** Just drop it
+            err = (src_size > 0) ? osrc_stream_skip(mqs, src_size) : 0;  //** Just drop it
             return((err == 0) ? 0 : -1);
         }
     }
@@ -1649,7 +1703,7 @@ int osrc_store_val(gop_mq_stream_t *mqs, int src_size, void **dest, int *v_size)
     if (dest) {
         err = gop_mq_stream_read(mqs, *dest, src_size);
     } else {
-        err = gop_mq_stream_read(mqs, NULL, src_size);  //** Just drop it
+        err = osrc_stream_skip(mqs, src_size);  //** Just drop it
     }
 
     if (err != 0) {
@@ -1674,7 +1728,8 @@ gop_op_status_t osrc_response_get_multiple_attrs(void *task_arg, int tid)
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)ma->os->priv;
     gop_mq_stream_t *mqs;
     gop_op_status_t status;
-    int len, err, i;
+    int len, err, i, j, err2;
+    int *v_size_initial;
 
     log_printf(5, "START\n");
 
@@ -1688,7 +1743,8 @@ gop_op_status_t osrc_response_get_multiple_attrs(void *task_arg, int tid)
     //** Parse the status
     status.op_status = gop_mq_stream_read_varint(mqs, &err);
     log_printf(15, "op_status=%d\n", status.op_status);
-    status.error_code = gop_mq_stream_read_varint(mqs, &err);
+    status.error_code = gop_mq_stream_read_varint(mqs, &err2);
+    if (err == 0) err = err2;  //** A bad op_status can't be hidden by a good error_code
     log_printf(15, "error_code%d\n", status.error_code);
 
     if (err != 0) {
@@ -1696,20 +1752,34 @@ gop_op_status_t osrc_response_get_multiple_attrs(void *task_arg, int tid)
     }
     if (status.op_status == OP_STATE_FAILURE) goto fail;
 
-    //** Not get the attributes
+    //** Now get the attributes.  The sizes passed in are kept so a failure can undo what was stored
+    tbx_type_malloc(v_size_initial, int, ma->n);
+    memcpy(v_size_initial, ma->v_size, sizeof(int)*ma->n);
     for (i=0; i < ma->n; i++) {
         len = gop_mq_stream_read_varint(mqs, &err);
         if (err != 0) {
             status = gop_failure_status;
-            goto fail;
+            goto undo;
         }
 
         if (osrc_store_val(mqs, len, &(ma->val[i]), &(ma->v_size[i])) < 0) {
             status = gop_failure_status;
-            goto fail;
+            goto undo;
         }
         log_printf(15, "val[%d]=%s\n", i, (char *)ma->val[i]);
     }
+    tbx_free(v_size_initial);
+    goto fail;
+
+undo:  //** The call failed so none go to the caller.  Free the values made here, not the caller's own buffers
+    for (j=0; j<i; j++) {
+        if ((v_size_initial[j] < 0) && (ma->val[j] != NULL)) {
+            tbx_free(ma->val[j]);
+            ma->val[j] = NULL;
+        }
+        ma->v_size[j] = v_size_initial[j];
+    }
+    tbx_free(v_size_initial);
 
 fail:
     gop_mq_stream_destroy(mqs);
@@ -1886,9 +1956,10 @@ gop_op_generic_t *osrc_set_mult_attrs_internal(lio_object_service_fn_t *os, osrc
     }
 
     //** Form the attribute frame
-    nmax = 8;  //** Add just a little extra
-    for (i=0; i<ma->n; i++) {
-        nmax += strlen(ma->key[i]) + 4 + ma->v_size[i] + 4;
+    nmax = 20;  //** The timeout and count.  A zigzag encoded integer takes at most 10 bytes
+    for (i=0; i<ma->n; i++) {  //** Both lengths, the key, and the value.  A negative size removes it and sends no value
+        nmax += 20 + strlen(ma->key[i]);
+        if (ma->v_size[i] > 0) nmax += ma->v_size[i];
     }
     tbx_type_malloc(data, char, nmax);
     bpos = 0;
@@ -1911,7 +1982,7 @@ gop_op_generic_t *osrc_set_mult_attrs_internal(lio_object_service_fn_t *os, osrc
     gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
 
     //** Make the gop
-    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_status, ma, tbx_free, osrc->timeout);
+    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_mult_attr, ma, tbx_free, osrc->timeout);
     tbx_monitor_obj_label(gop_mo(gop), "OS:SET_ATTRS");
 
     log_printf(5, "END\n");
@@ -2031,7 +2102,7 @@ int osrc_next_attr(os_attr_iter_t *oit, char **key, void **val, int *v_size)
         (*key)[n] = 0;
         err = gop_mq_stream_read(it->mqs, *key, n);
     } else {
-        err = gop_mq_stream_read(it->mqs, NULL, n); //** Want to drop the key name
+        err = osrc_stream_skip(it->mqs, n); //** Want to drop the key name
     }
     if (err != 0) {
         log_printf(5, "ERROR reading key!");
@@ -2047,9 +2118,14 @@ int osrc_next_attr(os_attr_iter_t *oit, char **key, void **val, int *v_size)
     //** Read the value len
     n = gop_mq_stream_read_varint(it->mqs, &err);
     if (err != 0) {
-        log_printf(5, "ERROR reading prefix_len!");
+        log_printf(5, "ERROR reading the value length!");
+        if (key != NULL) {
+            tbx_free(*key);
+            *key = NULL;
+        }
+        *v_size = -1;
         it->no_more_attr = 1;
-        return(-1);
+        return(-2);
     }
 
     *v_size = it->v_max;
@@ -2084,7 +2160,7 @@ gop_op_status_t osrc_response_attr_iter(void *task_arg, int tid)
     osrc_attr_iter_t *it = (osrc_attr_iter_t *)task->arg;
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)it->os->priv;
     gop_op_status_t status;
-    int err;
+    int err, err2;
 
     log_printf(5, "START\n");
 
@@ -2098,7 +2174,8 @@ gop_op_status_t osrc_response_attr_iter(void *task_arg, int tid)
     //** Parse the status
     status.op_status = gop_mq_stream_read_varint(it->mqs, &err);
     log_printf(15, "op_status=%d\n", status.op_status);
-    status.error_code = gop_mq_stream_read_varint(it->mqs, &err);
+    status.error_code = gop_mq_stream_read_varint(it->mqs, &err2);
+    if (err == 0) err = err2;  //** A bad op_status can't be hidden by a good error_code
     log_printf(15, "error_code%d\n", status.error_code);
 
     if (err != 0) {
@@ -2178,12 +2255,12 @@ os_attr_iter_t *osrc_create_attr_iter(lio_object_service_fn_t *os, lio_creds_t *
     //** Make the gop and execute it
     gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_attr_iter, it, NULL, osrc->timeout);
     err = gop_waitall(gop);
+    gop_free(gop, OP_DESTROY);
     if (err != OP_STATE_SUCCESS) {
         log_printf(5, "ERROR status=%d\n", err);
         tbx_free(it);
         return(NULL);
     }
-    gop_free(gop, OP_DESTROY);
 
     log_printf(5, "END\n");
 
@@ -2214,7 +2291,7 @@ int osrc_next_object(os_object_iter_t *oit, char **fname, int *prefix_len)
 {
     osrc_object_iter_t *it = (osrc_object_iter_t *)oit;
     osrc_attr_iter_t *ait;
-    int i, n, err, ftype;
+    int i, j, n, err, ftype, vs;
 
     log_printf(5, "START\n");
 
@@ -2236,7 +2313,8 @@ int osrc_next_object(os_object_iter_t *oit, char **fname, int *prefix_len)
         ait = *(osrc_attr_iter_t **)it->ait;
         if (ait->no_more_attr == 0) {
             do {
-                n = os_next_attr(it->os, ait, NULL, NULL, 0);
+                vs = 0;
+                n = os_next_attr(it->os, ait, NULL, NULL, &vs);  //** It always sets the size so it needs a real one
             } while (n == 0);
         }
     }
@@ -2245,9 +2323,7 @@ int osrc_next_object(os_object_iter_t *oit, char **fname, int *prefix_len)
     ftype = gop_mq_stream_read_varint(it->mqs, &err);
     if (err != 0) {  //** The server always ends the list with a 0, so this is an error and not the end
         log_printf(5, "ERROR reading object type!\n");
-        *fname = NULL;
-        *prefix_len = -1;
-        return(-1);
+        goto stream_fail;
     }
 
     //** Last object so return.  A negative type means the server's iterator failed so pass it on as an error
@@ -2264,14 +2340,14 @@ int osrc_next_object(os_object_iter_t *oit, char **fname, int *prefix_len)
     *prefix_len = gop_mq_stream_read_varint(it->mqs, &err);
     if (err != 0) {
         log_printf(5, "ERROR reading prefix_len!");
-        return(-1);
+        goto stream_fail;
     }
 
     //** Read the object name
     n = gop_mq_stream_read_varint(it->mqs, &err);
     if (err != 0) {
         log_printf(5, "ERROR reading object len!");
-        return(-1);
+        goto stream_fail;
     }
     tbx_type_malloc(*fname, char, n+1);
     (*fname)[n] = 0;
@@ -2279,32 +2355,27 @@ int osrc_next_object(os_object_iter_t *oit, char **fname, int *prefix_len)
     if (err != 0) {
         log_printf(5, "ERROR reading fname!");
         tbx_free(*fname);
-        *fname = NULL;
-        return(-1);
+        goto stream_fail;
     }
 
     log_printf(5, "ftype=%d fname=%s prefix_len=%d\n", ftype, *fname, *prefix_len);
 
     if (it->iter_type == OSRC_ITER_ALIST) { //** Now load the fixed attribute list
-        for (i=0; i < it->n_keys; i++) {
-            if (it->v_size[i] < 0) it->val[i] = NULL;
+        for (i=0; i < it->n_keys; i++) {  //** Only values we allocate start out empty.  The caller's own buffers are kept
+            if (it->v_size_initial[i] < 0) it->val[i] = NULL;
         }
 
         for (i=0; i < it->n_keys; i++) {
             n = gop_mq_stream_read_varint(it->mqs, &err);
             if (err != 0) {
                 log_printf(5, "ERROR reading attribute #%d!", i);
-                tbx_free(*fname);
-                *fname = NULL;
-                return(-1);
+                goto alist_fail;
             }
 
             it->v_size[i] = it->v_size_initial[i];
             if (osrc_store_val(it->mqs, n, &(it->val[i]), &(it->v_size[i])) < 0) {
                 log_printf(5, "ERROR reading attribute #%d value!", i);
-                tbx_free(*fname);
-                *fname = NULL;
-                return(-1);
+                goto alist_fail;
             }
             log_printf(15, "val[%d]=%s\n", i, (char *)it->val[i]);
         }
@@ -2316,6 +2387,22 @@ int osrc_next_object(os_object_iter_t *oit, char **fname, int *prefix_len)
     log_printf(5, "END\n");
 
     return(ftype);
+
+alist_fail:  //** None of this object's values go to the caller.  Free the ones made here, not the caller's own buffers
+    for (j=0; j<i; j++) {
+        if ((it->v_size_initial[j] < 0) && (it->val[j] != NULL)) {
+            tbx_free(it->val[j]);
+            it->val[j] = NULL;
+        }
+        it->v_size[j] = it->v_size_initial[j];
+    }
+    tbx_free(*fname);
+
+stream_fail:  //** The stream can't be read past this so there's nothing more
+    *fname = NULL;
+    *prefix_len = -1;
+    it->finished = 1;
+    return(-1);
 }
 
 //***********************************************************************
@@ -2328,7 +2415,7 @@ gop_op_status_t osrc_response_object_iter(void *task_arg, int tid)
     osrc_object_iter_t *it = (osrc_object_iter_t *)task->arg;
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)it->os->priv;
     gop_op_status_t status;
-    int err;
+    int err, err2;
 
     log_printf(5, "START\n");
 
@@ -2342,7 +2429,8 @@ gop_op_status_t osrc_response_object_iter(void *task_arg, int tid)
     //** Parse the status
     status.op_status = gop_mq_stream_read_varint(it->mqs, &err);
     log_printf(15, "op_status=%d\n", status.op_status);
-    status.error_code = gop_mq_stream_read_varint(it->mqs, &err);
+    status.error_code = gop_mq_stream_read_varint(it->mqs, &err2);
+    if (err == 0) err = err2;  //** A bad op_status can't be hidden by a good error_code
     log_printf(15, "error_code%d\n", status.error_code);
 
     if (err != 0) {
@@ -2519,7 +2607,7 @@ os_object_iter_t *osrc_create_object_iter_alist(lio_object_service_fn_t *os, lio
         n += strlen(key[i]);
     }
 
-    bufsize = 4096 + n_keys + 2*n + 1;
+    bufsize = 4096 + n + 20*n_keys;  //** Each key has 2 varints, which take up to 10 bytes each
     tbx_type_malloc(buffer, unsigned char, bufsize);
     do {
         again = 0;
@@ -2614,6 +2702,12 @@ gop_op_status_t osrc_response_open(void *task_arg, int tid)
         tbx_type_malloc_clear(fd, osrc_object_fd_t, 1);
         fd->os = arg->os;
         gop_mq_get_frame(gop_mq_msg_next(task->response), (void **)&data, &(fd->size));
+        if ((fd->size < (int)sizeof(intptr_t)) || (data == NULL)) {  //** The handle is read back as an intptr_t
+            log_printf(0, "ERROR: The open's handle is too short. size=%d\n", fd->size);
+            tbx_free(fd);
+            *(arg->pfd) = NULL;
+            return(gop_failure_status);
+        }
         tbx_type_malloc(fd->data, char, fd->size);
         memcpy(fd->data, data, fd->size);
         OSRC_DEBUG_NOTIFY("OSRC_GOP: id=%s OPEN: fd=%" PRIdPTR " \n", _b64, *(intptr_t *)fd->data);
@@ -2719,15 +2813,13 @@ gop_op_generic_t *osrc_abort_open_object(lio_object_service_fn_t *os, gop_op_gen
 
 
 //***********************************************************************
-// osrc_response_close_object - Handles the response to a clos_object call
+// osrc_response_close_object - Handles the response to a close_object call
 //***********************************************************************
 
 gop_op_status_t osrc_response_close_object(void *task_arg, int tid)
 {
     gop_mq_task_t *task = (gop_mq_task_t *)task_arg;
-    osrc_object_fd_t *fd = (osrc_object_fd_t *)task->arg;
-    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)fd->os->priv;
-
+    OSRC_DEBUG(osrc_object_fd_t *fd = (osrc_object_fd_t *)task->arg;)
     gop_op_status_t status;
 
     log_printf(5, "START\n");
@@ -2739,26 +2831,22 @@ gop_op_status_t osrc_response_close_object(void *task_arg, int tid)
 
     status = gop_mq_read_status_frame(gop_mq_msg_first(task->response), 0);
 
-    //** Quit tracking it
-    gop_mq_ongoing_host_dec(osrc->ongoing, osrc->remote_host, osrc->host_id, osrc->host_id_len);
-
     log_printf(5, "END status=%d %d\n", status.op_status, status.error_code);
-
-    tbx_free(fd->data);
-    tbx_free(fd);
 
     return(status);
 }
 
 //***********************************************************************
-//  osrc_close_object - Closes the object
+// osrc_close_object_fn - Sends the close and waits for it.  The reply handler
+//    isn't called if there's no answer, so the handle is dropped and freed here
+//    either way.  Otherwise this process would keep heartbeating it.
 //***********************************************************************
 
-gop_op_generic_t *osrc_close_object(lio_object_service_fn_t *os, os_fd_t *ofd)
+gop_op_status_t osrc_close_object_fn(void *arg, int id)
 {
-    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
-    osrc_object_fd_t *fd = (osrc_object_fd_t *)ofd;
-    gop_op_generic_t *gop;
+    osrc_object_fd_t *fd = (osrc_object_fd_t *)arg;
+    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)fd->os->priv;
+    gop_op_status_t status;
     mq_msg_t *msg;
 
     log_printf(5, "START fd->size=%d\n", fd->size);
@@ -2772,13 +2860,43 @@ gop_op_generic_t *osrc_close_object(lio_object_service_fn_t *os, os_fd_t *ofd)
 
     OSRC_DEBUG_MQ_PRINTF(msg, "CLOSE: fd=%"PRIdPTR "\n", *(intptr_t *)fd->data);
 
-    //** Make the gop
-    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_close_object, fd, NULL, osrc->timeout);
+    status = gop_sync_exec_status(gop_mq_op_new(osrc->mqc, msg, osrc_response_close_object, fd, NULL, osrc->timeout));
+
+    //** Quit tracking it
+    gop_mq_ongoing_host_dec(osrc->ongoing, osrc->remote_host, osrc->host_id, osrc->host_id_len);
+    tbx_free(fd->data);
+    tbx_free(fd);
+
+    log_printf(5, "END status=%d %d\n", status.op_status, status.error_code);
+
+    return(status);
+}
+
+//***********************************************************************
+//  osrc_close_object - Closes the object
+//***********************************************************************
+
+gop_op_generic_t *osrc_close_object(lio_object_service_fn_t *os, os_fd_t *ofd)
+{
+    lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
+    gop_op_generic_t *gop;
+
+    gop = gop_tp_op_new(osrc->tpc, NULL, osrc_close_object_fn, (void *)ofd, NULL, 1);
     tbx_monitor_obj_label(gop_mo(gop), "OS:CLOSE");
 
-    log_printf(5, "END\n");
-
     return(gop);
+}
+
+//***********************************************************************
+// osrc_response_lock_user - Handles the status response to a user lock
+//***********************************************************************
+
+gop_op_status_t osrc_response_lock_user(void *task_arg, int tid)
+{
+    gop_mq_task_t *task = (gop_mq_task_t *)task_arg;
+    osrc_lock_user_t *arg = (osrc_lock_user_t *)task->arg;
+
+    return(_osrc_response_status(arg->os, task));
 }
 
 //***********************************************************************
@@ -2819,8 +2937,9 @@ gop_op_generic_t *osrc_lock_user_object(lio_object_service_fn_t *os, os_fd_t *of
 
     OSRC_DEBUG_MQ_PRINTF(msg, "OSRC: FLOCK: fd=%" PRIdPTR " mode=%d max_wait=%d\n", *(intptr_t *)fd->data, rw_mode, max_wait);
 
-    //** Make the gop
-    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_status, arg, tbx_free, max_wait + 10);
+    //** Make the gop.  The server gives up on the lock after max_wait, so we wait the normal timeout past that for its
+    //** answer.  If we gave up first, a lock the server grants at the deadline would be held on the handle until it's closed.
+    gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_lock_user, arg, tbx_free, max_wait + osrc->timeout);
     gop_set_private(gop, arg);
 
     return(gop);
@@ -2858,7 +2977,7 @@ gop_op_generic_t *osrc_fsck_object(lio_object_service_fn_t *os, lio_creds_t *cre
 {
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)os->priv;
     int n;
-    unsigned char buf[32];
+    unsigned char buf[32], *sent;
     mq_msg_t *msg;
     gop_op_generic_t *gop;
 
@@ -2871,7 +2990,9 @@ gop_op_generic_t *osrc_fsck_object(lio_object_service_fn_t *os, lio_creds_t *cre
     n = tbx_zigzag_encode(ftype, buf);
     n += tbx_zigzag_encode(resolution, &(buf[n]));
     n += tbx_zigzag_encode(osrc->timeout, &(buf[n]));
-    gop_mq_msg_append_mem(msg, buf, n, MQF_MSG_KEEP_DATA);
+    tbx_type_malloc(sent, unsigned char, n);  //** The message is sent after we return so it can't use buf
+    memcpy(sent, buf, n);
+    gop_mq_msg_append_mem(msg, sent, n, MQF_MSG_AUTO_FREE);
     gop_mq_msg_append_mem(msg, NULL, 0, MQF_MSG_KEEP_DATA);
 
     //** Make the gop
@@ -2955,7 +3076,7 @@ gop_op_status_t osrc_response_fsck_iter(void *task_arg, int tid)
     osrc_fsck_iter_t *it = (osrc_fsck_iter_t *)task->arg;
     lio_osrc_priv_t *osrc = (lio_osrc_priv_t *)it->os->priv;
     gop_op_status_t status;
-    int err;
+    int err, err2;
 
     log_printf(5, "START\n");
 
@@ -2969,7 +3090,8 @@ gop_op_status_t osrc_response_fsck_iter(void *task_arg, int tid)
     //** Parse the status
     status.op_status = gop_mq_stream_read_varint(it->mqs, &err);
     log_printf(15, "op_status=%d\n", status.op_status);
-    status.error_code = gop_mq_stream_read_varint(it->mqs, &err);
+    status.error_code = gop_mq_stream_read_varint(it->mqs, &err2);
+    if (err == 0) err = err2;  //** A bad op_status can't be hidden by a good error_code
     log_printf(15, "error_code%d\n", status.error_code);
 
     if (err != 0) {
@@ -3025,12 +3147,12 @@ os_fsck_iter_t *osrc_create_fsck_iter(lio_object_service_fn_t *os, lio_creds_t *
     //** Make the gop and execute it
     gop = gop_mq_op_new(osrc->mqc, msg, osrc_response_fsck_iter, it, NULL, osrc->timeout);
     err = gop_waitall(gop);
+    gop_free(gop, OP_DESTROY);
     if (err != OP_STATE_SUCCESS) {
         log_printf(5, "ERROR status=%d\n", err);
         tbx_free(it);
         return(NULL);
     }
-    gop_free(gop, OP_DESTROY);
 
     return(it);
 }
@@ -3062,7 +3184,7 @@ void osrc_print_running_config(lio_object_service_fn_t *os, FILE *fd, int print_
 
     if (print_section_heading) fprintf(fd, "[%s]\n", osrc->section);
     fprintf(fd, "type = %s\n", OS_TYPE_REMOTE_CLIENT);
-    fprintf(fd, "os_temp = %s\n", osrc->temp_section);
+    if (osrc->temp_section) fprintf(fd, "os_temp = %s\n", osrc->temp_section);
     fprintf(fd, "remote_address = %s\n", osrc->remote_host_string);
     fprintf(fd, "timeout = %d #seconds\n", osrc->timeout);
     fprintf(fd, "heartbeat = %d #seconds\n", osrc->heartbeat);
@@ -3099,6 +3221,18 @@ void osrc_destroy(lio_object_service_fn_t *os)
     tbx_free(os);
 }
 
+
+//***********************************************************************
+// osrc_check_min - Replaces a time under 1 second with its default and warns
+//***********************************************************************
+
+static void osrc_check_min(int *value, const char *key, int def, const char *section)
+{
+    if (*value >= 1) return;
+    log_printf(0, "WARNING: %s=%d must be at least 1.  Using %d. section=%s\n", key, *value, def, section);
+    fprintf(stderr, "WARNING: %s=%d must be at least 1.  Using %d. section=%s\n", key, *value, def, section);
+    *value = def;
+}
 
 //***********************************************************************
 //  object_service_remote_client_create - Creates a remote client OS
@@ -3140,6 +3274,12 @@ lio_object_service_fn_t *object_service_remote_client_create(lio_service_manager
     osrc->stream_timeout = tbx_inip_get_integer(fd, section, "stream_timeout", osrc_default_options.stream_timeout);
     osrc->spin_interval = tbx_inip_get_integer(fd, section, "spin_interval", osrc_default_options.spin_interval);
     osrc->spin_fail = tbx_inip_get_integer(fd, section, "spin_fail", osrc_default_options.spin_fail);
+
+    //** Times under 1 second would fail every request or send heartbeats non-stop
+    osrc_check_min(&(osrc->timeout), "timeout", osrc_default_options.timeout, section);
+    osrc_check_min(&(osrc->heartbeat), "heartbeat", osrc_default_options.heartbeat, section);
+    osrc_check_min(&(osrc->stream_timeout), "stream_timeout", osrc_default_options.stream_timeout, section);
+    osrc_check_min(&(osrc->spin_interval), "spin_interval", osrc_default_options.spin_interval, section);
     osrc->replace_object = tbx_inip_get_integer(fd, section, "replace_object", osrc_default_options.replace_object);
 
     tbx_apr_pool_create(&osrc->mpool, NULL);
