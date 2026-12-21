@@ -79,7 +79,7 @@ void print_usage(void)
     printf("\n"
            "lio_fuse mount_point [FUSE_OPTIONS] [--lio LIO_COMMON_OPTIONS] [--disable-flock]\n"
            "    --disable-flock           Disable LStore integrated flock() functionality\n"
-           "    --enable_copy_file_range  Enable LStore integrated copy_file_range() functionality\n"
+           "    --enable-copy-file-range  Enable LStore integrated copy_file_range() functionality\n"
            "    --api-low                 Use the FUSE low-level API.\n"
            "    --api-high                Use the FUSE high-level API (default)\n");
     lio_print_options(stdout);

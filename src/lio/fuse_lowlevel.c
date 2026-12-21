@@ -226,22 +226,22 @@ int ll_inode2path(lio_fuse_t *lfs, ex_id_t ino, char *fname, int *ftype, int *fo
 }
 
 //********************************************************
-// ll_new_object_prep - Does the preamble lookup for creating a new object
+// ll_new_object_prep - Makes the path for the name in the parent directory
+//    If verify is set and the parent's path came from the iLUT it's checked with the LServer, since the iLUT
+//    still has the old path if another client renamed the directory.  Then *force_os is set since the path
+//    can't be stale.  Returns 0 on success and 1 if the parent can't be found.
 //********************************************************
 
-int ll_new_object_prep(lio_fuse_t *lfs, fuse_ino_t parent, const char *name, char *path, int *force_os)
+int ll_new_object_prep(lio_fuse_t *lfs, fuse_ino_t parent, const char *name, char *path, int *force_os, int verify)
 {
     int len, ftype;
 
-    //** See if we have a valid parent
+    //** See if we have a valid parent.  If it's not in the iLUT ll_inode2path() already tries the LServer
 retry:
-    if (ll_inode2path(lfs, parent, path, &ftype, force_os) != 0) {
-        if (*force_os == 0) { //** Let's retry but force the data from the LServer
-            *force_os = 1;
-            if (ll_inode2path(lfs, parent, path, &ftype, force_os) != 0) {
-                return(1);
-            }
-        }
+    if (ll_inode2path(lfs, parent, path, &ftype, force_os) != 0) return(1);
+    if ((verify) && (*force_os == 0) && (parent != FUSE_ROOT_ID)) {
+        *force_os = 1;
+        if (ll_inode2path_from_os(lfs, parent, path, &ftype) != 0) return(1);
     }
 
     //** We do so now add the dentry
@@ -264,7 +264,8 @@ retry:
 
 //********************************************************
 // ll_inode2path_dentry - Uses the iLUT dentry table for the lookup
-//   and returns the path along with the child inode
+//   and returns the path along with the child inode.  The parent's path is checked with the LServer
+//   if it came from the iLUT.
 //********************************************************
 
 int ll_inode2path_dentry(lio_fuse_t *lfs, lio_os_authz_local_t *ug, fuse_ino_t parent, const char *name, char *path, ex_id_t *inode, int *ftype, int *force_os)
@@ -275,11 +276,11 @@ int ll_inode2path_dentry(lio_fuse_t *lfs, lio_os_authz_local_t *ug, fuse_ino_t p
 
     //** See if the object already exists
     if (os_inode_lut_dentry_get(lfs->ilut, 1, parent, name, inode, &pinode, ftype, &len, NULL) == 0) {
-        return(ll_new_object_prep(lfs, parent, name, path, force_os));  //** It does so make the path using the dentry in case of hardlinks
+        return(ll_new_object_prep(lfs, parent, name, path, force_os, 1));  //** It does so make the path using the dentry in case of hardlinks
     }
 
     //** No internal match so do the fallback
-    if (ll_new_object_prep(lfs, parent, name, path, force_os) != 0) return(1);
+    if (ll_new_object_prep(lfs, parent, name, path, force_os, 1) != 0) return(1);
 
     //** Do the FS stat call
     err = lio_fs_stat_full(lfs->fs, ug, path, &(fe.attr), ftype, NULL, 1, lfs->no_cache_stat_if_file);
@@ -315,16 +316,39 @@ int ll_fs_stat(lio_fuse_t *lfs, lio_os_authz_local_t *ug, const char *path, stru
 }
 
 //********************************************************
-// ll_object_reply_entry - Adds the object to inode LUT and does he reply
+// ll_inode2path_checked - Same as ll_inode2path() but if the path came from the iLUT the object there has to be
+//    the inode.  The iLUT still has the old path if another client renamed a directory above it, and the old
+//    path could now be something else.  If it's not the inode the path comes from the LServer.
 //********************************************************
 
-void ll_object_reply_entry(lio_fuse_t *lfs, fuse_req_t req, fuse_ino_t parent, const char *name, const char *path, int retry)
+int ll_inode2path_checked(lio_fuse_t *lfs, ex_id_t ino, char *fname, int *ftype, int *force_os)
+{
+    struct stat sbuf;
+    int err, ft;
+
+    err = ll_inode2path(lfs, ino, fname, ftype, force_os);
+    if ((err != 0) || (*force_os != 0) || (ino == FUSE_ROOT_ID)) return(err);
+
+    if ((ll_fs_stat(lfs, NULL, fname, &sbuf, &ft) == 0) && ((ex_id_t)sbuf.st_ino == ino)) return(0);
+
+    *force_os = 1;
+    return((ll_inode2path_from_os(lfs, ino, fname, ftype) == 0) ? 0 : -ENOENT);
+}
+
+//********************************************************
+// ll_object_reply_entry - Adds the object to inode LUT and does he reply
+//    If verify_parent is set and the object's there the parent's path is checked with the LServer, since it came
+//    from the iLUT and could be stale.  If it's changed the object is looked up again using the LServer's path.
+//********************************************************
+
+void ll_object_reply_entry(lio_fuse_t *lfs, fuse_req_t req, fuse_ino_t parent, const char *name, const char *path, int retry, int verify_parent)
 {
     lio_os_authz_local_t ug;
     struct fuse_entry_param fe;
-    ex_id_t hparent;
+    ex_id_t hparent = 0;
     int err, len, ftype, hftype, hlen, force_os, loop;
     char fname[OS_PATH_MAX];
+    char vpath[OS_PATH_MAX];
     char *hde;
 
     loop = 0;
@@ -350,6 +374,20 @@ retry:
     if (err != 0) {
         fuse_reply_err(req, -err);
         return;
+    }
+
+    if ((verify_parent) && (parent != FUSE_ROOT_ID)) {  //** Make sure the parent's path is still the parent's
+        verify_parent = 0;
+        if (ll_inode2path_from_os(lfs, parent, vpath, &hftype) != 0) {
+            fuse_reply_err(req, ENOENT);
+            return;
+        }
+        len = strlen(vpath);
+        snprintf(vpath+len, OS_PATH_MAX-len, "/%s", name);
+        if (strcmp(vpath, path) != 0) {  //** Another client moved it so look it up again where it is now
+            path = vpath;
+            goto retry;
+        }
     }
 
     //** If  we have a hardlink sanity check the preferred dentry still exists
@@ -412,15 +450,16 @@ void ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
     //** See if we have a valid parent
     if ((strcmp(".", name) == 0) || (strcmp("..", name) == 0)) goto direct_lookup;
 
-    if (ll_new_object_prep(lfs, parent, name, path, &force_os) != 0) {
+    if (ll_new_object_prep(lfs, parent, name, path, &force_os, 0) != 0) {  //** Only a name that's found has its parent checked
         notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "WARN-LOOKUP: failed ll_new_object_prep parent=" XIDT " name=%s err=ENOENT force_os=%d\n", parent, name, force_os);
         fuse_reply_err(req, ENOENT);
         return;
     }
 
-    ll_object_reply_entry(lfs, req, parent, name, path, 0);
+    ll_object_reply_entry(lfs, req, parent, name, path, 0, (force_os == 0) ? 1 : 0);
     return;
 
+    if (parent != FUSE_ROOT_ID) force_os = 1;  //** These are rare so always get the path from the LServer in case the iLUT is stale
 direct_lookup:
     //** If we made it here we are doing a direct lookup so we need to get the path and then split it
     err = ll_inode2path(lfs, parent, path, &ftype, &force_os);
@@ -439,6 +478,7 @@ direct_lookup:
             return;
         }
 
+        if (ptr == path) ptr++;  //** The parent's the root directory so keep the "/"
         *ptr = '\0';
     }
 
@@ -544,10 +584,19 @@ void ll_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set, s
 
     if (fd) {
         fname = fd->fh->fname;
+        if (to_set & (FUSE_SET_ATTR_MODE | FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID)) {  //** These go by name so make sure it's still this file
+            if ((ll_fs_stat(lfs, NULL, fname, &sbuf, &ftype) != 0) || ((ex_id_t)sbuf.st_ino != fd->fh->ino)) {
+                if (ll_inode2path_from_os(lfs, fd->fh->ino, path, &ftype) != 0) {
+                    fuse_reply_err(req, ENOENT);
+                    return;
+                }
+                fname = path;
+            }
+        }
     } else {
         //** See if we have a valid inode
 retry:
-        if ((ll_inode2path(lfs, ino, path, &ftype, &force_os) != 0) && (force_os == 1)) {
+        if ((ll_inode2path_checked(lfs, ino, path, &ftype, &force_os) != 0) && (force_os == 1)) {
             fuse_reply_err(req, ENOENT);
             return;
         }
@@ -587,6 +636,9 @@ retry:
     }
 
     err = (fd) ? lio_fs_fstat(lfs->fs, fd, &sbuf) : ll_fs_stat(lfs, &ug, fname, &sbuf, &ftype);
+    if ((err != 0) && (fd)) {  //** Another client could have renamed it so stat where the LServer says it is now, like ll_stat()
+        if (ll_inode2path_from_os(lfs, fd->fh->ino, path, &ftype) == 0) err = ll_fs_stat(lfs, &ug, path, &sbuf, &ftype);
+    }
     if (err != 0) goto oops;
 
     _lfs_hint_release(lfs, &ug);
@@ -595,7 +647,7 @@ retry:
 
 oops:
     _lfs_hint_release(lfs, &ug);
-    if (force_os == 0) { force_os = 1; goto retry; }
+    if ((fd == NULL) && (force_os == 0)) { force_os = 1; goto retry; }  //** The path could be stale.  An open file's isn't
     fuse_reply_err(req, -err);
 }
 
@@ -617,7 +669,7 @@ void ll_listxattr(fuse_req_t req, fuse_ino_t ino,  size_t size)
 
     //** See if we have a valid inode
 retry:
-    if ((ll_inode2path(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_inode2path_checked(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -651,7 +703,10 @@ retry:
         fuse_reply_err(req, ERANGE);
     }
 
-    if (buf != tmpbuf) tbx_free(buf);
+    if (buf != tmpbuf) {
+        tbx_free(buf);
+        TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_FLL_LISTXATTR].finished);
+    }
 }
 
 
@@ -851,7 +906,7 @@ void ll_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size)
 
     //** See if we have a valid inode
 retry:
-    if ((ll_inode2path(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_inode2path_checked(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -899,7 +954,7 @@ void ll_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name, const char *v
 
     //** See if we have a valid inode
 retry:
-    if ((ll_inode2path(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_inode2path_checked(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -926,7 +981,7 @@ void ll_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
 
     //** See if we have a valid inode
 retry:
-    if ((ll_inode2path(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_inode2path_checked(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -954,7 +1009,7 @@ void ll_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 
     //** See if we have a valid inode
 retry:
-    if ((ll_inode2path(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_inode2path_checked(lfs, ino, fname, &ftype, &force_os) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -1170,7 +1225,7 @@ void ll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode)
 
     //** See if we have a valid parent
 retry:
-    if ((ll_new_object_prep(lfs, parent, name, path, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_new_object_prep(lfs, parent, name, path, &force_os, 1) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -1184,7 +1239,7 @@ retry:
         return;
     }
 
-    ll_object_reply_entry(lfs, req, parent, name, path, 1);
+    ll_object_reply_entry(lfs, req, parent, name, path, 1, 0);
 }
 
 //********************************************************
@@ -1201,7 +1256,7 @@ void ll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode, 
 
     //** See if we have a valid parent
 retry:
-    if ((ll_new_object_prep(lfs, parent, name, path, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_new_object_prep(lfs, parent, name, path, &force_os, 1) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -1215,7 +1270,7 @@ retry:
         return;
     }
 
-    ll_object_reply_entry(lfs, req, parent, name, path, 1);
+    ll_object_reply_entry(lfs, req, parent, name, path, 1, 0);
 }
 
 //********************************************************
@@ -1234,7 +1289,7 @@ void ll_symlink(fuse_req_t req, const char *link, fuse_ino_t parent, const char 
 
     //** See if we have a valid parent
 retry:
-    if ((ll_new_object_prep(lfs, parent, newname, path, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_new_object_prep(lfs, parent, newname, path, &force_os, 1) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -1250,7 +1305,7 @@ retry:
         return;
     }
 
-    ll_object_reply_entry(lfs, req, parent, newname, path, 1);
+    ll_object_reply_entry(lfs, req, parent, newname, path, 1, 0);
 }
 
 //********************************************************
@@ -1269,13 +1324,13 @@ void ll_hardlink(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const cha
 
     //** See if we have a valid inode
 retry:
-    if ((ll_inode2path(lfs, ino, oldpath, &ftype, &force_old_os) != 0) && (force_old_os == 1)) {
+    if ((ll_inode2path_checked(lfs, ino, oldpath, &ftype, &force_old_os) != 0) && (force_old_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
 
     //** See if we have a valid parent
-    if ((ll_new_object_prep(lfs, newparent, newname, newpath, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_new_object_prep(lfs, newparent, newname, newpath, &force_os, 1) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -1290,7 +1345,7 @@ retry:
     }
 
     //** This is odd that they want a new entry considering the objects are identical. **QWERT Test this**
-    ll_object_reply_entry(lfs, req, newparent, newname, newpath, 1);
+    ll_object_reply_entry(lfs, req, newparent, newname, newpath, 1, 0);
 }
 
 //********************************************************
@@ -1302,7 +1357,6 @@ void ll_unlink(fuse_req_t req, fuse_ino_t parent, const char *name)
     lio_fuse_t *lfs = _get_lfs_context();
     int err, ftype;
     char fname[OS_PATH_MAX];
-    char *cptr;
     lio_os_authz_local_t ug;
     ex_id_t inode;
     int force_os = 0;
@@ -1316,15 +1370,7 @@ retry:
     }
 
     err = lio_fs_object_remove(lfs->fs, &ug, fname, OS_OBJECT_FILE_FLAG);
-    if (err != 0) { //** We have an error so let's see if it could be a race issue with a .fuse_hidden file
-        cptr = rindex(fname, '/');
-        if (strncmp(cptr, "/.fuse_hidden", 13) == 0) {
-            err = 0;   //** Probably a false positive so go ahead and clear it
-            notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "SOFT_ERROR: Most likely the .fuse_hidden file was deleted on close before FUSE tried. Ignoring. fname=%s\n", fname);
-        }
-    } else {
-        os_inode_lut_dentry_del(lfs->ilut, 1, parent, name);
-    }
+    if (err == 0) os_inode_lut_dentry_del(lfs->ilut, 1, parent, name);
 
     _lfs_hint_release(lfs, &ug);
 
@@ -1355,7 +1401,7 @@ retry:
         return;
     }
 
-    err = lio_fs_object_remove(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, OS_OBJECT_DIR_FLAG);
+    err = lio_fs_object_remove(lfs->fs, &ug, fname, OS_OBJECT_DIR_FLAG);
     _lfs_hint_release(lfs, &ug);
 
     if (err) {
@@ -1396,7 +1442,7 @@ retry:
     _lfs_hint_release(lfs, &ug);  //** The rename gets its own
 
     //** See if we have a valid parent
-    if (ll_new_object_prep(lfs, newparent, newname, newpath, &force_os) != 0) {
+    if (ll_new_object_prep(lfs, newparent, newname, newpath, &force_os, 1) != 0) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -1435,7 +1481,7 @@ void ll_readlink(fuse_req_t req, fuse_ino_t ino)
 
     //** See if we have a valid inode
 retry:
-    if ((ll_inode2path(lfs, ino, path, &ftype, &force_os) != 0) && (force_os == 1)) {
+    if ((ll_inode2path_checked(lfs, ino, path, &ftype, &force_os) != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -1488,9 +1534,11 @@ void ll_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
     int force_os = 0;
     int err;
 
-    //** See if we have a valid inode
+    //** See if we have a valid inode.  A truncate can't be undone so then the path's checked before the open.
+    //** Otherwise the open file's inode is checked after it, which costs nothing
 retry:
-    if ((ll_inode2path(lfs, ino, path, &ftype, &force_os) != 0) && (force_os == 1)) {
+    err = (fi->flags & O_TRUNC) ? ll_inode2path_checked(lfs, ino, path, &ftype, &force_os) : ll_inode2path(lfs, ino, path, &ftype, &force_os);
+    if ((err != 0) && (force_os == 1)) {
         fuse_reply_err(req, ENOENT);
         return;
     }
@@ -1498,13 +1546,19 @@ retry:
     fd = lio_fs_open(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), path, lio_open_flags(fi->flags, 0));
     err = errno;  //** lio_fs_open() sets it on failure
     _lfs_hint_release(lfs, &ug);
-    fi->fh = (uint64_t)fd;
 
     if (fd == NULL) {
         if (force_os == 0) { force_os = 1; goto retry; }
         fuse_reply_err(req, (err > 0) ? err : EREMOTEIO);
         return;
     }
+
+    if ((force_os == 0) && (ino != FUSE_ROOT_ID) && (fd->fh->ino != (ex_id_t)ino)) {  //** The iLUT's path is for something else now
+        lio_fs_close(lfs->fs, fd);
+        force_os = 1;
+        goto retry;
+    }
+    fi->fh = (uint64_t)fd;
 
     lfs_open_cache_reads(lfs, fd, fi->flags);
     fuse_reply_open(req, fi);
@@ -1614,18 +1668,6 @@ void ll_write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size, off_
 }
 
 //********************************************************
-// ll_write_buf - Writes data to a file
-//********************************************************
-
-void ll_write_buf(fuse_req_t req, fuse_ino_t ino, struct fuse_bufvec *bufv, off_t off, struct fuse_file_info *fi)
-{
-//    lio_fuse_t *lfs = _get_lfs_context();
-//    lio_fd_t *fd = (lio_fd_t *)fi->fh;
-//    int err;
-}
-
-
-//********************************************************
 // ll_statfs - Get FS stats
 //********************************************************
 
@@ -1679,7 +1721,7 @@ void ll_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in, struct 
     lio_fuse_t *lfs = _get_lfs_context();
     lio_fd_t *fd_in = (lio_fd_t *)fi_in->fh;
     lio_fd_t *fd_out = (lio_fd_t *)fi_out->fh;
-    int err;
+    ex_off_t err;
 
     if (fd_in == NULL) {
         log_printf(0, "ERROR: Got a null LFS fd_in handle\n");
@@ -1693,6 +1735,7 @@ void ll_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in, struct 
         return;
     }
 
+    if ((lfs->copy_file_range_max > 0) && (len > (size_t)lfs->copy_file_range_max)) len = lfs->copy_file_range_max;  //** The caller loops
     err = lio_fs_copy_file_range(lfs->fs, fd_in, off_in, fd_out, off_out, len);
 
     if (err < 0) {

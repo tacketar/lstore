@@ -1172,15 +1172,9 @@ int lfs_unlink(const char *fname)
     } else {
         err = lio_fs_object_remove(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, OS_OBJECT_FILE_FLAG);
         _lfs_hint_release(lfs, &ug);
-        if (err != 0) { //** We have an error so let's see if it could be a race issue with a .fuse_hidden file
+        if (err != 0) { //** FUSE removes a .fuse_hidden file after the last close, which already removed it, so that's fine
             cptr = rindex(fname, '/');
-            if (strncmp(cptr, "/.fuse_hidden", 13) == 0) {
-                //** The last close removes it before FUSE does so that's expected.  Only note it if it's still there
-                if (lio_fs_exists(lfs->fs, fname) != 0) {
-                    notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "SOFT_ERROR: Unable to remove the .fuse_hidden file. Ignoring. fname=%s err=%d\n", fname, err);
-                }
-                err = 0;
-            }
+            if ((strncmp(cptr, "/.fuse_hidden", 13) == 0) && (lio_fs_exists(lfs->fs, fname) == 0)) err = 0;
         }
     }
 
@@ -1374,6 +1368,7 @@ ssize_t lfs_copy_file_range(const char *path_in,  struct fuse_file_info *fi_in, 
         return(-EBADF);
     }
 
+    if ((lfs->copy_file_range_max > 0) && (size > (size_t)lfs->copy_file_range_max)) size = lfs->copy_file_range_max;  //** The caller loops
     err = lio_fs_copy_file_range(lfs->fs, fd_in, offset_in, fd_out, offset_out, size);
     if (err > 0) lfs_hl_changed(lfs, fd_out->fh->ino, path_out, 1);  //** Other names of a hard linked file
 
@@ -1823,6 +1818,7 @@ void lio_fuse_info_fn(void *arg, FILE *fd)
     fprintf(fd, "mount_point = %s\n", lfs->mount_point);
     fprintf(fd, "enable_osaz_acl_mappings = %d\n", lfs->enable_osaz_acl_mappings);
     fprintf(fd, "enable_copy_file_range = %d\n", lfs->enable_copy_file_range);
+    fprintf(fd, "copy_file_range_max = %s  # 0 is no limit.  It's under 4GiB unless the FUSE protocol is 7.45 or later\n", tbx_stk_pretty_print_double_with_scale(1024, lfs->copy_file_range_max, ppbuf));
     fprintf(fd, "fs_checks_acls = %d  # Should only be 0 if running lio_fuse since the kernel handles ACL checking\n", lfs->fs_checks_acls);
     fprintf(fd, "no_cache_stat_if_file = %d\n", lfs->no_cache_stat_if_file);
     if (lfs->enable_flock) {
@@ -1918,6 +1914,15 @@ void *lfs_init_real(struct fuse_config *fuse_cfg, struct fuse_conn_info *conn, l
     lfs->no_cache_stat_if_file = tbx_inip_get_integer(lfs->lc->ifd, section, "no_cache_stat_if_file", 1);
     lfs->enable_flock = (lfs_fops.flock == NULL) ? 0 : 1;
     lfs->enable_copy_file_range = (lfs_fops.copy_file_range == NULL) ? 0 : 1;
+
+    //** Before FUSE protocol 7.45 the reply to a copy_file_range() has a 32-bit count so each call has to stay under 4GiB.
+    //** Callers loop on a short count.  -1 means pick the default: no limit with 64-bit replies, otherwise 1GiB
+    lfs->copy_file_range_max = tbx_inip_get_integer(lfs->lc->ifd, section, "copy_file_range_max", -1);
+    n = ((conn) && ((conn->proto_major > 7) || ((conn->proto_major == 7) && (conn->proto_minor >= 45)))) ? 1 : 0;  //** 64-bit replies?
+    if (lfs->copy_file_range_max < 0) lfs->copy_file_range_max = (n) ? 0 : 1024*1024*1024;
+    if ((n == 0) && ((lfs->copy_file_range_max == 0) || (lfs->copy_file_range_max > LFS_COPY_FILE_RANGE_32BIT_MAX))) {
+        lfs->copy_file_range_max = LFS_COPY_FILE_RANGE_32BIT_MAX;
+    }
 
 #ifdef FUSE_CAP_WRITEBACK_CACHE
     n = tbx_inip_get_integer(lfs->lc->ifd, section, "enable_writeback_cache", 0);

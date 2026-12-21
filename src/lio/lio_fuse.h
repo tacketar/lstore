@@ -44,9 +44,12 @@ extern "C" {
 struct fuse_conn_info;
 struct lio_fuse_t;
 
+#define LFS_COPY_FILE_RANGE_32BIT_MAX (4294967296LL - 1048576)  //** Largest copy whose count fits a 32-bit FUSE reply, 1MiB aligned
+
 struct lio_fuse_t {
     int enable_osaz_acl_mappings;
     int enable_copy_file_range;
+    int64_t copy_file_range_max;   //** Largest copy_file_range() done in 1 call.  0 means no limit
     int fs_checks_acls;
     int no_cache_stat_if_file;
     int enable_flock;
