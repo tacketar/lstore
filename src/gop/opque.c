@@ -18,6 +18,7 @@
 
 #include <apr_errno.h>
 #include <tbx/apr_pool_wrapper.h>
+#include <tbx/constructor.h>
 #include <apr_thread_cond.h>
 #include <apr_thread_mutex.h>
 #include <stdlib.h>
@@ -140,6 +141,7 @@ void gop_init_opque_system()
     if (tbx_atomic_inc(_opque_counter) == 0) {   //** Only init if needed
         memset(_gop_stats, 0, sizeof(_gop_stats));  //** This is 1st since the rest updates the stats
         _gop_control = tbx_pc_new("gop_control", 50, sizeof(gop_control_t), NULL, gop_control_new, gop_control_free);
+        tbx_exit_guard_hold();  //** The threads started from here on make apr_terminate() at exit unsafe
         gop_dummy_init();
         tbx_atomic_startup();
     }
@@ -156,6 +158,7 @@ void gop_shutdown()
         gop_dummy_destroy();  //** This could still be completing ops so it goes 1st
         tbx_pc_destroy(_gop_control);
         tbx_atomic_shutdown();
+        tbx_exit_guard_release();
 
     }
 }
