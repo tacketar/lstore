@@ -5,8 +5,8 @@ object service. There are C programs that use the LIO API, Python programs that 
 and scripts that set up, run and clean up after them. There are also two long regression runs and a short one.
 
 Unlike the unit tests in `test/`, almost all of these need a working LStore system: a LIO config, a server and two
-directories to work in. The exceptions are `osl`, `lkw`, `osacl`, `osesc` and `osattr` (through `osl.sh`), which run the server's object service
-code inside the test process against a local directory.
+directories to work in. The exceptions are `osl`, `lkw`, `osacl`, `osesc` and `osattr` (through `osl.sh`), and `tc_test` (through `tc.sh`), which run the
+server's object service code inside the test process against a local directory.
 
 **The harness is NOT part of any package.** The CMake build doesn't build or install anything here, so none of it is
 in the RPM, DEB or TGZ packages. A source tarball (`make package_source`) still has these files, but nothing in it
@@ -77,7 +77,7 @@ test/harness/
   *.sh                   Runners and helpers (each one's header says how to use it)
   c/                     The test programs.  build.sh builds every .c file here
   posix/                 POSIX tests in Python, run on a FUSE mount
-  osl/                   Config for the in-process object service (osl.sh)
+  osl/                   Config for the in-process object service (osl.sh, tc.sh)
 
 $HT_WORK/
   bin/                   The built test programs
@@ -221,7 +221,7 @@ minutes of it `lio_rw_test`.
 | `crypt` | `crypt_unit`, then `crypt_test.sh`, about a minute |
 | `linear` | `linear_test.sh`: the linear segment on the depots in 3 setups, and a segment `mk_linear` makes, about 25 seconds |
 | `net` | `ns_test`: encrypted connections when the other end stalls, the handshake, plain clients and reconnects, then line reads (including the IBP client's and the depot's loops), a failed client handshake, `tbx_ns_sock_config()` on a connected stream and a negative timeout, on a local port with no server, about 25 seconds; `chk_test`: stream checksums the way the depot and the IBP client use them, plain and encrypted, with writes in pieces, a stalled reader and a byte corrupted on the wire, about 5 seconds |
-| `mq` | `psk_test`: PSK key text and reloads of a scratch PSK file, with leak checking on, under a second; `mq_sig_test`: ZMQ contexts leave the program's signal handlers alone, under a second; 40 `lio_ls` at once against the server, which all have to work, plus the failed logins in the server's notify log if it can be read, about 15 seconds |
+| `mq` | `psk_test`: PSK key text and reloads of a scratch PSK file, with leak checking on, under a second; `mq_sig_test`: ZMQ contexts leave the program's signal handlers alone, under a second; `mq_iter_test`: listings through the remote object service client in a directory it makes, `mq_iter_<tag>`, one with an attribute glob whose attributes are never read, which the client has to drop from the stream before the next object, and one asking for 2000 attributes, a few seconds; 40 `lio_ls` at once against the server, which all have to work, plus the failed logins in the server's notify log if it can be read, about 15 seconds |
 | `gop` | `gop_test`: gop ops and ques on their own with no server, about 37 seconds |
 | `toolbox` | `thread_pool_test`, and `range_stack_test`, `que_test`, `pigeon_test`, `sl_test`, `isl_test`, `dnsc_test`, `lru_model_test`, `inip_test`, `varint_test`, `direct_io_test` and `test_que` in 2 setups from the LStore build, about 32 seconds. They're skipped if LStore wasn't built with `BUILD_TESTS` |
 | `counters` | `hit_test`, `ppage_test`, `user_test` |
@@ -240,6 +240,7 @@ minutes of it `lio_rw_test`.
 | `escapes` | `osl.sh osesc` plain and through the attribute cache, then `esc.sh normal`: paths, attribute names and attribute links that lead out of where they should, and the path ACLs of what an attribute link leads to. About 15 seconds. See "Paths, attribute names and attribute links that lead out" |
 | `attrs` | `osl.sh osattr` plain and through the attribute cache: attributes that can't be stored, `os.append`, how many names a remove reports, removing a file only if it has the given inode, moving a file onto itself, files linked and removed at once, directories removed or replaced while things are made in them, files looked up while they get their first hard link, and moves that aren't allowed, also with shards |
 | `pacl` | `pacl_test`: the path ACL rules, with no server, a few seconds. See "Object service locks and renames" for it, and for `osacl` and `osrm`, which also use path ACLs |
+| `cache` | `tc.sh` for each `tc_test` case: the attribute cache (`os_timecache`) over the local object service in-process, no server, with leak checking. Its settings (`cleanup_interval`, `path_seq_slots`, `limit_cache` order), updates through attribute links, regex sets and removes, lock, open and remove aborts, iterators, reads racing writes keeping old values out of the cache, attribute link loops, copies onto links, multi-key sets that partly fail, timeouts too big for an int, blocking opens of uncached files, and stats of deep paths racing purges. About 30 seconds. `tc.sh setlink` shows a known limitation (a set through an attribute link the cache hasn't seen leaves the target's cached value until it expires) and fails |
 | `inode_live` | The live server's inode DB. First `system.inode` is set to values shorter than the one before: alone, and after a longer one in the same request, with the parent and without. The server didn't terminate the value, so it used to pick up digits left in its buffer and file the entry under the wrong inode or with a parent that doesn't exist; a FUSE create came out like that. Each one has to resolve through `os.inode.lookup`. Setting an inode another object already has gives the object a new one instead, and setting an object's own inode again keeps it. Then the DB under load: 4 processes make file and directory changes through a FUSE mount (`posix/inode_load.py`): files created, appended to, renamed, moved and removed, a few kept open and written while they're moved, some past 1 MiB, and directories created, renamed, moved and removed with what's in them. Meanwhile the server merges a changelog every few seconds, made the normal way: `lio_inode_mgmt --generate` of the tree, then `--missing` against the live DB. Each changelog also has an entry for every object, and the last round's entries, which are stale by then. When the load stops, with no merge since, the live DB has to match a fresh DB of the tree, the inodes of everything removed have to be gone from it, and `os.inode.lookup` through the server has to give each object's path. Then every entry from every round is merged again and it's all checked again. Each load process checks its directory holds exactly what it made, contents included. Needs your own server: see "The server". `INODE_LIVE_SECS` sets how long the load runs (180) |
 
 ## Known failures

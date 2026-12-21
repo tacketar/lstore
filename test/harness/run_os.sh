@@ -43,6 +43,11 @@
 #**             what a link leads to.  Then esc.sh checks the paths through the server, with and without the cache
 #**   pacl      pacl_test: the path ACL rules with no server.  Which rule a path gets, parsing, printing, the override
 #**             attributes, the read only exnode filter, and reloading the rules while they're in use
+#**   cache     tc_test: the attribute cache (os_timecache) over the local object service in-process, with no server and
+#**             leak checking on, one case at a time through tc.sh.  Its settings, updates through attribute links,
+#**             regex sets and removes, lock, open and remove aborts, iterators, a read racing a write keeping old
+#**             values out, attribute link loops, copies onto links, multi-key sets that partly fail, long timeouts,
+#**             blocking opens of uncached files, and stats of deep paths racing purges.  About a minute
 . "$(dirname "$0")/env.sh"
 
 P=$(ht_prog os_test) || exit 1
@@ -505,7 +510,17 @@ pacl() {
     grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-200
 }
 
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults core inode inode_race create escapes attrs pacl inode_live)
+cache() {
+    echo "=== attribute cache"
+    local c
+    for c in config update regex lock iter getleak mvattr longto openabort rmabort racelist alcycle cplink partial lcbig blockopen prefix; do
+        "$HT_HOME/tc.sh" $c
+    done
+    "$HT_HOME/tc.sh" config ps0
+    "$HT_HOME/tc.sh" config ps7
+}
+
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(suites faults core inode inode_race create escapes attrs pacl cache inode_live)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }

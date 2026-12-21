@@ -47,8 +47,9 @@
 #**             a negative timeout; on a local port with no server), chk_test (stream checksums, plain and encrypted,
 #**             with writes in pieces, a stalled reader and a byte corrupted on the wire)
 #**   mq        psk_test (PSK key text checks and reloads of a scratch PSK file, with leak checking on), mq_sig_test
-#**             (ZMQ contexts leave the program's SIGINT and SIGTERM handlers alone), 40 lio_ls at once against the
-#**             server (each client's ROUTER socket needs its own identity and ZMQ_ROUTER_MANDATORY)
+#**             (ZMQ contexts leave the program's SIGINT and SIGTERM handlers alone), mq_iter_test (listings through
+#**             the remote object service client that leave attributes unread or ask for 2000), 40 lio_ls at once
+#**             against the server (each client's ROUTER socket needs its own identity and ZMQ_ROUTER_MANDATORY)
 #**   gop       gop_test (gop ops and ques on their own with no server: failures of every kind reaching the que, ops
 #**             only running once, ques with 1 task, auto destroy, timed waits, a full portal and threads sharing a que)
 #**   toolbox   from the LStore build (BUILD_TESTS=ON): range_stack_test (the range lists lio_inspect keeps its bad
@@ -266,6 +267,24 @@ mq() {
     if p=$(ht_prog mq_sig_test); then
         echo "mq_sig_test: $(timeout 30 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
         grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+
+    #** Listings through the remote object service client: attributes left unread, and a long attribute list
+    o=$HT_OUT/mq_iter_test.out
+    if p=$(ht_prog mq_iter_test); then
+        local d=$HT_NORMAL/mq_iter_$HT_TAG f ok=1
+        ht_lio lio_rm -rd 5 "@:$d" > /dev/null 2>&1
+        ht_lio lio_mkdir "@:$d" > /dev/null 2>&1 || ok=0
+        for f in a b c; do
+            ht_lio lio_touch "@:$d/$f" > /dev/null 2>&1 && ht_lio lio_setattr -as "user.rc1=v1_$f" -as "user.rc2=v2_$f" "@:$d/$f" > /dev/null 2>&1 || ok=0
+        done
+        if [ $ok = 1 ]; then
+            echo "mq_iter_test: $(ASAN_OPTIONS=$ASAN_OPTIONS:detect_leaks=1 timeout 120 "$p" -c "$HT_CFG" -log "$HT_OUT/mq_iter_test.log" "$d" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: |SUMMARY: ' "$o" | head -2 | tr '\n' ' ')")"
+            grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+        else
+            echo "WRONG: mq_iter_test: couldn't make $d with the files a, b and c"
+        fi
+        ht_lio lio_rm -rd 5 "@:$d" > /dev/null 2>&1
     fi
 
     #** 40 clients logging in at once.  Each lists the normal area, which has to work and list something
