@@ -199,7 +199,7 @@ All three take sections as arguments (`./run_links.sh hl locks`) and run all of 
 | `symdirs` | `hl_test`'s symlinked directory modes: plain, with the attribute cache, with lock mode 2 |
 | `hl` | 22 `hl_test` modes in both areas (`fifo` with FIFOs and sockets turned on), 11 with the attribute cache, 10 with lock mode 2 |
 | `symlinks` | `sym_test` `share` and `fs` in both areas, `psym.sh`, `cpself.sh`, `osrm.sh`, `osl.sh osacl` |
-| `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level, `rmwrite` (a file removed by another process while it's being written) on both APIs, and on low-level in the encrypted area |
+| `open` | `fdops` (every operation on an open file after a rename, remove or replace) on both APIs, `fdrace` on low-level, `other` (open files renamed, replaced, and hard linked then unlinked by another client, the `lio_*` tools) on low-level, `rmwrite` (a file removed by another process while it's being written) on both APIs, and on low-level in the encrypted area |
 | `locks` | `lkwx.sh` `case`, `stress` and `stressflock` against the server, `oscopy.sh` in-process and in both areas |
 
 **`run_io.sh`**: reads, writes, truncates, appends, copies, the cache and the wrapper, about 1 hour, 11
@@ -248,7 +248,8 @@ nor any client printed a sanitizer error.
 | `run_io.sh append`: `appends 2` with `cache-direct` | `rc=124`, timed out, in both areas | Only slow: about 20 appends a second, since each one rereads and rewrites data on the depots. It passes with a longer limit |
 | `run_io.sh cache`: `trunc_test` | Old data reads back after a shrink and regrow | The deferred LUN regrow issue |
 | `lkwx.sh caseflock` (not in the regression runs) | 4 or 5 wrong, all in case 8: `readers behind the one that's closed` | By design over the network: the server's close waits for requests still in progress on the same handle (`os/remote_server.c:1428`), so the closed file's lock request runs to its timeout and the readers behind it time out. In-process (`osl.sh lkw caseflock`) it passes |
-| `fuse_posix.sh other` (not in the regression runs) | 2 wrong: `link, unlink` gives `ENOENT` | Bug 23: the server's inode lookup fails for a hard-linked file once its first name is removed |
+| `run_links.sh open`: `other` on low-level | 2 wrong: `link, unlink` gives `ENOENT` | Bug 23: the server's inode lookup fails for a hard-linked file once its first name is removed. The os/file driver tracks only 1 entry per inode, so it can't follow hard links |
+| `fuse_posix.sh other` on high-level (not in the regression runs) | All 14 wrong: after another client renames or replaces an open file, the handle still uses the old name | The high-level API works by name |
 
 ## Comparing libraries
 

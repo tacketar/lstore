@@ -9,8 +9,9 @@
 #**             cache, then with lock mode 2
 #**   symlinks  sym_test share and fs in both areas, psym.sh, cpself.sh, osrm.sh, and osacl (osl.sh) for what an account
 #**             that can only read an object, or only see its name, can do with it under path ACLs
-#**   open      open files after they're renamed or removed (fdops on both APIs, fdrace on low-level), and files
-#**             removed while they're being written (rmwrite on both APIs, and low-level in the encrypted area)
+#**   open      open files after they're renamed or removed (fdops on both APIs, fdrace on low-level), open files renamed
+#**             or replaced by another client (other on low-level), and files removed while they're being written
+#**             (rmwrite on both APIs, and low-level in the encrypted area)
 #**   locks     lock waits and timeouts against the server (lkwx), and copying attributes between open files (oscopy.sh)
 #** Set HT_SERVER_LOG to the server's output to have it checked for sanitizer errors at the end.  See README.md for the
 #** failures that are known.
@@ -65,6 +66,9 @@ open() {
     echo "=== open files after renames and removes"
     for a in low high; do TMO=900 "$H/fuse_posix.sh" fdops $a normal; done
     TMO=200 "$H/fuse_posix.sh" fdrace low encrypted 60
+    echo "=== open files renamed or replaced by another client"
+    #** The high-level API keeps an open file's name, so it can't follow another client's rename and isn't run
+    TMO=300 "$H/fuse_posix.sh" other low normal
     echo "=== files removed by another process while they're being written"
     for c in "low normal" "high normal" "low encrypted"; do TMO=300 "$H/fuse_posix.sh" rmwrite $c; done
 }
