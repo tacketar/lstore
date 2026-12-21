@@ -4,7 +4,7 @@
 //**   osl.sh osattr tc 0 1        through the attribute cache (os_timecache) over it.  The test adds the options for that
 //** store   An attribute that doesn't fit on the disk, faked with a file size limit, has to fail and keep the value it
 //**         had, alone or with others in the same call, and leave nothing behind.  One set through an attribute link
-//**         changes the target and stays a link.
+//**         changes the target and stays a link.  Every negative size removes the attribute.
 //** append  os.append.<attribute> adds to the attribute, making it if needed, and a failed one adds nothing.
 //** stamp   os.timestamp.<attribute> stores the time and the value given, cut short if it's long, and needs an attribute.
 //** names   A remove reports how many names the file had, and fails if it's already gone.
@@ -66,6 +66,14 @@ static void want(const char *p, const char *key, const char *w, const char *what
     if (v) tbx_free(v);
 }
 
+static void gone(const char *p, const char *key, const char *what)  //** Not there at all, not even with an empty value
+{
+    char *v = NULL; int vs = -1000, ok;
+    ok = OKST(lio_getattr(lio_gc, cr, (char *)p, NULL, (char *)key, (void **)&v, &vs));
+    check(what, ok && (vs < 0), "size %d: %.20s", vs, (v && (vs > 0)) ? v : "");
+    if (v) tbx_free(v);
+}
+
 static int mk(const char *p)
 {
     char ino[32];
@@ -116,6 +124,15 @@ static void store()
     check("setting it with 2 that fit fails", !ok, "%d", ok); want("/f", "user.x", "two", "   the old value is still there"); want("/f", "user.b", "newb", "   the one after it was set");
     check("it fits without the limit", set("/f", "user.x", big, BIG), "%d", 1); want("/f", "user.x", big, "   its value");
     check("an empty value", set("/f", "user.x", "", 0), "%d", 1); want("/f", "user.x", NULL, "   its value");
+
+    printf("Negative sizes remove it\n");
+    {
+        int neg[] = { -1, -2, -3, -14, -1000 }, i; char what[64];
+        for (i=0; i<5; i++) {
+            snprintf(what, sizeof(what), "   a size of %d", neg[i]);
+            check(what, set("/f", "user.r", "x", 1) && set("/f", "user.r", NULL, neg[i]), "%d", 0); gone("/f", "user.r", "      it's gone");
+        }
+    }
 
     printf("Through an attribute link\n");
     mk("/t"); set("/t", "user.v", "target", 6);
