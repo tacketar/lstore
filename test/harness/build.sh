@@ -55,7 +55,7 @@ for n in "${names[@]}"; do
     n=${n%.c}; src=$HT_HOME/c/$n.c
     [ -f "$src" ] || { echo "No $src"; nbad=$((nbad+1)); continue; }
     lfs="-D_FILE_OFFSET_BITS=64"; [[ "$PLAIN" == *" $n "* ]] && lfs=""
-    xinc=""; xlib=""
+    xinc=""; xlib=""; xsrc=""
     if [ "$n" = crypt_unit ]; then
         crypt_code || { nbad=$((nbad+1)); echo "FAILED $n:"; cat "$HT_OUT/build_$n.out"; continue; }
         xinc="-I$HT_BIN $(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
@@ -78,13 +78,27 @@ for n in "${names[@]}"; do
     if [ "$n" = gop_test ]; then
         xinc="$(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/gop/CMakeFiles/gop.dir/flags.make" 2>/dev/null | head -1)"
     fi
+    #** psk_test includes src/lio/authn/psk_server.c and links src/lio/notify.c and src/lio/cred_default.c, which liblio
+    #** doesn't export.  They free strings the toolbox made, so they need liblio's memory tracking define, if it has it
+    if [ "$n" = psk_test ]; then
+        xinc="-I$HT_ROOT/src/lio/authn -I$HT_ROOT/src/ibp -I$HT_BUILD/src/ibp $(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
+        xsrc="$HT_ROOT/src/lio/notify.c $HT_ROOT/src/lio/cred_default.c"
+        xlib="-lsodium -lzmq"
+    fi
     #** core_os_test frees strings liblio made, so it needs the memory tracking define, if liblio has it
     if [ "$n" = core_os_test ]; then
         xinc="$(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
     fi
-    if gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 && \
-       gcc $SAN -g -rdynamic "$HT_BIN/$n.o" -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
-        rm -f "$HT_BIN/$n.o"; echo "built $n"
+    #** Any LStore sources it needs (xsrc) are compiled next to it, as $n.<source>.o
+    objs="$HT_BIN/$n.o"; ok=1
+    gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$src" -o "$HT_BIN/$n.o" > "$HT_OUT/build_$n.out" 2>&1 || ok=0
+    for x in $xsrc; do
+        o="$HT_BIN/$n.$(basename "${x%.c}").o"; objs="$objs $o"
+        [ $ok -eq 1 ] && { gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$x" -o "$o" >> "$HT_OUT/build_$n.out" 2>&1 || ok=0; }
+    done
+    if [ $ok -eq 1 ] && \
+       gcc $SAN -g -rdynamic $objs -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
+        rm -f $objs; echo "built $n"
     else
         nbad=$((nbad+1)); echo "FAILED $n:"; grep -E "error|undefined" "$HT_OUT/build_$n.out" | head -5
     fi

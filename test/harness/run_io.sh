@@ -46,6 +46,9 @@
 #**             IBP client's and the depot's loops, a failed client handshake, sock_config on a connected stream and
 #**             a negative timeout; on a local port with no server), chk_test (stream checksums, plain and encrypted,
 #**             with writes in pieces, a stalled reader and a byte corrupted on the wire)
+#**   mq        psk_test (PSK key text checks and reloads of a scratch PSK file, with leak checking on), mq_sig_test
+#**             (ZMQ contexts leave the program's SIGINT and SIGTERM handlers alone), 40 lio_ls at once against the
+#**             server (each client's ROUTER socket needs its own identity and ZMQ_ROUTER_MANDATORY)
 #**   gop       gop_test (gop ops and ques on their own with no server: failures of every kind reaching the que, ops
 #**             only running once, ques with 1 task, auto destroy, timed waits, a full portal and threads sharing a que)
 #**   toolbox   from the LStore build (BUILD_TESTS=ON): range_stack_test (the range lists lio_inspect keeps its bad
@@ -251,6 +254,37 @@ net() {
         fi
     done
 }
+mq() {
+    echo "=== MQ and PSK logins"
+    local p o t n nbad l0 nl
+    o=$HT_OUT/psk_test.out
+    if p=$(ht_prog psk_test); then   #** Leak checking on: an old PSK table that's never freed only shows up as a leak
+        echo "psk_test: $(ASAN_OPTIONS=$ASAN_OPTIONS:detect_leaks=1 timeout 60 "$p" "$HT_OUT/psk_test.psk" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: |SUMMARY: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+    o=$HT_OUT/mq_sig_test.out
+    if p=$(ht_prog mq_sig_test); then
+        echo "mq_sig_test: $(timeout 30 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+
+    #** 40 clients logging in at once.  Each lists the normal area, which has to work and list something
+    n=40; nbad=0
+    l0=0; nl=$(ht_notify_log) && l0=$(wc -l < "$nl")
+    for t in $(seq $n); do
+        timeout 120 "$HT_LIO_BIN/lio_ls" -c "$HT_CFG" -log "$HT_OUT/mq_ls.$t.log" "@:$HT_NORMAL" > "$HT_OUT/mq_ls.$t.out" 2>&1; echo $? > "$HT_OUT/mq_ls.$t.rc" &
+    done
+    wait
+    for t in $(seq $n); do
+        if [ "$(cat "$HT_OUT/mq_ls.$t.rc")" != 0 ] || [ ! -s "$HT_OUT/mq_ls.$t.out" ] || grep -qa 'Sanitizer' "$HT_OUT/mq_ls.$t.out"; then
+            nbad=$((nbad+1))
+            [ $nbad -le ${LINES_MAX:-3} ] && echo "WRONG: lio_ls #$t rc=$(cat "$HT_OUT/mq_ls.$t.rc"): $(grep -av '^ *$' "$HT_OUT/mq_ls.$t.out" | grep -aiE 'error|fail|Sanitizer' | head -1 | cut -c1-120)"
+        else
+            rm -f "$HT_OUT/mq_ls.$t.out" "$HT_OUT/mq_ls.$t.log" "$HT_OUT/mq_ls.$t.rc"
+        fi
+    done
+    echo "parallel clients: $((n-nbad)) of $n lio_ls worked$( [ -n "$nl" ] && echo ", $(tail -n +$((l0+1)) "$nl" | grep -c 'CREDS_LOGIN: ERROR') failed logins in the server's notify log")"
+}
 gop() {
     echo "=== gop ops and ques"
     local p o=$HT_OUT/gop_test.out
@@ -308,7 +342,7 @@ rw() {
 }
 
 for p in race_test append_test open_test posix_test wrap_test wfifo_test hit_test ppage_test user_test sym_test psym_test; do ht_prog $p > /dev/null || exit 1; done
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear net gop toolbox counters rw)
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear net mq gop toolbox counters rw)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }
