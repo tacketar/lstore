@@ -82,6 +82,7 @@ void *cdef_get_handle(lio_creds_t *c, int *len)
 void cred_default_set_ids(lio_creds_t *c, const char *id, const char *account)
 {
     char buffer[1024], buf2[16384], buf3[512], *login;
+    int err;
     uint64_t pid;
     uid_t uid;
     struct passwd pwd;
@@ -89,10 +90,12 @@ void cred_default_set_ids(lio_creds_t *c, const char *id, const char *account)
 
     //** Get the login
     uid = geteuid();
-    if (getpwuid_r(uid, &pwd, buf2, sizeof(buf2), &r) == 0) {
+    r = NULL;
+    err = getpwuid_r(uid, &pwd, buf2, sizeof(buf2), &r);
+    if ((err == 0) && (r != NULL)) {
         login = r->pw_name;
-    } else {
-        snprintf(buf2, sizeof(buf2), "ERROR(%d, uid=%u)", errno, uid);
+    } else {   //** err is 0 if the UID has no passwd entry
+        snprintf(buf2, sizeof(buf2), "ERROR(%d, uid=%u)", err, uid);
         login = buf2;
     }
 
