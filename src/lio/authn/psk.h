@@ -22,6 +22,9 @@
 #define _AUTHN_PSK_H_
 
 #include <gop/mq.h>
+#include <sodium.h>
+#include <string.h>
+#include <zmq.h>
 #include <gop/mq_ongoing.h>
 #include <lio/authn.h>
 #include <lio/notify.h>
@@ -36,6 +39,9 @@ extern "C" {
 #define AUTHN_TYPE_PSK_SERVER "authn_psk_server"
 
 #define SALT_BYTES 32
+#define PSK_MAX_PACKET (1024*10)   //** Largest login packet before encryption
+#define PSK_KEY_BYTES crypto_secretbox_KEYBYTES  //** Binary key size
+#define PSK_KEY_TEXT_LEN 40        //** Z85 text for a PSK_KEY_BYTES key
 
 #define PSK_CLIENT_AUTHN_KEY      "authn_psk_client"
 #define PSK_CLIENT_AUTHN_KEY_SIZE sizeof(PSK_CLIENT_AUTHN_KEY)
@@ -79,6 +85,21 @@ typedef struct {
     gop_thread_pool_context_t *tpc;
     tbx_notify_t *notify;
 } lio_authn_psk_server_priv_t;
+
+//***********************************************************************
+// psk_key_decode - Decodes the Z85 key text into key which holds
+//    PSK_KEY_BYTES.  Returns 0 on success.  On failure 1 is returned and
+//    key is zeroed and must not be used.
+//***********************************************************************
+
+static inline int psk_key_decode(char *key, const char *text)
+{
+    if ((text == NULL) || (strlen(text) != PSK_KEY_TEXT_LEN) || (zmq_z85_decode((uint8_t *)key, text) == NULL)) {
+        sodium_memzero(key, PSK_KEY_BYTES);
+        return(1);
+    }
+    return(0);
+}
 
 lio_authn_t *authn_psk_client_create(lio_service_manager_t *ess, tbx_inip_file_t *ifd, char *section);
 lio_authn_t *authn_psk_server_create(lio_service_manager_t *ess, tbx_inip_file_t *ifd, char *section);

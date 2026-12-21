@@ -68,6 +68,32 @@ static gop_op_status_t bad_creds_status = {.op_status = OP_STATE_FAILURE, .error
 void apsk_cred_destroy(lio_creds_t *c);
 
 //***********************************************************************
+// _psk_key_free - Wipes and frees an account key
+//***********************************************************************
+
+static void _psk_key_free(char *key, int key_len)
+{
+    if (!key) return;
+    sodium_memzero(key, key_len);
+    tbx_free(key);
+}
+
+//***********************************************************************
+// _psk_ctx_new - Makes an empty PSK context
+//***********************************************************************
+
+static psk_context_t *_psk_ctx_new()
+{
+    psk_context_t *ctx;
+
+    tbx_type_malloc_clear(ctx, psk_context_t, 1);
+    assert_result(tbx_apr_pool_create(&(ctx->mpool), NULL), APR_SUCCESS);
+    ctx->accounts = apr_hash_make(ctx->mpool);
+    ctx->creds = apr_hash_make(ctx->mpool);
+    return(ctx);
+}
+
+//***********************************************************************
 // _psk_destroy -Destroys the PSK context
 //***********************************************************************
 
@@ -87,12 +113,13 @@ void _psk_destroy(lio_authn_t *an)
             if (pc->c.id != NULL) tbx_free(pc->c.id);
             if (pc->c.descriptive_id) tbx_free(pc->c.descriptive_id);
             if (pc->c.account) tbx_free(pc->c.account);
+            if (pc->hb) tbx_free(pc->hb);
             tbx_free(pc);
         }
 
         tbx_stack_free(pa->creds, 0);
         tbx_free(pa->account);
-        tbx_free(pa->key);
+        _psk_key_free(pa->key, pa->key_len);
         tbx_free(pa);
     }
 
@@ -121,20 +148,18 @@ void _psk_load(lio_authn_t *an)
     apr_ssize_t hlen;
     apr_hash_index_t *hi;
     char *psk, *text;
-    int n;
+    int n, err;
 
     fd = tbx_inip_file_read(ap->fname, 1);
     if (!fd) {
         log_printf(0, "ERROR: Can't open the PSK file! fname:%s\n", ap->fname);
         fprintf(stderr, "ERROR: Can't open the PSK file! fname:%s\n", ap->fname);
+        if (!ap->ctx) ap->ctx = _psk_ctx_new();  //** No accounts until the file can be read
         return;
     }
 
     //** Make the new context
-    tbx_type_malloc_clear(ctx, psk_context_t, 1);
-    assert_result(tbx_apr_pool_create(&(ctx->mpool), NULL), APR_SUCCESS);
-    ctx->accounts = apr_hash_make(ctx->mpool);
-    ctx->creds = apr_hash_make(ctx->mpool);
+    ctx = _psk_ctx_new();
 
     ig = tbx_inip_group_first(fd);
     while (ig != NULL) {
@@ -150,20 +175,28 @@ void _psk_load(lio_authn_t *an)
                 ele = tbx_inip_ele_next(ele);
             }
 
-            if (account && etpsk) { //** Got a valid entry
+            if ((account) && (etpsk) && (apr_hash_get(ctx->accounts, account, APR_HASH_KEY_STRING))) {  //** Already have it
+                log_printf(0, "ERROR: Duplicate section for account %s!  Using the first one. fname:%s\n", account, ap->fname);
+                fprintf(stderr, "ERROR: Duplicate section for account %s!  Using the first one. fname:%s\n", account, ap->fname);
+            } else if (account && etpsk) { //** Got a valid entry
                 //** Convert the PSK to binary
                 text = tbx_stk_unescape_text('\\', etpsk);
-                n = strlen(text);
-                tbx_type_malloc_clear(psk, char, n);  //** The actual size needed is 0.8*strlen(text)+1
-                zmq_z85_decode((unsigned char *)psk, text);
-                n = 0.8*n;
-                tbx_free(text);
+                tbx_type_malloc_clear(psk, char, PSK_KEY_BYTES);
+                n = PSK_KEY_BYTES;
+                err = psk_key_decode(psk, text);
+                sodium_memzero(text, strlen(text)); tbx_free(text);
+                if (err) {  //** A bad key would decode to all zeros, which anyone could use
+                    log_printf(0, "ERROR: Bad key for account %s!  It should be %d characters of Z85 text.  Skipping it. fname:%s\n", account, PSK_KEY_TEXT_LEN, ap->fname);
+                    fprintf(stderr, "ERROR: Bad key for account %s!  It should be %d characters of Z85 text.  Skipping it. fname:%s\n", account, PSK_KEY_TEXT_LEN, ap->fname);
+                    _psk_key_free(psk, n);
+                    goto next;
+                }
 
                 //** See if it exists in the old context
                 a = (ap->ctx) ? apr_hash_get(ap->ctx->accounts, account, APR_HASH_KEY_STRING) : NULL;
                 if (a) {  //** It's in the old table
                     if ((n == a->key_len) && (memcmp(a->key, psk, n) == 0)) {  //** And the PSK's are the same so just move everything over
-                        tbx_free(psk);
+                        _psk_key_free(psk, n);
                         apr_hash_set(ctx->accounts, a->account, APR_HASH_KEY_STRING, a);  //** Add it to the new one
                         apr_hash_set(ap->ctx->accounts, a->account, APR_HASH_KEY_STRING, NULL);  //** Add remove it from the old one
 
@@ -180,7 +213,7 @@ void _psk_load(lio_authn_t *an)
                             apr_hash_set(ap->ctx->accounts, a->account, APR_HASH_KEY_STRING, NULL);  //** Add remove it from the old one
                             tbx_stack_free(a->creds, 0);
                             tbx_free(a->account);
-                            tbx_free(a->key);
+                            _psk_key_free(a->key, a->key_len);
                             tbx_free(a);
                         }
                         a = NULL;
@@ -199,19 +232,28 @@ void _psk_load(lio_authn_t *an)
             }
         }
 
+next:
         ig = tbx_inip_group_next(ig);
     }
 
     tbx_inip_destroy(fd);
 
-    //** Handle the remainders by flagging them to be purged
+    //** Handle the remainders.  Ones without creds are removed now and the rest are flagged to be
+    //** purged when their last creds are destroyed.
     if (ap->ctx) {
-        if (apr_hash_count(ap->ctx->accounts) > 0) {
-            for (hi=apr_hash_first(NULL, ap->ctx->accounts); hi != NULL; hi = apr_hash_next(hi)) {
-                apr_hash_this(hi, NULL, &hlen, (void **)&a);
+        for (hi=apr_hash_first(NULL, ap->ctx->accounts); hi != NULL; hi = apr_hash_next(hi)) {
+            apr_hash_this(hi, NULL, &hlen, (void **)&a);
+            if (tbx_stack_count(a->creds) == 0) {
+                apr_hash_set(ap->ctx->accounts, a->account, APR_HASH_KEY_STRING, NULL);  //** Deleting the current entry is safe
+                tbx_stack_free(a->creds, 0);
+                tbx_free(a->account);
+                _psk_key_free(a->key, a->key_len);
+                tbx_free(a);
+            } else {
                 a->old_ctx = ap->ctx;
             }
-        } else { //** We can go ahead and clean up
+        }
+        if (apr_hash_count(ap->ctx->accounts) == 0) { //** Nothing left so we can go ahead and clean up
             tbx_apr_pool_destroy(ap->ctx->mpool);
             tbx_free(ap->ctx);
         }
@@ -229,11 +271,12 @@ void *psk_check_thread(apr_thread_t *th, void *data)
     lio_authn_psk_server_priv_t *ap = an->priv;
     apr_time_t dt;
     struct stat sbuf;
-    time_t modify_time;
+    struct timespec modify_time;
+    off_t modify_size;
 
     tbx_monitor_thread_create(MON_MY_THREAD, "psk_check_thread: Monitoring file=%s", ap->fname);
     dt = apr_time_from_sec(ap->check_interval);
-    sbuf.st_mtime = 0; stat(ap->fname, &sbuf); modify_time = sbuf.st_mtime;
+    memset(&sbuf, 0, sizeof(sbuf)); stat(ap->fname, &sbuf); modify_time = sbuf.st_mtim; modify_size = sbuf.st_size;
 
     apr_thread_mutex_lock(ap->lock);
     do {
@@ -242,8 +285,8 @@ void *psk_check_thread(apr_thread_t *th, void *data)
         if (stat(ap->fname, &sbuf) != 0) {
             tbx_monitor_thread_message(MON_MY_THREAD, "ERROR: PSK file missing!");
             log_printf(1, "PSK file missing!!! Using old definition. fname=%s\n", ap->fname);
-        } else if (modify_time != sbuf.st_mtime) {  //** File changed so reload it
-            modify_time = sbuf.st_mtime;
+        } else if ((modify_time.tv_sec != sbuf.st_mtim.tv_sec) || (modify_time.tv_nsec != sbuf.st_mtim.tv_nsec) || (modify_size != sbuf.st_size)) {  //** File changed so reload it
+            modify_time = sbuf.st_mtim; modify_size = sbuf.st_size;
             tbx_monitor_thread_message(MON_MY_THREAD, "Reloading");
             _psk_load(an);  //** Do a quick check and see if the file has changed
         }
@@ -294,7 +337,6 @@ lio_creds_t *apsk_cred_init(lio_authn_t *an, int type, void **args)
             apr_thread_mutex_unlock(ap->lock);
             return(NULL);
         }
-        apr_thread_mutex_unlock(ap->lock);
 
         tbx_type_malloc_clear(pc, psk_creds_t, 1);
         cred_default_init(&(pc->c), NULL, NULL);
@@ -303,7 +345,7 @@ lio_creds_t *apsk_cred_init(lio_authn_t *an, int type, void **args)
         pc->c.priv = pc;
         pc->c.destroy = apsk_cred_destroy;
         if (pc->c.id) tbx_free(pc->c.id);
-        sprintf(buf, "%s:INTERNAL", ca);
+        snprintf(buf, sizeof(buf), "%s:INTERNAL", ca);
         pc->c.id = tbx_stk_strdup(ca); pc->c.id_len = strlen(ca);
         if (pc->c.account) tbx_free(pc->c.account);
         pc->c.account = tbx_stk_strdup(ca); pc->c.account_len = strlen(ca);
@@ -317,6 +359,7 @@ lio_creds_t *apsk_cred_init(lio_authn_t *an, int type, void **args)
         pc->ele = tbx_stack_get_current_ptr(a->creds);
         apr_hash_set(ap->ctx->creds, pc->c.handle, pc->c.handle_len, pc);
         c = &(pc->c);
+        apr_thread_mutex_unlock(ap->lock);  //** Held so a login or reload can't change the tables underneath us
     }
     return(c);
 }
@@ -362,7 +405,7 @@ void apsk_cred_destroy(lio_creds_t *c)
             if (tbx_stack_count(a->creds) == 0) {
                 apr_hash_set(ctx->accounts, a->account, APR_HASH_KEY_STRING, NULL);
                 tbx_free(a->account);
-                tbx_free(a->key);
+                _psk_key_free(a->key, a->key_len);
                 tbx_stack_free(a->creds, 0);
                 tbx_free(a);
 
@@ -381,7 +424,19 @@ void apsk_cred_destroy(lio_creds_t *c)
 }
 
 //***********************************************************************
-// apsk_login - Does the Actual AuthN
+// apsk_frame_is_string - Returns 1 if the frame data is a NULL terminated
+//    string that fits in the frame and 0 otherwise.
+//***********************************************************************
+
+static int apsk_frame_is_string(const char *s, int len)
+{
+    return(((s) && (len > 0) && (s[len-1] == '\0')) ? 1 : 0);
+}
+
+//***********************************************************************
+// apsk_login - Does the Actual AuthN.  The id and did have to be NULL
+//    terminated strings and the encrypted packet no bigger than the
+//    client can send.
 //***********************************************************************
 
 lio_creds_t *apsk_login(lio_authn_t *an, char *id, int id_len, char *did, int did_len, char *encrypted, int encrypted_len, char *nonce, int nonce_len, char **nonce_new, char **p_new, int *p_len)
@@ -391,7 +446,10 @@ lio_creds_t *apsk_login(lio_authn_t *an, char *id, int id_len, char *did, int di
     psk_account_t *a;
     lio_creds_t *c = NULL;
     int n;
-    char decrypted[encrypted_len+1024];
+    char decrypted[PSK_MAX_PACKET+1024];
+
+    if ((!apsk_frame_is_string(id, id_len)) || (!apsk_frame_is_string(did, did_len))) return(NULL);
+    if ((encrypted_len < 0) || (encrypted_len > (int)(PSK_MAX_PACKET + crypto_secretbox_MACBYTES))) return(NULL);
 
     apr_thread_mutex_lock(ap->lock);
     a = apr_hash_get(ap->ctx->accounts, id, APR_HASH_KEY_STRING);
@@ -584,15 +642,17 @@ void apsk_authn_cb(void *arg, gop_mq_task_t *task)
         gop_mq_get_frame(fhb, (void **)&hb, &hb_len);
         pc = c->priv;
         apr_thread_mutex_lock(ap->lock);
-        pc->hb = tbx_stk_strdup(hb);
+        tbx_type_malloc(pc->hb, char, hb_len+1);  //** The frame isn't NULL terminated so copy it by length
+        if (hb_len > 0) memcpy(pc->hb, hb, hb_len);
+        pc->hb[hb_len] = '\0';
         pc->hb_len = hb_len;
         pc->count++;  //** The ongoing entry's reference.  See _apsk_cred_logout().
         apr_thread_mutex_unlock(ap->lock);
         gop_mq_ongoing_add(ap->ongoing, 1, hb, hb_len, ONGOING_PTR2KEY(c), (void *)c, (gop_mq_ongoing_fail_fn_t)apsk_cred_logout_ongoing_gop, an, NULL, NULL);
         gop_mq_frame_destroy(fhb);
     } else {
-        if (id_len == 0) id = "NULL";
-        if (did_len == 0) did = "NULL";
+        if (!apsk_frame_is_string(id, id_len)) id = "NULL";
+        if (!apsk_frame_is_string(did, did_len)) did = "NULL";
         notify_printf(ap->notify, 1, NULL, "CREDS_LOGIN: ERROR: Failed login!!!  cred_id=%s cred_did=%s\n", id, did);
         gop_mq_frame_destroy(mq_msg_pop(msg));  //** This has the heartbeat from for tracking which we don't need on failure
         status = bad_creds_status;
@@ -679,31 +739,28 @@ void apsk_logout_cb(void *arg, gop_mq_task_t *task)
 void apsk_server_accounts_print_running_config(lio_authn_t *an, FILE *fd)
 {
     lio_authn_psk_server_priv_t *ap = an->priv;
-    psk_context_t *ctx = ap->ctx;
+    psk_context_t *ctx;
     apr_ssize_t hlen;
     apr_hash_index_t *hi;
     psk_account_t *pa;
     psk_creds_t *pc;
-    char key_z85[128];
-    char *key_escaped;
-    int n;
+    unsigned char fp[8];
+    char fp_hex[2*sizeof(fp)+1];
 
     fprintf(fd, "#----------------PSK Accounts start------------------\n");
 
     apr_thread_mutex_lock(ap->lock);
+    ctx = ap->ctx;  //** A reload can replace it so only look at it while locked
     for (hi=apr_hash_first(NULL, ctx->accounts); hi != NULL; hi = apr_hash_next(hi)) {
         apr_hash_this(hi, NULL, &hlen, (void **)&pa);
         fprintf(fd, "[account-%s]\n", pa->account);
-        zmq_z85_encode(key_z85, (unsigned char *)pa->key, pa->key_len);
-        key_escaped = tbx_stk_escape_text(TBX_INIP_ESCAPE_CHARS, '\\', key_z85);
-        n = strlen(key_escaped);
-        if (n<40) {
-            fprintf(fd, "ERROR: Key is to short! encrypted keylen=%d\n", pa->key_len);
-        } else {
-            key_escaped[8] = '\0';
-            fprintf(fd, "key=%s...%s\n", key_escaped, key_escaped + n - 8);
+        if (pa->key_len != PSK_KEY_BYTES) {
+            fprintf(fd, "#ERROR: Key is the wrong size! keylen=%d\n", pa->key_len);
+        } else {  //** Only a fingerprint so no key material lands in the dump
+            crypto_generichash(fp, sizeof(fp), (unsigned char *)pa->key, pa->key_len, NULL, 0);
+            sodium_bin2hex(fp_hex, sizeof(fp_hex), fp, sizeof(fp));
+            fprintf(fd, "key_fingerprint = %s  #BLAKE2b-64 of the key\n", fp_hex);
         }
-        tbx_free(key_escaped);
         tbx_stack_move_to_top(pa->creds);
         while ((pc = tbx_stack_get_current_data(pa->creds)) != NULL) {
             fprintf(fd, "creds=%s\n", an_cred_get_descriptive_id(&(pc->c), NULL));
@@ -751,6 +808,7 @@ void authn_psk_server_destroy(lio_authn_t *an)
     lio_authn_psk_server_priv_t *ap = an->priv;
     apr_status_t value;
 
+    apr_thread_mutex_lock(ap->lock);
     ap->shutdown = 1;
     apr_thread_cond_broadcast(ap->cond);
     apr_thread_mutex_unlock(ap->lock);
@@ -795,7 +853,12 @@ lio_authn_t *authn_psk_server_create(lio_service_manager_t *ess, tbx_inip_file_t
     ap->section = tbx_stk_strdup(section);
     ap->fname = tbx_inip_get_string(ifd, section, "fname", "psk.cfg");  //** Get the file to monitor
     ap->check_interval = tbx_inip_get_integer(ifd, section, "check_interval", 60);
-    ap->ongoing_interval = tbx_inip_get_integer(ifd, section, "check_interval", 60);
+    if (ap->check_interval < 1) {  //** 0 would have the check thread spin
+        log_printf(0, "WARNING: check_interval=%d is too small.  Using 60 seconds\n", ap->check_interval);
+        fprintf(stderr, "WARNING: check_interval=%d is too small.  Using 60 seconds\n", ap->check_interval);
+        ap->check_interval = 60;
+    }
+    ap->ongoing_interval = tbx_inip_get_integer(ifd, section, "ongoing_interval", 60);
     ap->hostname = tbx_inip_get_string(ifd, section, "address", NULL);
 
     //** Make the locks and cond variables
