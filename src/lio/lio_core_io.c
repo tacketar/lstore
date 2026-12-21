@@ -1326,10 +1326,7 @@ int lio_adjust_data_tier(lio_fd_t *fd, ex_off_t new_size, int do_lock)
 //    If someone else was changing tiers we wait for them and then look again,
 //    since another change can get in before we have the lock back.  Only a move
 //    into the metadata can wait.  A move into the segment never does, since
-//    nothing's in flight while the data's in the metadata.  Before, a local2lio
-//    copy with truncate failed if, while it waited for another move into the
-//    metadata, a write moved the data back to the segment, and a truncate left
-//    the small file in the segment.
+//    nothing's in flight while the data's in the metadata.
 //
 //    NOTE: Assumes the fh lock is held.  Use lio_set_data_tier if it isn't.
 //*************************************************************************
@@ -2429,7 +2426,7 @@ gop_op_generic_t *lio_read_ex_gop_wq(lio_rw_op_t *op)
     ex_off_t total;
 
     //** Handle some edge cases using the old method.  That includes a range longer than the buffer, which the queue can't do.
-    //** The queue only takes 1 range.  lio_read_ex_gop() handles no ranges, but with 0 it used to read iov[0] anyway.
+    //** The queue only takes 1 range.
     if (op->n_iov != 1) return(lio_read_ex_gop_aio(op));
 
     tbx_tbuf_var_init(&tv);
@@ -2446,10 +2443,7 @@ gop_op_generic_t *lio_read_ex_gop_wq(lio_rw_op_t *op)
 //    others that take a size do that much and return the short count, like Linux.  The *_ex calls take a list of ranges
 //    and some callers only check the status, so if they ask for more they fail with EINVAL instead of doing part of it.
 //    A negative length fails with EINVAL too, and so does a negative number of ranges, like pwritev() with a negative
-//    count.  lio_write_ex() returned 0 for that.  So does a range at a negative offset or one ending past the biggest
-//    offset, like preadv() and pwritev().  Its end wrapped and looked like it was before the end of the file.  Data
-//    stored as metadata said it was written and wasn't, grew the file with 0's, or said it was read and left the
-//    buffer as it was.  Data in the segment would get the bad offset.
+//    count.  So does a range at a negative offset or one ending past the biggest offset, like preadv() and pwritev().
 //*************************************************************************
 
 static gop_op_generic_t *_lio_rw_too_big(lio_fd_t *fd, int n_iov, ex_tbx_iovec_t *iov)
@@ -2548,8 +2542,7 @@ static gop_op_generic_t *_lio_buffer_short(lio_fd_t *fd, ex_off_t total, tbx_tbu
 
 //*************************************************************************
 // _lio_iov_bad - lio_readv() and lio_writev() take an iovec list and the size to do.  A negative count fails with
-//    EINVAL, like readv().  So does a size bigger than the iovecs hold, like a short buffer for lio_write_ex().  Before,
-//    a negative count made the op too small for what was stored in it, and the I/O ran past the iovecs.  A size
+//    EINVAL, like readv().  So does a size bigger than the iovecs hold, like a short buffer for lio_write_ex().  A size
 //    smaller than the iovecs is fine and just that much is done.  The size has already been checked that it's not negative.
 //*************************************************************************
 
@@ -2592,8 +2585,7 @@ static gop_op_generic_t *_lio_cant_read(lio_fd_t *fd)
 
 //*************************************************************************
 // _lio_end_bad - Returns 1 if a read or write of size bytes at off, which isn't negative, ends past the biggest offset.
-//    Like pread(), pwrite() and the others it fails with EINVAL.  Its end wrapped, so data stored as metadata said it was
-//    written and wasn't, the file position went negative, and data in the segment would get the bad offset.
+//    Like pread(), pwrite() and the others it fails with EINVAL.
 //*************************************************************************
 
 static int _lio_end_bad(ex_off_t off, ex_off_t size)
@@ -2743,8 +2735,7 @@ static gop_op_generic_t *_lio_read_ex_bad(lio_fd_t *fd, int n_iov, tbx_tbuf_t *b
 // _lio_read_ex_eof - lio_read_ex() stops at the end of the file like pread().  The ranges are read in order until one
 //    reaches past the end.  That one is cut off there and the rest aren't read, so the count is how much of the buffer
 //    past boff has data, with nothing after it, like pread()'s short count.  A read starting at or past the end returns 0.
-//    Before, data stored as metadata read 0's past the end and returned the full count, and data in the segment
-//    failed with EIO.  It returns the number of ranges to read and the cut off length of the last one in *last_len, or
+//    It returns the number of ranges to read and the cut off length of the last one in *last_len, or
 //    -1 if none was cut off.  The size is checked when the op is made.  A FIFO or socket has no size so it's left alone.
 //*************************************************************************
 
@@ -2840,7 +2831,7 @@ gop_op_generic_t *lio_readv_gop(lio_fd_t *fd, tbx_iovec_t *iov, int n_iov, ex_of
         if (offset < 0) return(_lio_rw_fail_gop(fd, 0, offset));
         at_pos = 1;
     } else {
-        if (_lio_end_bad(off, size)) return(_lio_rw_fail_gop(fd, 0, -EINVAL));  //** It returned 0 like it was past the end
+        if (_lio_end_bad(off, size)) return(_lio_rw_fail_gop(fd, 0, -EINVAL));  //** Like pread(), it isn't treated as past the end
         offset = off;
         n = lio_size(fd) - offset;
         if (size > n) size = n;
@@ -2915,7 +2906,7 @@ int _lio_read_gop(lio_rw_op_t *op, lio_fd_t *fd, char *buf, ex_off_t size, off_t
         if (off < 0) return(off);  //** It ends past the biggest offset.  See _lio_end_bad()
         _lio_pos_record(op, off, n);
     } else {
-        if (_lio_end_bad(user_off, size)) return(-EINVAL);  //** It returned 0 like it was past the end
+        if (_lio_end_bad(user_off, size)) return(-EINVAL);  //** Like pread(), it isn't treated as past the end
         off = user_off;
         n = ssize - off;
         if (n > size) n = size;
@@ -3187,9 +3178,7 @@ int lio_write(lio_fd_t *fd, char *buf, ex_off_t size, off_t off, lio_segment_rw_
 //***********************************************************************
 // _lio_cp_bufsize - The copies take an optional buffer and its size.  Without a buffer one's made that size, or
 //    LIO_COPY_BUFSIZE if it's 0 or less.  One smaller than LIO_COPY_BUFSIZE_MIN, including a size of 0 or less, can't
-//    be used, so one's made with the default size instead.  Before, a buffer with a size of 0 or less was used as if
-//    it had the default size, writing past it, and local2local with a size of 1 copied nothing and said it worked.
-//    Returns the size to use and sets *mine if the copy has to make the buffer, and free it.
+//    be used, so one's made with the default size instead.  Returns the size to use and sets *mine if the copy has to make the buffer, and free it.
 //***********************************************************************
 
 static ex_off_t _lio_cp_bufsize(char *buffer, ex_off_t bufsize, int *mine)
@@ -3219,13 +3208,10 @@ typedef struct {
 //***********************************************************************
 // _lio_cp_range_bad - The copies to or from an LStore file take an offset in it and a length, which is -1 for all of
 //    it.  Like pread() and pwrite(), a negative offset is EINVAL.  So is any other negative length, or a range that runs
-//    past the biggest offset there is.  Before, a negative offset on a small file stored as metadata copied from or into
-//    the memory in front of its data, like lio_get or lio_put with -o, and a negative length tried to allocate a
-//    negative size.  lio2lio has 2 offsets.  The others pass 0 for the 2nd.
+//    past the biggest offset there is.  lio2lio has 2 offsets.  The others pass 0 for the 2nd.
 //
 //    Before it, like a read or write, a copy from an LStore handle that wasn't opened for reading, or into one that
-//    wasn't opened for writing, is EBADF.  See _lio_cant_read() and _lio_cant_write().  Before, the copies didn't look,
-//    so a read only handle could be copied into.  lio_fs_copy_file_range() checks its own, and also turns down a
+//    wasn't opened for writing, is EBADF.  See _lio_cant_read() and _lio_cant_write().  lio_fs_copy_file_range() checks its own, and also turns down a
 //    destination opened for appending, like copy_file_range().
 //***********************************************************************
 
@@ -3487,8 +3473,8 @@ gop_op_status_t lio_cp_local2lio_fn(void *arg, int id)
         }
     }
 
-    //** Now that a normal file's length is known it can't go past the biggest a file can be, like lio2lio.  Before, only
-    //** where it started was checked when it was -1.  See _lio_cp_dest_past_max().  A pipe's isn't known so it can.
+    //** Now that a normal file's length is known it can't go past the biggest a file can be, like lio2lio.
+    //** See _lio_cp_dest_past_max().  A pipe's isn't known so it can.
     if ((op->len > 0) && (op->len > lfh->lc->max_file_size - op->offset)) {
         log_printf(1, "ERROR: The copy goes past max_file_size! fname=%s offset=" XOT " len=" XOT " max=" XOT "\n", op->dlfd->path, op->offset, op->len, lfh->lc->max_file_size);
         _op_set_status(status, OP_STATE_FAILURE, -EFBIG);
@@ -3854,6 +3840,13 @@ gop_op_status_t lio_cp_lio2lio_fn(void *arg, int id)
         op->len = ssize - op->offset;
         if (op->len < 0) op->len = 0;
     }
+    if ((sfh == dfh) && (op->len > 0) && (op->offset < op->offset2 + op->len) && (op->offset2 < op->offset + op->len)) {
+        //** The same file with overlapping ranges is EINVAL, like copy_file_range().  The copy goes forward in chunks so it
+        //** would overwrite source data before reading it, and the clone below would empty the file it's copying.
+        log_printf(1, "ERROR: The copy's ranges overlap in the same file! fname=%s offset=" XOT " offset2=" XOT " len=" XOT "\n", op->dlfd->path, op->offset, op->offset2, op->len);
+        _op_set_status(status, OP_STATE_FAILURE, -EINVAL);
+        return(status);  //** Nothing's been changed so the destination isn't flagged as modified
+    }
     if ((op->len == 0) && (op->truncate == 0)) {  //** Nothing to copy so leave the destination alone
         status = gop_success_status;
         goto finished;
@@ -4117,8 +4110,7 @@ static FILE *_cp_local_dest_open(lio_cp_file_t *cp, int *already_exists, int *cr
 //*************************************************************************
 // _cp_local_dest_close_failed - Closing a local destination can fail, and the copy with it.  The data's written
 //    straight to the descriptor, so the close is where a write error the file system put off shows up, like on NFS.
-//    Before, it was ignored, so the copy said it worked and a destination we made with part of the data was kept.
-//    Like cp, it's an error.
+//    Like cp, it's an error, and a destination we made is removed.
 //*************************************************************************
 
 static void _cp_local_dest_close_failed(lio_cp_file_t *cp)
@@ -4570,8 +4562,8 @@ ex_off_t lio_seek(lio_fd_t *fd, ex_off_t offset, int whence)
         return((moveto < 0) ? -ERANGE : moveto);
     case (SEEK_END) :  //** Small files are kept in the metadata so the segment can be empty.  lio_size() handles that
         moveto = lio_size(fd);
-        //** Past the biggest offset is out of range too.  It's checked before adding since the sum wrapped, which C
-        //** doesn't define.  It only came back negative, and out of range, by luck.
+        //** Past the biggest offset is out of range too.  It's checked before adding since the sum would overflow, which C
+        //** doesn't define.
         if ((moveto > 0) && (offset > EX_OFF_MAX - moveto)) return(-ERANGE);
         moveto += offset;
         break;
