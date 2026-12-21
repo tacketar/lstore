@@ -104,6 +104,7 @@ int main(int argc, char **argv)
     lio_fuse_init_args_t lio_args;
     int fuse_argc;
     char **fuse_argv;
+    char *mount_real;
 
     if (argc < 2 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
         print_usage();
@@ -141,6 +142,12 @@ int main(int argc, char **argv)
         }
     }
 
+    //** Symlink targets are matched against the mount point as text and the kernel gives paths through the mount
+    //** using its real path, so use that.  It has to be done before the mount since doing it once it's up would
+    //** go through this mount.  If it can't be resolved it's used as is.
+    mount_real = realpath(lio_args.mount_point, NULL);
+    if (mount_real) lio_args.mount_point = mount_real;
+
     umask(0);
 
     // ** See if we keep copy_file_range() support
@@ -155,5 +162,6 @@ int main(int argc, char **argv)
         err = fuse_main(fuse_argc, fuse_argv, &lfs_fops, &lio_args /* <- stored to fuse's ctx->private_data*/);
     }
 
+    if (mount_real) free(mount_real);
     return(err);
 }
