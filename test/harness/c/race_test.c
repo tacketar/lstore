@@ -3603,6 +3603,13 @@ static void fs_xattr()
     err = lio_fs_setxattr(fs, NULL, p[0], "lfs.usr1", out, strlen(out), 0);
     dt = apr_time_now(); n = lio_fs_setxattr(fs, NULL, p[0], "user.x", "1", 1, 0); dt = apr_time_now() - dt;
     check("setting lfs.usr1 doesn't keep the lock either", (err == 0) && (n == 0) && (dt < apr_time_from_sec(2)), "err=%d then %d after %d ms", err, n, (int)apr_time_as_msec(dt));
+    {   //** lfs.usr1 writes the dump as the client's user, so only it and root can use it
+        lio_os_authz_local_t *other = lio_fs_new_os_authz_local(fs, uid+100000, getgid()); struct stat sb; int e2;
+        unlink(out); err = lio_fs_setxattr(fs, other, p[0], "lfs.usr1", out, strlen(out), 0); e2 = stat(out, &sb);
+        n = lio_fs_getxattr(fs, other, p[0], "lfs.usr1", b, 8);
+        check("   another user can't set or get lfs.usr1", (err == -EPERM) && (e2 != 0) && (n == -EPERM), "set=%d dump %s get=%d", err, (e2 == 0) ? "written" : "not written", n);
+        lio_fs_destroy_os_authz_local(fs, other);
+    }
 
     lio_fs_destroy(fs);
 
