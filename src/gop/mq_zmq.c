@@ -20,11 +20,12 @@
 //  extension of the 0MQ socket types
 //*************************************************************
 
-#include <apr_signal.h>
 #include <assert.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/errno.h>
 #include <sys/signal.h>
 #include <sys/types.h>
@@ -90,6 +91,10 @@ again:
     }
 
     ifd = (stat(fname, &sbuf) == 0) ? tbx_inip_file_read(fname, 1) : NULL;
+    if ((ifd) && (server_mode) && ((sbuf.st_mode & (S_IRWXG|S_IRWXO)) != 0)) {  //** It holds our secret key
+        log_printf(0, "WARNING: %s holds the server's secret key but group or others can access it.  It should only have user perms.\n", fname); tbx_log_flush();
+        fprintf(stderr, "WARNING: %s holds the server's secret key but group or others can access it.  It should only have user perms.\n", fname); fflush(stderr);
+    }
     if (!ifd) {
         if ((!server_mode) || (retry == 0)) {  //** Let's try again
             if (key_prefix) {
@@ -139,6 +144,7 @@ again:
             fprintf(stderr, "ERROR with secret key for host: %s  section=%s\n", id, section); fflush(stderr);
             exit(1);
         }
+        explicit_bzero(etext, strlen(etext)); explicit_bzero(key, strlen(key));  //** Don't leave the secret key in freed memory
         tbx_free(etext); tbx_free(key);
 
         etext = tbx_inip_get_string(ifd, section, "public_key", NULL);
@@ -176,9 +182,14 @@ again:
         }
 
         //** Set our encryption keys
-        zmq_curve_keypair(public_key, secret_key);
+        if (zmq_curve_keypair(public_key, secret_key) != 0) {  //** libzmq was built without CURVE
+            log_printf(0, "ERROR Can't make an encryption key pair for host: %s  errno=%d\n", id, errno); tbx_log_flush();
+            fprintf(stderr, "ERROR Can't make an encryption key pair for host: %s  errno=%d\n", id, errno); fflush(stderr);
+            exit(1);
+        }
         zmq_setsockopt(socket->arg, ZMQ_CURVE_PUBLICKEY, public_key, 41);
         zmq_setsockopt(socket->arg, ZMQ_CURVE_SECRETKEY, secret_key, 41);
+        explicit_bzero(secret_key, sizeof(secret_key));  //** ZMQ has its own copy now
 
         key = tbx_stk_unescape_text('\\', etext);
         if (zmq_setsockopt(socket->arg, ZMQ_CURVE_SERVERKEY, key, strlen(key)+1) != 0) {
@@ -209,7 +220,9 @@ int zero_native_bind(gop_mq_socket_t *socket, const char *format, ...)
     char id[256];
 
     va_start(args, format);
-    snprintf(id, 255, format, args);
+    vsnprintf(id, sizeof(id), format, args);
+    va_end(args);
+
     n = mq_id_bytes(id, strlen(id));
     if (socket->type != MQ_PAIR) {
         err = zmq_setsockopt(socket->arg, MQ_IDENTITY, id, n);
@@ -220,10 +233,9 @@ int zero_native_bind(gop_mq_socket_t *socket, const char *format, ...)
 
         v = 100*1000;
         zmq_setsockopt(socket->arg, ZMQ_RCVHWM, &v, sizeof(v));
-    } else {
-        id[0] = 0;
     }
 
+    //** The address follows the "MQ_NAME|" prefix if there is one
     if (id[n] == '|') {
         n++;
     } else {
@@ -235,7 +247,6 @@ int zero_native_bind(gop_mq_socket_t *socket, const char *format, ...)
 
     err = zmq_bind(socket->arg, &(id[n]));
     n = errno;
-    va_end(args);
 
     log_printf(0, "id=!%s! err=%d errno=%d\n", id, err, n);
 
@@ -247,20 +258,26 @@ int zero_native_bind(gop_mq_socket_t *socket, const char *format, ...)
 int zero_native_connect(gop_mq_socket_t *socket, const char *format, ...) {
     va_list args;
     int err, n;
-    char buf[255], id[512];
+    char buf[256], id[512];
+    uint64_t rnd;
 
     if (socket->type != MQ_PAIR) {
+        //** Client connections are ROUTERs too.  Without this a send to the server before the connection is up is
+        //** silently dropped.  With it the send fails with EHOSTUNREACH and _send_frame() retries it.
         int i = 1;
         zmq_setsockopt(socket->arg, ZMQ_ROUTER_MANDATORY, &i, sizeof(i));
         i = 100*1000;
         zmq_setsockopt(socket->arg, ZMQ_RCVHWM, &i, sizeof(i));
     }
 
-    va_start(args, format);
-    //** Set the ID
+    //** Set the ID.  The server's ROUTER drops a second connection with an ID it already has, so it has to be
+    //** unique: the host, our PID and 64 random bits.
     if (socket->type != MQ_PAIR) {
-        gethostname(buf, sizeof(buf));
-        snprintf(id, sizeof(id), "%s:" I64T , buf, tbx_random_get_int64(1, 1000000)); id[sizeof(id)-1] = '\0';
+        if (gethostname(buf, sizeof(buf)) != 0) strcpy(buf, "unknown");
+        buf[sizeof(buf)-1] = '\0';  //** It's not terminated if it was cut short
+        rnd = 0;
+        tbx_random_get_bytes(&rnd, sizeof(rnd));
+        snprintf(id, sizeof(id), "%.180s:%d:%016" PRIx64, buf, (int)getpid(), rnd);
         err = zmq_setsockopt(socket->arg, MQ_IDENTITY, id, strlen(id));
         if (err != 0) {
             log_printf(0, "ERROR setting socket identity! id=%s err=%d errno=%d\n", id, err, errno);
@@ -269,7 +286,10 @@ int zero_native_connect(gop_mq_socket_t *socket, const char *format, ...) {
         log_printf(4, "Unique hostname created = %s\n", id);
     }
 
-    snprintf(id, 255, format, args);
+    va_start(args, format);
+    vsnprintf(id, sizeof(id), format, args);
+    va_end(args);
+
     n = mq_id_bytes(id, strlen(id));
     if (id[n] == '|') {
         n++;
@@ -281,8 +301,6 @@ int zero_native_connect(gop_mq_socket_t *socket, const char *format, ...) {
     if (socket->type != MQ_PAIR) encrypt_socket(socket, id + n, 0);
 
     err = zmq_connect(socket->arg, &(id[n]));
-
-    va_end(args);
 
     return(err);
 }
@@ -296,10 +314,10 @@ int zero_native_disconnect(gop_mq_socket_t *socket, const char *format, ...)
     char id[256];
 
     va_start(args, format);
-
-    snprintf(id, 255, format, args);
-    err = zmq_disconnect(socket->arg, id);
+    vsnprintf(id, sizeof(id), format, args);
     va_end(args);
+
+    err = zmq_disconnect(socket->arg, id);
 
     return(err);
 }
@@ -348,12 +366,18 @@ int _send_frame(gop_mq_socket_t *socket, char *data, int len, int flags)
 int zero_native_send(gop_mq_socket_t *socket, mq_msg_t *msg, int flags)
 {
     gop_mq_frame_t *f, *fn;
-    int n, bytes, len;
+    int n, bytes, len, dontwait;
 
     int count = 0;
 
+    //** ZMQ only refuses a multipart message at its first frame so only that one can fail with MQ_DONTWAIT
+    dontwait = flags & ZMQ_DONTWAIT;
     n = 0;
     f = gop_mq_msg_first(msg);
+    if (f == NULL) {  //** Nothing to send
+        log_printf(0, "ERROR: Empty message!\n");
+        return(-1);
+    }
     if (f->len > 1) {
         log_printf(5, "dest=!%.*s! nframes=%d\n", f->len, (char *)(f->data), tbx_stack_count(msg));
     } else {
@@ -362,7 +386,7 @@ int zero_native_send(gop_mq_socket_t *socket, mq_msg_t *msg, int flags)
 
     while ((fn = gop_mq_msg_next(msg)) != NULL) {
         len = (count > 0) ? f->len : mq_id_bytes(f->data, f->len); //** 1st frame we need to tweak the address
-        bytes = _send_frame(socket, f->data, len, ZMQ_SNDMORE);
+        bytes = _send_frame(socket, f->data, len, ZMQ_SNDMORE | dontwait);
         if (bytes == -1) { return(-1); }  //** Kick out on an error
         n = n + len;
         count++;
@@ -370,7 +394,7 @@ int zero_native_send(gop_mq_socket_t *socket, mq_msg_t *msg, int flags)
     }
 
     if (f != NULL) {
-        bytes = _send_frame(socket, f->data, f->len, 0);
+        bytes = _send_frame(socket, f->data, f->len, dontwait);
         if (bytes == -1) { return(-1); }  //** Kick out on an error
         n = n + len;
     }
@@ -385,13 +409,14 @@ int zero_native_recv(gop_mq_socket_t *socket, mq_msg_t *msg, int flags)
 {
     gop_mq_frame_t *f;
     int n, nframes, rc;
-    int64_t more = 0;
-    size_t msize = sizeof(more);
+    int more = 0;  //** ZMQ_EVENTS and ZMQ_RCVMORE are both ints
+    size_t msize;
 
     if ((flags & MQ_DONTWAIT) > 0) {
         more = 0;
+        msize = sizeof(more);
         rc = zmq_getsockopt (socket->arg, ZMQ_EVENTS, &more, &msize);
-        log_printf(5, "more=" I64T "\n", more);
+        log_printf(5, "more=%d\n", more);
         FATAL_UNLESS(rc == 0);
         if ((more & ZMQ_POLLIN) == 0) return(-1);
     }
@@ -408,6 +433,7 @@ int zero_native_recv(gop_mq_socket_t *socket, mq_msg_t *msg, int flags)
         rc = zmq_msg_recv(&(f->zmsg), socket->arg, flags);
         FATAL_UNLESS(rc != -1);
 
+        msize = sizeof(more);
         rc = zmq_getsockopt (socket->arg, ZMQ_RCVMORE, &more, &msize);
         FATAL_UNLESS(rc == 0);
 
@@ -418,7 +444,7 @@ int zero_native_recv(gop_mq_socket_t *socket, mq_msg_t *msg, int flags)
         gop_mq_msg_append_frame(msg, f);
         n += f->len;
         nframes++;
-        log_printf(5, "more=" I64T "\n", more);
+        log_printf(5, "more=%d\n", more);
         FATAL_UNLESS(prevent_overwrite == f);
     } while (more > 0);
 
@@ -539,6 +565,7 @@ gop_mq_socket_t *zero_create_simple_router_socket(gop_mq_socket_context_t *ctx)
 
     s->type = MQ_SIMPLE_ROUTER;
     s->arg = zmq_socket(ctx->arg, ZMQ_ROUTER);
+    FATAL_UNLESS(s->arg);
     i = 0; zmq_setsockopt(s->arg, ZMQ_LINGER, &i, sizeof(i));
     i = 100000; zmq_setsockopt(s->arg, ZMQ_SNDHWM, &i, sizeof(i));
     i = 100000; zmq_setsockopt(s->arg, ZMQ_RCVHWM, &i, sizeof(i));
@@ -589,8 +616,7 @@ gop_mq_socket_t *zero_create_socket(gop_mq_socket_context_t *ctx, int stype)
 
 void zero_socket_context_destroy(gop_mq_socket_context_t *ctx)
 {
-    //** Kludge to get around race issues in 0mq when closing sockets manually vs letting
-    //** zctx_destroy() close them
+    //** This waits until every socket in the context is closed.  The portal closes its own before getting here.
     zmq_ctx_destroy(ctx->arg);
     tbx_free(ctx);
 }
@@ -609,10 +635,6 @@ gop_mq_socket_context_t *gop_zero_socket_context_new()
     FATAL_UNLESS(ctx->arg != NULL);
     ctx->create_socket = zero_create_socket;
     ctx->destroy = zero_socket_context_destroy;
-
-    //** Disable the 0mq SIGINT/SIGTERM signale handler
-    apr_signal(SIGINT, NULL);
-    apr_signal(SIGTERM, NULL);
 
     return(ctx);
 }
