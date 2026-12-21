@@ -214,8 +214,8 @@ void psk_exchange(lio_authn_t *an, lio_creds_t *c, char *key)
     char *ptr;
     char salt[SALT_BYTES];
     unsigned char nonce[crypto_secretbox_NONCEBYTES];
-    char bufin[1024*10];
-    char bufout[1024*10];
+    char bufin[PSK_MAX_PACKET];
+    char bufout[PSK_MAX_PACKET+crypto_secretbox_MACBYTES];
     psk_exchange_state_t pxs;
 
 
@@ -272,7 +272,7 @@ int get_psk(lio_authn_t *an, lio_creds_t *c, char *psk_name, char *a, int do_fai
 {
     struct stat st;
     tbx_inip_file_t *fd;
-    int n;
+    int n, err;
     char account_section[128];
     char *account, *psk, *etext, *text, *user;
 
@@ -317,6 +317,7 @@ int get_psk(lio_authn_t *an, lio_creds_t *c, char *psk_name, char *a, int do_fai
                 fprintf(stderr, "ERROR: PSK default account undefined! fname:%s\n", psk_name);
                 abort();
             }
+            tbx_inip_destroy(fd);
             return(1);
         }
     }
@@ -332,15 +333,22 @@ int get_psk(lio_authn_t *an, lio_creds_t *c, char *psk_name, char *a, int do_fai
             abort();
         }
         tbx_free(account);
+        tbx_free(user);
         return(1);
     }
 
     //** Convert the PSK to binary
     text = tbx_stk_unescape_text('\\', etext);
-    n = strlen(text);
-    tbx_type_malloc_clear(psk, char, n);  //** The actual size needed is 0.8*strlen(text)+1
-    zmq_z85_decode((unsigned char *)psk, text);
-    tbx_free(etext); tbx_free(text);
+    n = PSK_KEY_BYTES;
+    tbx_type_malloc_clear(psk, char, n);
+    err = psk_key_decode(psk, text);
+    sodium_memzero(etext, strlen(etext)); tbx_free(etext);
+    sodium_memzero(text, strlen(text)); tbx_free(text);
+    if (err) {  //** A bad key would decode to all zeros so never use it
+        log_printf(0, "ERROR: Bad PSK key! It should be %d characters of Z85 text. account=%s fname:%s\n", PSK_KEY_TEXT_LEN, account, psk_name);
+        fprintf(stderr, "ERROR: Bad PSK key! It should be %d characters of Z85 text. account=%s fname:%s\n", PSK_KEY_TEXT_LEN, account, psk_name);
+        abort();
+    }
 
     //** Set the default ID's
     cred_default_set_ids(c, user, account);
@@ -350,7 +358,7 @@ int get_psk(lio_authn_t *an, lio_creds_t *c, char *psk_name, char *a, int do_fai
 
     tbx_free(account);
     tbx_free(user);
-    memset(psk, 0, n); tbx_free(psk);  //** Clear the key before freeing it
+    sodium_memzero(psk, n); tbx_free(psk);  //** Clear the key before freeing it
 
     return(0);
 }
