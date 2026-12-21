@@ -271,7 +271,7 @@ void notify_sighandler_fn(void *arg, FILE *fd)
 // tbx_notify_create - Creates a notification service
 //    section - Section to use from the IniFile or character string
 //    ifd     - If non-null get the data from the INI file
-//    text    - If ifd == NULL then this is used for retreiving the info for the notify structure
+//    text    - If ifd == NULL the INI text to get it from.  With neither the log is off.
 //***********************************************************************
 
 tbx_notify_t *tbx_notify_create(tbx_inip_file_t *ifd, const char *text, char *section)
@@ -289,16 +289,17 @@ tbx_notify_t *tbx_notify_create(tbx_inip_file_t *ifd, const char *text, char *se
     if (ifd) {
         fd = ifd;
     } else {
-        fd = tbx_inip_string_read(text, 1);
+        fd = (text) ? tbx_inip_string_read(text, 1) : NULL;
     }
 
-    //** This acts as teh base location for the notification log
-    nlog->fname_from_config = tbx_inip_get_string(ifd, section, "fname", "/lio/log/notify.log");
-    if (strlen(nlog->fname_from_config) > 0) {
+    //** This acts as the base location for the notification log.  With no config the log stays off.
+    nlog->fname_from_config = (fd) ? tbx_inip_get_string(fd, section, "fname", "/lio/log/notify.log") : NULL;
+    if (fd == NULL) log_printf(0, "ERROR: No config for the notify section %s so it won't log\n", section);
+    if ((nlog->fname_from_config) && (strlen(nlog->fname_from_config) > 0)) {
         nlog->fname = tbx_stk_strdup(nlog->fname_from_config);
 
         //** Check the header type
-        header = tbx_inip_get_string(ifd, section, "header", NULL);
+        header = tbx_inip_get_string(fd, section, "header", NULL);
         nlog->header_type = 0;
         if (header) {
             if (strcmp(header, "full") == 0) {
@@ -308,7 +309,7 @@ tbx_notify_t *tbx_notify_create(tbx_inip_file_t *ifd, const char *text, char *se
         }
 
         //** See if we add the executable to the name
-        nlog->exec_append = tbx_inip_get_integer(ifd, section, "exec_append", 0);
+        nlog->exec_append = tbx_inip_get_integer(fd, section, "exec_append", 0);
         if (nlog->exec_append) {
             n = strlen(nlog->fname) + 1 + strlen(__progname) + 1 + 1;
             tbx_type_malloc_clear(fname, char, n);
@@ -319,7 +320,7 @@ tbx_notify_t *tbx_notify_create(tbx_inip_file_t *ifd, const char *text, char *se
         }
 
         //** And possibly the PID
-        nlog->pid_append = tbx_inip_get_integer(ifd, section, "pid_append", 0);
+        nlog->pid_append = tbx_inip_get_integer(fd, section, "pid_append", 0);
         if (nlog->pid_append) {
             n = strlen(nlog->fname) + 1 + 20;
             tbx_type_malloc_clear(fname, char, n);
@@ -330,10 +331,10 @@ tbx_notify_t *tbx_notify_create(tbx_inip_file_t *ifd, const char *text, char *se
         }
 
         //** See if we append the date
-        nlog->date_append = tbx_inip_get_integer(ifd, section, "date_append", 1);
+        nlog->date_append = tbx_inip_get_integer(fd, section, "date_append", 1);
 
         //** Do we want to do a logrotate, ie open/close on a signal?
-        nlog->signal = tbx_inip_get_integer(ifd, section, "signal", -1);
+        nlog->signal = tbx_inip_get_integer(fd, section, "signal", -1);
         if (nlog->signal > 0) {
             tbx_siginfo_install(TBX_SIGINFO_ENABLE, nlog->signal);   //** Enable the sighandler and use the calling program fname
             tbx_siginfo_handler_add(nlog->signal, notify_sighandler_fn, nlog);  //** Add our handler
@@ -343,7 +344,7 @@ tbx_notify_t *tbx_notify_create(tbx_inip_file_t *ifd, const char *text, char *se
     assert_result(tbx_apr_pool_create(&(nlog->mpool), NULL), APR_SUCCESS);
     apr_thread_mutex_create(&(nlog->lock), APR_THREAD_MUTEX_DEFAULT, nlog->mpool);
 
-    if (!ifd) tbx_inip_destroy(fd);
+    if ((!ifd) && (fd)) tbx_inip_destroy(fd);
 
     return(nlog);
 }
