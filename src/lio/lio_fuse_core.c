@@ -40,14 +40,10 @@
 #include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <sys/types.h>
-#include <dirent.h>
 #include <tbx/append_printf.h>
 #include <tbx/apr_wrapper.h>
 #include <tbx/assert_result.h>
@@ -95,75 +91,6 @@
     #define LFS_READDIR() int lfs_readdir(const char *dname, void *buf, fuse_fill_dir_t filler, off_t off, struct fuse_file_info *fi)
 #endif
 
-//** These sre for using a shadow file system for sanity checking LFS results
-//#define LFS_SHADOW
-#ifdef LFS_SHADOW
-    typedef struct {
-        lio_fd_t *fd;
-        int sfd;
-    } shadow_fd_t;
-
-    typedef struct {
-        char *dentry;
-        struct stat sbuf;
-        int matched;
-    } shadow_dentry_t;
-
-    typedef struct {
-        DIR *dir;
-        tbx_stack_t *stack;
-        char *fname;
-    } shadow_dir_t;
-
-    #define SHADOW_MIRROR_PREFIX "/accre/new_lserver/alan/minio"
-    #define SHADOW_MIRROR_PREFIX_LEN strlen(SHADOW_MIRROR_PREFIX)
-    #define SHADOW_MOUNT_PREFIX "/tmp/shadow"
-    #define SHADOW_MANGLE_FNAME(sfname, fname, is_shadow) \
-        char sfname[OS_PATH_MAX]; \
-        int is_shadow = 0; \
-        if (strncmp(SHADOW_MIRROR_PREFIX, fname, SHADOW_MIRROR_PREFIX_LEN) == 0) { \
-            is_shadow = 1; \
-            snprintf(sfname, OS_PATH_MAX, SHADOW_MOUNT_PREFIX "%s", fname); \
-        } \
-        log_printf(0, "SHADOW: is_shadow=%d fname=%s sfname=%s\n", is_shadow, fname, sfname)
-    #define SHADOW_GET_FD(handle) ((shadow_fd_t *)(handle))->fd
-    #define SHADOW_CREATE_FD(handle) tbx_type_malloc_clear(handle, shadow_fd_t, 1)
-    #define SHADOW_CODE(code) code
-    #define SHADOW_ERROR(...) log_printf(0, "SHADOW_ERROR: " __VA_ARGS__)
-    #define  SHADOW_GENERIC_COMPARE(fname, lerr, shadow_cmd) \
-        SHADOW_MANGLE_FNAME(sfname, fname, is_shadow); \
-        int serr = shadow_cmd;              \
-        if (is_shadow) { \
-            if ((lerr != 0) && (serr == -1)) {   \
-                if (-lerr != errno) { SHADOW_ERROR("fname=%s lerr=%d serrno=%d\n", fname, lerr, errno); } \
-            } else if ((lerr != 0) || (serr != 0)) { \
-                SHADOW_ERROR("fname=%s MISMATCH lerr=%d serr=%d serrno=%d\n", fname, lerr, serr, errno); \
-            } \
-        }
-    #define  SHADOW_GENERIC_COMPARE_DUAL(fname1, fname2, lerr, shadow_cmd) \
-        SHADOW_MANGLE_FNAME(sfname1, fname1, is_shadow1); \
-        SHADOW_MANGLE_FNAME(sfname2, fname2, is_shadow2); \
-        int is_shadow12 = is_shadow1 + is_shadow2; \
-        int serr; \
-        if (is_shadow12 == 0) { \
-            serr = shadow_cmd;              \
-            if ((lerr != 0) && (serr == -1)) {   \
-                if (-lerr != errno) { SHADOW_ERROR("fname1=%s fname2=%s lerr=%d serrno=%d\n", fname1, fname2, lerr, errno); } \
-            } else if ((lerr != 0) || (serr != 0)) { \
-                SHADOW_ERROR("fname1=%s fname2=%s MISMATCH lerr=%d serr=%d serrno=%d\n", fname1, fname2, lerr, serr, errno); \
-            } \
-        } else if (is_shadow12 == 1) { \
-                SHADOW_ERROR("WARNING(is_shadow12=1 SKIPPING) fname1=%s fname2=%s\n", fname1, fname2); \
-        }
-#else
-    #define SHADOW_GET_FD(handle) (lio_fd_t *)handle
-    #define SHADOW_CREATE_FD(handle)
-    #define SHADOW_ERROR(...)
-    #define SHADOW_CODE(code)
-    #define SHADOW_GENERIC_COMPARE(fname, lerr, shadow_cmd)
-    #define SHADOW_GENERIC_COMPARE_DUAL(fname1, fname2, lerr, shadow_cmd)
-#endif
-
 typedef struct {
     char *dentry;
     struct stat stat;
@@ -171,18 +98,10 @@ typedef struct {
 } lfs_dir_entry_t;
 
 typedef struct {
-    char *fname;
-    ex_id_t sid;
-    int ref_count;
-    int remove_on_close;
-}  lio_fuse_open_file_t;
-
-typedef struct {
     lio_fuse_t *lfs;
     lio_fs_dir_iter_t *fsit;
     tbx_stack_t *stack;
     int state;
-    SHADOW_CODE(shadow_dir_t *sdir;)
 } lfs_dir_iter_t;
 
 typedef struct {
@@ -190,180 +109,7 @@ typedef struct {
     char *mapping;
 } lfs_pending_delete_t;
 
-lio_file_handle_t *_lio_get_file_handle(lio_config_t *lc, ex_id_t vid);
 
-
-//***********************************************************************
-//  Shadow Helper routines
-//***********************************************************************
-
-SHADOW_CODE(
-    //***********************************************************************
-
-    void shadow_stat_compare(const char *fname, int serrno, int serr, struct stat *shadow_stat, int err, struct stat *sbuf)
-    {
-        //** Check if an error occurred and if so compare them
-        if ((serr<0) && (err<0)) {
-            if (-serrno != err) { SHADOW_ERROR("fname=%s lerr=%d serr=%d errno=%d\n", fname, err, serr, errno); }
-            return;
-        }
-
-        //** No error so compare the structs
-        if ((shadow_stat->st_mode & S_IFMT) != (sbuf->st_mode & S_IFMT)) { SHADOW_ERROR("fname=%s st_mode: shadow=%o lio=%o\n", fname, (shadow_stat->st_mode & S_IFMT), (sbuf->st_mode & S_IFMT)); }
-        if (shadow_stat->st_mode & S_IFREG) { //** It's a normal file so compare the sizes
-            if (shadow_stat->st_size != sbuf->st_size) { SHADOW_ERROR("fname=%s st_size: shadow=%lu lio=%lu\n", fname, shadow_stat->st_size, sbuf->st_size); }
-        }
-    }
-
-    //***********************************************************************
-
-    void shadow_closedir(lfs_dir_iter_t *ldir)
-    {
-        shadow_dir_t *sdir = ldir->sdir;
-        shadow_dentry_t *dentry;
-
-        if (!sdir) return;
-
-        closedir(sdir->dir);
-        tbx_stack_move_to_top(sdir->stack);
-        while ((dentry = tbx_stack_pop(sdir->stack)) != NULL) {
-            if (dentry->matched != 1) { SHADOW_ERROR("prefix_fname=%s dentry=%s MISSING from LIO\n", sdir->fname, dentry->dentry); }
-            if (dentry->dentry) tbx_free(dentry->dentry);
-            tbx_free(dentry);
-        }
-        tbx_stack_free(sdir->stack, 1);
-
-        tbx_free(sdir->fname);
-        tbx_free(sdir);
-    }
-
-    //***********************************************************************
-
-    void shadow_opendir(const char *fname, lfs_dir_iter_t *ldir)
-    {
-        shadow_dir_t *sdir;
-        DIR *d;
-        struct dirent *de;
-        shadow_dentry_t *dentry;
-        char dename[OS_PATH_MAX];
-        SHADOW_MANGLE_FNAME(sfname, fname, is_shadow);
-
-        if (is_shadow == 0) return;
-
-        //** Try and open the directory and sanity check they both got the same initial result
-        d = opendir(sfname);
-        if (ldir->fsit == NULL) {
-            if (d) {
-                SHADOW_ERROR("fname=%s ldir=NULL and sdir!=NULL\n", fname);
-                closedir(d);
-            }
-            return;
-        } else if (d == NULL) {
-            SHADOW_ERROR("fname=%s ldir!=NULL and sdir=NULL\n", fname);
-            return;
-        }
-
-        //** If we made it here then both LIO and shadow can open the directory so we need to slurp in all the entries
-        //** since the order returned is random for comparison via lfs_readdir() calls
-        tbx_type_malloc_clear(sdir, shadow_dir_t, 1);
-        ldir->sdir = sdir;
-        sdir->dir = d;
-        sdir->stack = tbx_stack_new();
-        sdir->fname = tbx_stk_strdup(fname);
-
-        while ((de = readdir(d)) != NULL) {
-            tbx_type_malloc_clear(dentry, shadow_dentry_t, 1);
-            dentry->dentry = tbx_stk_strdup(de->d_name);
-            snprintf(dename, OS_PATH_MAX, "%s/%s", sfname, de->d_name);
-            stat(dename, &(dentry->sbuf));
-            tbx_stack_push(sdir->stack, dentry);
-        }
-    }
-
-    //***********************************************************************
-
-    void shadow_readdir(lfs_dir_iter_t *ldir, lfs_dir_entry_t *lde)
-    {
-        shadow_dir_t *sdir = ldir->sdir;
-        shadow_dentry_t *sde;
-        char dename[OS_PATH_MAX];
-
-        if (!sdir) return;
-
-        tbx_stack_move_to_top(sdir->stack);
-        while ((sde = tbx_stack_get_current_data(sdir->stack)) != NULL) {
-            if (strcmp(sde->dentry, lde->dentry) == 0) { //** Got a match
-                sde->matched = 1;
-                snprintf(dename, OS_PATH_MAX, "%s/%s(READDIR)", sdir->fname, sde->dentry);
-                shadow_stat_compare(dename, 0, 0, &(sde->sbuf), 0, &(lde->stat));
-                return;
-            }
-            tbx_stack_move_down(sdir->stack);
-        }
-
-        //** If we made it here the dentry was missing
-        SHADOW_ERROR("MISSING dentry from shadow! fname=%s/%s\n", sdir->fname, lde->dentry);
-    }
-
-    //***********************************************************************
-
-    void shadow_listxattr(const char *fname, char *list, size_t size, int err)
-    {
-
-        char slist[2*size];
-        char *sattr;
-        int nl;
-        int pos;
-        int len;
-        int ssize;
-        int i;
-        char *lattr[2048];  //** A hack buf this is for testing only
-        SHADOW_MANGLE_FNAME(sfname, fname, is_shadow);
-
-        if (is_shadow == 0) return;
-
-        //** Do the shadow call
-        ssize = listxattr(sfname, slist, 2*size);
-
-        //** Check for errors
-        if ((ssize == -1) && (err < 0)) {
-            if (errno != -err) { SHADOW_ERROR("fname=%s MISMATCH errno lerr=%d ssize=%d serrno=%d\n", fname, err, ssize, errno); }
-        } else if ((ssize == -1) || (err<0)) {
-            SHADOW_ERROR("fname=%s MISMATCH lerr=%d ssize=%d serrno=%d\n", fname, err, ssize, errno);
-        }
-
-        //** Both have results so need to do a comparision
-        //** Scan the LIO list and determine the offsets
-        nl = 0;
-        for (pos = 0; pos<(int)size; pos++) {
-            lattr[nl] = list + pos;
-            nl++;
-            len = strlen(list + pos);
-            pos += len + 1;
-        }
-
-        //** Do the same for the shadow but do a lio check.  Yes it's O(n) but it's a test.
-        for (pos = 0; pos<ssize; pos++) {
-            sattr = slist + pos;
-            len = strlen(sattr);
-            pos += len + 1;
-
-            for (i=0; i<nl; i++) {
-                if ((lattr[i]) && (strcmp(lattr[i], sattr) == 0)) {
-                    lattr[i] = NULL;
-                    goto match;
-                }
-            }
-            SHADOW_ERROR("fname=%s MISSING sattr=%s\n", fname, sattr);
-    match: continue;
-        }
-
-        //** Now see if any were missing from LIO
-        for (i=0; i<nl; i++) {
-            if (lattr[i]) { SHADOW_ERROR("fname=%s MISSING lattr=%s\n", fname, lattr[i]); }
-        }
-    }
-)
 
 //***********************************************************************
 
@@ -529,7 +275,7 @@ int lfs_pending_delete_mapping_add(lio_fuse_t *lfs, const char *path, const char
 }
 
 //*************************************************************************
-//  lfs_pending_delete_relocate_object - Relocates the .fuse_hidden object
+//  lfs_pending_delete_relocate_object - Relocates the .fuse_hidden object.  Returns 0 or -errno
 //*************************************************************************
 
 int lfs_pending_delete_relocate_object(lio_fuse_t *lfs, const char *oldname, const char *newname)
@@ -547,10 +293,55 @@ int lfs_pending_delete_relocate_object(lio_fuse_t *lfs, const char *oldname, con
     err = lio_fs_rename(lfs->fs , NULL, oldname, mapping);
     if (err != 0) return(err);
 
-    //** Update the mapping table
-    err = lfs_pending_delete_mapping_add(lfs, newname, mapping);
+    //** Update the mapping table.  If it can't be added the file's moved back so it isn't lost
+    if (lfs_pending_delete_mapping_add(lfs, newname, mapping) != 0) {
+        if (lio_fs_rename(lfs->fs , NULL, mapping, oldname) != 0) {
+            notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "ERROR: lfs_pending_delete_relocate_object -- Unable to move it back! oldname=%s mapping=%s\n", oldname, mapping);
+        }
+        return(-EIO);
+    }
 
-    return(err);
+    return(0);
+}
+
+//*************************************************************************
+// lfs_pending_delete_name - Returns a copy of the open file's name if it's a removed file this mount moved to the
+//     pending delete directory, otherwise NULL.  Other files there, like ones other clients moved there, are left
+//     alone.  Pass it to lfs_pending_delete_last_close() after the file's closed.
+//*************************************************************************
+
+char *lfs_pending_delete_name(lio_fuse_t *lfs, lio_fd_t *fd)
+{
+    lfs_pending_delete_t *map;
+    char *fname = NULL;
+
+    if (strncmp(lfs->pending_delete_prefix, fd->fh->fname, lfs->pending_delete_prefix_len) != 0) return(NULL);
+    if (fd->fh->fname[lfs->pending_delete_prefix_len] != '/') return(NULL);
+    if (tbx_atomic_get(lfs->n_pending_delete) == 0) return(NULL);
+
+    apr_thread_mutex_lock(lfs->lock);
+    map = apr_hash_get(lfs->pending_delete_table, fd->fh->fname, APR_HASH_KEY_STRING);
+    if ((map) && (strcmp(map->mapping, fd->fh->fname) == 0)) fname = tbx_stk_strdup(fd->fh->fname);
+    apr_thread_mutex_unlock(lfs->lock);
+
+    return(fname);
+}
+
+//*************************************************************************
+// lfs_pending_delete_last_close - Removes the pending delete file, fname, if it's no longer open and frees fname,
+//     which can be NULL.  Other handles still use it, and FUSE reaches it through its hidden name, until the last
+//     one's closed.  FUSE removes it after that, but not if its directory was removed first, so it's done here.
+//*************************************************************************
+
+void lfs_pending_delete_last_close(lio_fuse_t *lfs, char *fname)
+{
+    if (fname == NULL) return;
+
+    if (lio_fs_is_open(lfs->fs, fname) == 0) {
+        lio_fs_object_remove(lfs->fs, NULL, fname, OS_OBJECT_FILE_FLAG);
+        lfs_pending_delete_mapping_remove(lfs, fname);
+    }
+    tbx_free(fname);
 }
 
 //*************************************************************************
@@ -1027,6 +818,53 @@ void lfs_symlink_size_update(lio_fuse_t *lfs, struct stat *sbuf, char *flink)
 }
 
 //*************************************************************************
+// lfs_symlink_target - Returns the target to store for a symlink made through the mount.  An absolute target in the
+//     mount has the mount point removed, and the mount point itself is "/".  A path that only starts with the mount
+//     point's name, like <mount>2/x, is outside of it.  Other absolute targets get OS_SL_OOB_MAGIC in front, using
+//     abslink, which is size bytes.
+//*************************************************************************
+
+const char *lfs_symlink_target(lio_fuse_t *lfs, const char *link, char *abslink, int size)
+{
+    char c;
+
+    if (link[0] != '/') return(link);  //** Relative so it's kept as is
+
+    if ((lfs->mount_point_len > 0) && (strncmp(link, lfs->mount_point, lfs->mount_point_len) == 0)) {
+        c = link[lfs->mount_point_len];
+        if (c == '/') return(link + lfs->mount_point_len);  //** In the mount
+        if (c == '\0') return("/");                         //** The mount point itself
+    }
+
+    //** It's outside of LFS so mark it for the FS
+    snprintf(abslink, size, "%s%s", OS_SL_OOB_MAGIC, link);
+    return(abslink);
+}
+
+//*************************************************************************
+// lfs_readlink_target - Changes the stored target in buf, which is bsize bytes, to what readlink() returns.  An
+//     absolute one gets the mount point in front and one outside the mount has OS_SL_OOB_MAGIC removed.  Like
+//     readlink() it's cut off if it doesn't fit, and always ends with a NUL.
+//*************************************************************************
+
+void lfs_readlink_target(lio_fuse_t *lfs, char *buf, size_t bsize)
+{
+    char *target;
+
+    if (bsize == 0) return;
+
+    if (buf[0] == '/') { //** Absolute path so need to prepend the mount path
+        if (lfs->mount_point_len != 0) {
+            target = tbx_stk_strdup(buf);
+            snprintf(buf, bsize, "%s%s", lfs->mount_point, target);
+            tbx_free(target);
+        }
+    } else if (strncmp(buf, OS_SL_OOB_MAGIC, OS_SL_OOB_MAGIC_LEN) == 0) {  //** Gets shorter so it fits
+        memmove(buf, buf + OS_SL_OOB_MAGIC_LEN, strlen(buf + OS_SL_OOB_MAGIC_LEN) + 1);
+    }
+}
+
+//*************************************************************************
 // lfs_open_fname - Returns the name to use for an open file.  FUSE passes a NULL path with the file handle when it
 //     can't make one, like for a removed file that's still open after its directory is removed.  Then the open
 //     file's current name is used, which is where it was moved to until it's closed.
@@ -1038,7 +876,7 @@ static const char *lfs_open_fname(const char *fname, struct fuse_file_info *fi)
 
     if (fname) return(fname);
     if ((fi == NULL) || (fi->fh == 0)) return(NULL);
-    fd = SHADOW_GET_FD(fi->fh);
+    fd = (lio_fd_t *)fi->fh;
     return(fd->fh->fname);  //** Old names are kept until it's closed so this is safe without a lock
 }
 
@@ -1056,7 +894,7 @@ int lfs_stat(const char *fname, struct stat *sbuf, struct fuse_file_info *fi)
 
     if (fname == NULL) {  //** FUSE has no path for it so it has to be an open file
         if ((fi == NULL) || (fi->fh == 0)) return(-ESTALE);
-        return(lio_fs_fstat(lfs->fs, SHADOW_GET_FD(fi->fh), sbuf));
+        return(lio_fs_fstat(lfs->fs, (lio_fd_t *)fi->fh, sbuf));
     }
 
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
@@ -1070,14 +908,6 @@ int lfs_stat(const char *fname, struct stat *sbuf, struct fuse_file_info *fi)
         if (LFS_HL_FILE(ftype)) lfs_hl_note(lfs, fname, sbuf->st_ino);  //** The kernel's getting attributes for this name
     }
 
-    SHADOW_CODE(
-        SHADOW_MANGLE_FNAME(sfname, fname, is_shadow);
-        if (is_shadow) {
-            struct stat shadow_stat;
-            int serr = stat(sfname, &shadow_stat);
-            shadow_stat_compare(fname, errno, serr, &shadow_stat, err, sbuf);
-        }
-    )
 
     if (mpath != fname) tbx_free(mpath);
     return(err);
@@ -1101,7 +931,6 @@ int lfs_closedir(const char *fname, struct fuse_file_info *fi)
 
     if (dit == NULL) return(-EBADF);
 
-    SHADOW_CODE(shadow_closedir(dit);)
 
     if (dit->stack) {
         //** Cyle through releasing all the entries
@@ -1136,11 +965,10 @@ int lfs_opendir(const char *fname, struct fuse_file_info *fi)
     dit->fsit = lio_fs_opendir(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, 1);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_CODE(shadow_opendir(fname, dit);)
 
     if (dit->fsit == NULL) {
         tbx_free(dit);
-        return(-EACCES);
+        return((lio_fs_exists(lfs->fs, fname) > 0) ? -EACCES : -ENOENT);  //** It's there so we can't read it
     }
 
     dit->stack = tbx_stack_new();
@@ -1166,13 +994,13 @@ LFS_READDIR()
     double dt;
     int off2 = off;
 
-    log_printf(1, "dname=%s off=%d stack_size=%d\n", dname, off2, tbx_stack_count(dit->stack));
-    tbx_log_flush();
-    now = apr_time_now();
-
     if (dit == NULL) {
         return(-EBADF);
     }
+
+    log_printf(1, "dname=%s off=%d stack_size=%d\n", dname, off2, tbx_stack_count(dit->stack));
+    tbx_log_flush();
+    now = apr_time_now();
 
     off++;  //** This is the *next* slot to get where the stack top is off=1
 
@@ -1192,7 +1020,6 @@ LFS_READDIR()
                 return(0);
             }
 
-            SHADOW_CODE(shadow_readdir(dit, de);)
             off++;
             tbx_stack_move_down(dit->stack);
             de = tbx_stack_get_current_data(dit->stack);
@@ -1223,7 +1050,6 @@ LFS_READDIR()
             return(0);
         }
 
-        SHADOW_CODE(shadow_readdir(dit, de);)
         off++;
     }
 
@@ -1240,16 +1066,15 @@ int lfs_mknod(const char *fname, mode_t mode, dev_t rdev)
     lio_os_authz_local_t ug;
     int err;
 
-    _get_fuse_ug(lfs, &ug, fuse_get_context());
     err = lio_fs_mknod(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, mode, rdev);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_GENERIC_COMPARE(fname, err, mknod(sfname, mode, rdev));
     return(err);
 }
 
 //*************************************************************************
-// lfs_chmod - Currently this only changes the exec bit for a FILE
+// lfs_chmod - Changes the mode.  See lio_fs_chmod(): just the exec bit of a file unless the OSAZ keeps the mode,
+//     and then only the owner or root can change it.  Either way the caller needs write access.
 //*************************************************************************
 
 #ifdef HAS_FUSE3
@@ -1272,16 +1097,14 @@ int lfs_chmod(const char *fname, mode_t mode)
     err = lio_fs_chmod(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, mode);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_GENERIC_COMPARE(fname, err, chmod(sfname, mode));
 
     if (mpath != fname) tbx_free(mpath);
     return(err);
 }
 
 //*************************************************************************
-// lfs_chown - This routine isn't actually implemented but the error code can
-//     returned can be controlled via a setting in the FS including
-//     a silent failure
+// lfs_chown - Changes the owner and group if the OSAZ keeps them.  Otherwise it returns the error set in the
+//     config, which can be a silent success.  See lio_fs_chown()
 //*************************************************************************
 
 #ifdef HAS_FUSE3
@@ -1304,7 +1127,6 @@ int lfs_chown(const char *fname, uid_t owner, gid_t group)
     err = lio_fs_chown(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, owner, group);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_GENERIC_COMPARE(fname, err, chown(sfname, owner, group));
 
     if (mpath != fname) tbx_free(mpath);
     return(err);
@@ -1323,7 +1145,6 @@ int lfs_mkdir(const char *fname, mode_t mode)
     err = lio_fs_mkdir(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, mode);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_GENERIC_COMPARE(fname, err, mkdir(sfname, mode));
 
     return(err);
 }
@@ -1340,8 +1161,13 @@ int lfs_unlink(const char *fname)
     char *mpath, *cptr;
 
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
-    if (mpath != fname) { //** We have a pending delete removal
-        err = lfs_pending_delete_remove_object(lfs, fname, mpath);
+    if (mpath != fname) { //** We have a pending delete removal.  It's done with the mount's rights so check the user's first
+        if (lio_fs_create_allowed(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname)) {
+            err = lfs_pending_delete_remove_object(lfs, fname, mpath);
+        } else {
+            err = -EACCES;
+        }
+        _lfs_hint_release(lfs, &ug);
         if (mpath) tbx_free(mpath);
     } else {
         err = lio_fs_object_remove(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, OS_OBJECT_FILE_FLAG);
@@ -1349,13 +1175,15 @@ int lfs_unlink(const char *fname)
         if (err != 0) { //** We have an error so let's see if it could be a race issue with a .fuse_hidden file
             cptr = rindex(fname, '/');
             if (strncmp(cptr, "/.fuse_hidden", 13) == 0) {
-                err = 0;   //** Probably a false positive so go ahead and clear it
-                notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "SOFT_ERROR: Most likely the .fuse_hidden file was deleted on close before FUSE tried. Ignoring. fname=%s\n", fname);
+                //** The last close removes it before FUSE does so that's expected.  Only note it if it's still there
+                if (lio_fs_exists(lfs->fs, fname) != 0) {
+                    notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "SOFT_ERROR: Unable to remove the .fuse_hidden file. Ignoring. fname=%s err=%d\n", fname, err);
+                }
+                err = 0;
             }
         }
     }
 
-    SHADOW_GENERIC_COMPARE(fname, err, unlink(sfname));
 
     return(err);
 }
@@ -1373,7 +1201,6 @@ int lfs_rmdir(const char *fname)
     err = lio_fs_object_remove(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, OS_OBJECT_DIR_FLAG);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_GENERIC_COMPARE(fname, err, rmdir(sfname));
 
     return(err);
 }
@@ -1385,7 +1212,7 @@ int lfs_rmdir(const char *fname)
 int lfs_flock(const char *fname, struct fuse_file_info *fi, int lock_type)
 {
     lio_fuse_t *lfs = lfs_get_context();
-    lio_fd_t *fd = SHADOW_GET_FD(fi->fh);
+    lio_fd_t *fd = (lio_fd_t *)fi->fh;
     int err;
 
     err = lio_fs_flock(lfs->fs, fd, lock_type);
@@ -1402,38 +1229,18 @@ int lfs_open(const char *fname, struct fuse_file_info *fi)
     lio_fd_t *fd;
     lio_os_authz_local_t ug;
     char *mpath;
+    int err;
 
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
 
     fd = lio_fs_open(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, lio_open_flags(fi->flags, 0));
+    err = errno;  //** lio_fs_open() sets it on failure
     _lfs_hint_release(lfs, &ug);
     fi->fh = (uint64_t)fd;
 
-    SHADOW_CODE(
-        SHADOW_MANGLE_FNAME(sfname, fname, is_shadow);
-        shadow_fd_t *sfd;
-        int lerr = errno;
-        tbx_type_malloc_clear(sfd, shadow_fd_t, 1);
-        sfd->sfd = -1;
-
-        if (is_shadow) {
-            sfd->sfd = open(sfname, fi->flags);
-            sfd->fd = fd;
-            fi->fh = (uint64_t)sfd;
-
-            if ((fd == NULL) && (sfd->sfd == -1)) { //** Both failed so check the errno
-                if (lerr != errno) {
-                    SHADOW_ERROR("fname=%s flags=%d lfd=%p sfd=%d lerr=%d serr=%d\n", fname, fi->flags, fd, sfd->sfd, lerr, errno);
-                }
-            } else if (!(fd && sfd->fd)) { //** 1 failed but not both
-               SHADOW_ERROR("fname=%s flags=%d lfd=%p sfd=%d lerr=%d serr=%d\n", fname, fi->flags, fd, sfd->sfd, lerr, errno);
-            }
-            errno = lerr;
-        }
-    )
 
     if (mpath != fname) tbx_free(mpath);
-    if (!fd) return(-errno);  //On error lio_fs_open sets the error code in errno
+    if (!fd) return((err > 0) ? -err : -EREMOTEIO);
 
     lfs_open_cache_reads(lfs, fd, fi->flags);
     if (fi->flags & O_TRUNC) lfs_hl_changed(lfs, fd->fh->ino, fname, 1);  //** Other names of a hard linked file
@@ -1461,38 +1268,20 @@ void lfs_open_cache_reads(lio_fuse_t *lfs, lio_fd_t *fd, int flags)
 int lfs_release(const char *fname, struct fuse_file_info *fi)
 {
     lio_fuse_t *lfs = lfs_get_context();
-    lio_fd_t *fd = SHADOW_GET_FD(fi->fh);
+    lio_fd_t *fd = (lio_fd_t *)fi->fh;
     ex_id_t ino = fd->fh->ino;
     int wrote = fd->mode & LIO_WRITE_MODE;
     int err;
+    char *pending;
 
-    //** Check if we need to flag it as to remove on close by looking to see if it's in the trash LFS prefix
-    //** FUSE will abandon removing it if the parent directory is remoaved first.
-    if (strncmp(lfs->pending_delete_prefix, fd->fh->fname, lfs->pending_delete_prefix_len) == 0) {
-        if (fd->fh->fname[lfs->pending_delete_prefix_len] == '/') {
-            lio_fs_object_remove(lfs->fs, NULL, fd->fh->fname, OS_OBJECT_FILE_FLAG);
-            lfs_pending_delete_mapping_remove(lfs, fd->fh->fname);
-        }
-    }
-
+    pending = lfs_pending_delete_name(lfs, fd);
     err = lio_fs_close(lfs->fs, fd);
+    lfs_pending_delete_last_close(lfs, pending);
 
     //** Closing updates the modify time so other names of a hard linked file need it.  Nothing to wait for since
     //** the kernel doesn't wait for the release
     if (wrote) lfs_hl_changed(lfs, ino, fname, 0);
 
-    SHADOW_CODE(
-        shadow_fd_t *sfd = (shadow_fd_t *)fi->fh;
-        int serr = close(sfd->sfd);
-        if (sfd->sfd) {
-            if ((serr == -1) && (err != 0)) {
-                SHADOW_ERROR("fname=%s lfd=%p sfd=%d lerr=%d serr=%d\n", fname, fd, sfd->sfd, err, errno);
-            } else if (!((serr == 0) && (err == 0))) {
-                SHADOW_ERROR("fnam=%s lfd=%p sfd=%d lerr=%d serr=%d\n", fname, fd, sfd->sfd, err, errno);
-            }
-        }
-        tbx_free(sfd);
-    )
 
     return(err);
 }
@@ -1505,25 +1294,11 @@ int lfs_release(const char *fname, struct fuse_file_info *fi)
 int lfs_read(const char *fname, char *buf, size_t size, off_t off, struct fuse_file_info *fi)
 {
     lio_fuse_t *lfs = lfs_get_context();
-    lio_fd_t *fd = SHADOW_GET_FD(fi->fh);
+    lio_fd_t *fd = (lio_fd_t *)fi->fh;
     int err;
 
-    SHADOW_CODE( //** We do the read 1st so the user gets the data from LStore
-        int serrno;
-        int serr;
-        shadow_fd_t *sfd = (shadow_fd_t *)fi->fh;
-        if (sfd->sfd >= 0) {
-            serr = pread(sfd->sfd, buf, size, off);
-            serrno = errno;
-        }
-    )
     err = lio_fs_pread(lfs->fs, fd, buf, size, off);
 
-    SHADOW_CODE(
-        if ((sfd->sfd >= 0) && (serr != err)) {
-            SHADOW_ERROR("fname=%s lfd=%p sfd=%d off=" XOT " size=" ST " lerr=%d serr=%d serrno=%d\n", fname, fd, sfd->sfd, off, size, err, serr, serrno);
-        }
-    )
 
     return(err);
 }
@@ -1535,7 +1310,7 @@ int lfs_read(const char *fname, char *buf, size_t size, off_t off, struct fuse_f
 int lfs_write(const char *fname, const char *buf, size_t size, off_t off, struct fuse_file_info *fi)
 {
     lio_fuse_t *lfs = lfs_get_context();
-    lio_fd_t *fd = SHADOW_GET_FD(fi->fh);
+    lio_fd_t *fd = (lio_fd_t *)fi->fh;
     int err;
 
     //** fcntl(F_SETFL) can turn O_APPEND on or off after the open.  FUSE doesn't pass that along but each write() has
@@ -1556,15 +1331,6 @@ int lfs_write(const char *fname, const char *buf, size_t size, off_t off, struct
     if (hl_write) lfs_hl_write_end(lfs, fname);
 #endif
 
-    SHADOW_CODE(
-        shadow_fd_t *sfd = (shadow_fd_t *)fi->fh;
-        if (sfd->sfd >= 0) {
-            int serr = pwrite(sfd->sfd, buf, size, off);
-            if (serr != err) {
-                SHADOW_ERROR("fname=%s lfd=%p sfd=%d off=" XOT " size=" ST " lerr=%d serr=%d serrno=%d\n", fname, fd, sfd->sfd, off, size, err, serr, errno);
-            }
-        }
-    )
 
     return(err);
 }
@@ -1576,7 +1342,7 @@ int lfs_write(const char *fname, const char *buf, size_t size, off_t off, struct
 int lfs_flush(const char *fname, struct fuse_file_info *fi)
 {
     lio_fuse_t *lfs = lfs_get_context();
-    lio_fd_t *fd = SHADOW_GET_FD(fi->fh);   //** There is no flush for a open() call just for fopen() calls
+    lio_fd_t *fd = (lio_fd_t *)fi->fh;   //** There is no flush for a open() call just for fopen() calls
 
     return(lio_fs_flush(lfs->fs, fd));
 }
@@ -1586,7 +1352,6 @@ int lfs_flush(const char *fname, struct fuse_file_info *fi)
 // lfs_copy_file_range - Copies data between files
 //*****************************************************************
 
-//** SHADOW_UNSUPPORTED
 ssize_t lfs_copy_file_range(const char *path_in,  struct fuse_file_info *fi_in,  off_t offset_in,
                             const char *path_out, struct fuse_file_info *fi_out, off_t offset_out, size_t size, int flags)
 {
@@ -1596,15 +1361,14 @@ ssize_t lfs_copy_file_range(const char *path_in,  struct fuse_file_info *fi_in, 
 
     log_printf(1, "START copy_file_range src=%s dest=%s\n", path_in, path_out);
 
-    SHADOW_ERROR("WARNING: UNSUPPORTED call! fin=%s fout=%s\n", path_in, path_out);
 
-    fd_in = SHADOW_GET_FD(fi_in->fh);
+    fd_in = (lio_fd_t *)fi_in->fh;
     if (fd_in == NULL) {
         log_printf(0, "ERROR: Got a null LFS fd_in handle\n");
         return(-EBADF);
     }
 
-    fd_out = SHADOW_GET_FD(fi_out->fh);
+    fd_out = (lio_fd_t *)fi_out->fh;
     if (fd_out == NULL) {
         log_printf(0, "ERROR: Got a null LFS fd_out handle\n");
         return(-EBADF);
@@ -1623,11 +1387,10 @@ ssize_t lfs_copy_file_range(const char *path_in,  struct fuse_file_info *fi_in, 
 int lfs_fsync(const char *fname, int datasync, struct fuse_file_info *fi)
 {
     lio_fuse_t *lfs = lfs_get_context();
-    lio_fd_t *fd = SHADOW_GET_FD(fi->fh);
+    lio_fd_t *fd = (lio_fd_t *)fi->fh;
     int err;
 
     err = lio_fs_flush(lfs->fs, fd);
-    SHADOW_GENERIC_COMPARE(fname, err, fsync(((shadow_fd_t *)fi->fh)->sfd));
 
     return(err);
 }
@@ -1647,6 +1410,17 @@ int lfs_rename_flags_check(lio_fuse_t *lfs, const char *newname, unsigned int fl
 }
 
 //*************************************************************************
+// lfs_open_file - Returns 1 if fname is a file, not a directory, that's open on this mount and 0 otherwise
+//*************************************************************************
+
+static int lfs_open_file(lio_fuse_t *lfs, const char *fname)
+{
+    int ftype = lio_fs_is_open(lfs->fs, fname);
+
+    return(((ftype & OS_OBJECT_FILE_FLAG) && ((ftype & OS_OBJECT_DIR_FLAG) == 0)) ? 1 : 0);
+}
+
+//*************************************************************************
 // lfs_rename - Renames a file
 //*************************************************************************
 
@@ -1661,16 +1435,23 @@ int lfs_rename(const char *oldname, const char *newname, unsigned int flags)
     if (err) return(err);
 
     //** See if this is a .fuse_hidden rename
+    //** FUSE hides a removed file that's still open by renaming it to a .fuse_hidden name, so it's moved to the
+    //** pending delete directory.  Anything else with that name is renamed like normal so it stays where the user
+    //** put it.  The move is done with the mount's rights so check the user's first.
     cptr = rindex(newname, '/');
-    if ((lfs->enable_pending_delete_relocate == 1) && (strncmp(cptr, "/.fuse_hidden", 13) == 0)) {
-        err = lfs_pending_delete_relocate_object(lfs, oldname, newname);
+    if ((lfs->enable_pending_delete_relocate == 1) && (strncmp(cptr, "/.fuse_hidden", 13) == 0) && (lfs_open_file(lfs, oldname))) {
+        if (lio_fs_rename_allowed(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), oldname, newname)) {
+            err = lfs_pending_delete_relocate_object(lfs, oldname, newname);
+        } else {
+            err = -EACCES;
+        }
+        _lfs_hint_release(lfs, &ug);
     } else {
         err = lio_fs_rename(lfs->fs,  _get_fuse_ug(lfs, &ug, fuse_get_context()), oldname, newname);
         _lfs_hint_release(lfs, &ug);
     }
     if (err == 0) lfs_hl_rename(lfs, oldname, newname);
 
-    SHADOW_GENERIC_COMPARE_DUAL(oldname, newname, err, rename(sfname1, sfname2));
 
     return(err);
 }
@@ -1698,7 +1479,6 @@ int lfs_truncate(const char *fname, off_t new_size)
     _lfs_hint_release(lfs, &ug);
     if (err == 0) lfs_hl_changed_path(lfs, fname, mpath);  //** Other names of a hard linked file
 
-    SHADOW_GENERIC_COMPARE(fname, err, truncate(sfname, new_size));
 
     if (mpath != fname) tbx_free(mpath);
     return(err);
@@ -1717,7 +1497,6 @@ int lfs_ftruncate(const char *fname, off_t new_size, struct fuse_file_info *fi)
     if (fd) {
         err = lio_fs_ftruncate(lfs->fs, fd, new_size);
         if (err == 0) lfs_hl_changed(lfs, fd->fh->ino, fname, 1);  //** Other names of a hard linked file
-        SHADOW_GENERIC_COMPARE(fname, err, ftruncate(((shadow_fd_t *)fi->fh)->sfd, new_size));
     } else {
         err = lfs_truncate(fname, new_size);
     }
@@ -1730,7 +1509,6 @@ int lfs_ftruncate(const char *fname, off_t new_size, struct fuse_file_info *fi)
 // lfs_utimens - Sets the access and mod times in ns
 //*****************************************************************
 
-//** SHADOW_UNSUPPORTED
 int lfs_utimens(const char *fname, const struct timespec tv[2], struct fuse_file_info *fi)
 {
     lio_fuse_t *lfs = lfs_get_context();
@@ -1739,7 +1517,7 @@ int lfs_utimens(const char *fname, const struct timespec tv[2], struct fuse_file
     char *mpath;
 
     if ((fi) && (fi->fh)) {  //** Use the open file so the time is kept when it's closed
-        err = lio_fs_futimens(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), SHADOW_GET_FD(fi->fh), tv);
+        err = lio_fs_futimens(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), (lio_fd_t *)fi->fh, tv);
         _lfs_hint_release(lfs, &ug);
         return(err);
     }
@@ -1749,7 +1527,6 @@ int lfs_utimens(const char *fname, const struct timespec tv[2], struct fuse_file
 
     mpath = lfs_pending_delete_mapping_get(lfs, fname);
 
-    SHADOW_ERROR("WARNING: UNSUPPORTED call! fname=%s\n", fname);
 
     err = lio_fs_utimens(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), mpath, tv);
     _lfs_hint_release(lfs, &ug);
@@ -1782,7 +1559,6 @@ int lfs_listxattr(const char *fname, char *list, size_t size)
     _lfs_hint_release(lfs, &ug);
     if (mpath != fname) tbx_free(mpath);
 
-    SHADOW_CODE(shadow_listxattr(fname, list, size, err);)
     return(err);
 }
 
@@ -1809,22 +1585,6 @@ int lfs_getxattr(const char *fname, const char *name, char *buf, size_t size, ui
 
     if (mpath != fname) tbx_free(mpath);
 
-    SHADOW_CODE(
-        char sbuf[size+1];
-        SHADOW_MANGLE_FNAME(sfname, fname, is_shadow);
-        if (is_shadow) {
-            int serr = getxattr(sfname, name, sbuf, size+1);
-            if ((serr == -1) && (err < 0)) {
-                if (errno != -err) { SHADOW_ERROR("fname=%s attr=%s lerr=%d serr=%d\n", fname, name, err, errno); }
-            } else if ((serr == -1) || (err < 0)) {
-                SHADOW_ERROR("fname=%s mismatch attr=%s lerr=%d serr=%d serrno=%d\n", fname, name, err, serr, errno);
-            } else if (serr != err) {
-                SHADOW_ERROR("fname=%s size mismatch attr=%s lsize=%d ssize=%d\n", fname, name, err, serr);
-            } else if (serr > 0) {
-                if (memcmp(buf, sbuf, serr) != 0) { SHADOW_ERROR("fname=%s value mismatch attr=%s lval=%s sval=%s\n", fname, name, buf, sbuf); }
-            }
-        }
-    )
 
     return(err);
 }
@@ -1851,7 +1611,6 @@ int lfs_setxattr(const char *fname, const char *name, const char *fval, size_t s
     _lfs_hint_release(lfs, &ug);
     if (mpath != fname) tbx_free(mpath);
 
-    SHADOW_GENERIC_COMPARE(fname, err, setxattr(sfname, name, fval, size, flags));
 
     return(err);
 }
@@ -1872,7 +1631,6 @@ int lfs_removexattr(const char *fname, const char *name)
     _lfs_hint_release(lfs, &ug);
     if (mpath != fname) tbx_free(mpath);
 
-    SHADOW_GENERIC_COMPARE(fname, err, removexattr(sfname, name));
 
     return(err);
 }
@@ -1891,7 +1649,6 @@ int lfs_hardlink(const char *oldname, const char *newname)
     err = lio_fs_hardlink(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), oldname, newname);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_GENERIC_COMPARE_DUAL(oldname, newname, err, link(sfname1, sfname2));
 
     return(err);
 }
@@ -1907,48 +1664,15 @@ int lfs_readlink(const char *fname, char *buf, size_t bsize)
 {
     lio_fuse_t *lfs = lfs_get_context();
     lio_os_authz_local_t ug;
-    int n, err;
-    char flink[OS_PATH_MAX];
+    int err;
 
     err = lio_fs_readlink(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, buf, bsize);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_CODE(
-        SHADOW_MANGLE_FNAME(sfname, fname, is_shadow);
-        char sbuf[OS_PATH_MAX];
-        int serr;
-
-        if (is_shadow) {
-            serr = readlink(sfname, sbuf, OS_PATH_MAX);
-            if ((serr == -1) && (err < 0)) {
-                if (errno != -err) { SHADOW_ERROR("fname=%s lerr=%d serr=%d\n", fname, err, errno); }
-            } else if ((serr == -1) || (err < 0)) {
-                SHADOW_ERROR("fname=%s mismatch lerr=%d serr=%d\n", fname, err, errno);
-            } else if (serr != err) {
-                SHADOW_ERROR("fname=%s size mismatch lsize=%d ssize=%d\n", fname, err, serr);
-            } else if (serr > 0) {
-                sbuf[serr] = '\0';
-                if ((buf[0] == '/') && (sbuf[0] == '/')) { //** Absolute paths
-                    if (strcmp(buf, sbuf + strlen(SHADOW_MOUNT_PREFIX)) != 0) { SHADOW_ERROR("fname=%s link mismatch llink=%s slink=%s\n", fname, buf, sbuf); }
-                } else if (strcmp(buf, sbuf) != 0) {
-                    SHADOW_ERROR("fname=%s link mismatch llink=%s slink=%s\n", fname, buf, sbuf);
-                }
-            }
-        }
-    )
 
     if (err < 0) return(err);
 
-    if (buf[0] == '/') { //** Absolute path so need to prepend the mount path
-        if (lfs->mount_point_len != 0) {
-            flink[OS_PATH_MAX-1] = 0;
-            n = snprintf(flink, OS_PATH_MAX, "%s%s", lfs->mount_point, buf);
-            memcpy(buf, flink, n+1);
-        }
-    } else if (strncmp(buf, OS_SL_OOB_MAGIC, OS_SL_OOB_MAGIC_LEN) == 0) {
-        strcpy(flink, buf + OS_SL_OOB_MAGIC_LEN);
-        strcpy(buf, flink);
-    }
+    lfs_readlink_target(lfs, buf, bsize);  //** Cut off to bsize like readlink()
 
     return(0);
 }
@@ -1968,37 +1692,11 @@ int lfs_symlink(const char *link, const char *newname)
     log_printf(1, "link=%s newname=%s\n", link, newname);
     tbx_log_flush();
 
-    //** If the link is an absolute path we need to peel off the mount point to the get attribs to link correctly
-    //** We only support symlinks within LFS
-    link2 = link;
-    if (link[0] == '/') { //** Got an abs symlink
-        if (strncmp(link, lfs->mount_point, lfs->mount_point_len) == 0) { //** abs symlink w/in LFS
-            link2 = &(link[lfs->mount_point_len]);
-        } else {  //** It's out of bounds of LFS so need to munge it to let FS know
-            snprintf(abslink, sizeof(abslink)-1, "%s%s", OS_SL_OOB_MAGIC, link); abslink[sizeof(abslink)-1] = '\0';
-            link2 = abslink;
-        }
-    }
+    link2 = lfs_symlink_target(lfs, link, abslink, sizeof(abslink));  //** Absolute ones are stored relative to the mount
 
     err = lio_fs_symlink(lfs->fs, _get_fuse_ug(lfs, &ug, fuse_get_context()), link2, newname);
     _lfs_hint_release(lfs, &ug);
 
-    SHADOW_CODE(
-        SHADOW_MANGLE_FNAME(snewname, newname, is_shadow);
-        char slink[OS_PATH_MAX];
-        int serr;
-
-        if (is_shadow) {
-            if (link[0] == '/') { //** Got an abs symlink
-                snprintf(slink, OS_PATH_MAX, SHADOW_MOUNT_PREFIX "/%s", link2);
-                serr = symlink(slink, snewname);
-            } else {
-                serr = symlink(link2, snewname);
-            }
-
-            if (!((serr == 0) && (err == 0))) { SHADOW_ERROR("link=%s newname=%s lerr=%d serr=%d\n", link, newname, err, errno); }
-        }
-    )
 
     return(err);
 }
@@ -2007,14 +1705,12 @@ int lfs_symlink(const char *link, const char *newname)
 // lfs_statfs - Returns the files system size
 //*************************************************************************
 
-//** SHADOW_UNSUPPORTED
 int lfs_statvfs(const char *fname, struct statvfs *sfs)
 {
     lio_fuse_t *lfs = lfs_get_context();
     lio_os_authz_local_t ug;
     int err;
 
-    SHADOW_ERROR("WARNING: UNSUPPORTED call! fname=%s\n", fname);
 
     err =  lio_fs_statvfs(lfs->fs,  _get_fuse_ug(lfs, &ug, fuse_get_context()), fname, sfs);
     _lfs_hint_release(lfs, &ug);
@@ -2193,7 +1889,10 @@ void *lfs_init_real(struct fuse_config *fuse_cfg, struct fuse_conn_info *conn, l
     //** See if we need to change the CWD
     if (init_args->lio_argc > 1) {
         if (strcmp(init_args->lio_argv[1], "-C") == 0) {
-            if (chdir(init_args->lio_argv[2]) != 0) {
+            if ((init_args->lio_argc < 3) || (init_args->lio_argv[2] == NULL)) {
+                fprintf(stderr, "ERROR: -C needs a directory.  The CWD is unchanged\n");
+                log_printf(0, "ERROR: -C needs a directory.  The CWD is unchanged\n");
+            } else if (chdir(init_args->lio_argv[2]) != 0) {
                 fprintf(stderr, "ERROR setting CWD=%s.  errno=%d\n", init_args->lio_argv[2], errno);
                 log_printf(0, "ERROR setting CWD=%s.  errno=%d\n", init_args->lio_argv[2], errno);
             } else {
@@ -2264,6 +1963,10 @@ void *lfs_init_real(struct fuse_config *fuse_cfg, struct fuse_conn_info *conn, l
     lfs->enable_pending_delete_relocate = tbx_inip_get_integer(lfs->lc->ifd, section, "enable_pending_delete_relocate", 1);
     lfs->pending_delete_prefix = tbx_inip_get_string(lfs->lc->ifd, section, "pending_delete_prefix", "/.lfs");
     lfs->pending_delete_prefix_len = strlen(lfs->pending_delete_prefix);
+    while ((lfs->pending_delete_prefix_len > 1) && (lfs->pending_delete_prefix[lfs->pending_delete_prefix_len-1] == '/')) {  //** Names in it are prefix/name
+        lfs->pending_delete_prefix_len--;
+        lfs->pending_delete_prefix[lfs->pending_delete_prefix_len] = '\0';
+    }
     apr_thread_mutex_create(&(lfs->lock), APR_THREAD_MUTEX_DEFAULT, lfs->mpool);
     lfs->pending_delete_table = apr_hash_make(lfs->mpool);
     if (lfs->enable_pending_delete_relocate) {
@@ -2280,7 +1983,10 @@ void *lfs_init_real(struct fuse_config *fuse_cfg, struct fuse_conn_info *conn, l
 
     //** Get the default host ID for opens
     char hostname[1024];
-    apr_gethostname(hostname, sizeof(hostname), lfs->mpool);
+    if (apr_gethostname(hostname, sizeof(hostname), lfs->mpool) != APR_SUCCESS) {
+        snprintf(hostname, sizeof(hostname), "unknown");
+    }
+    hostname[sizeof(hostname)-1] = '\0';
     lfs->id = tbx_stk_strdup(hostname);
 
     // TODO: find a cleaner way to get fops here

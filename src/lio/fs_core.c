@@ -3274,6 +3274,25 @@ static int _fs_same_file(lio_fs_t *fs, const char *a, const char *b)
 }
 
 //*************************************************************************
+// lio_fs_rename_allowed - Returns 1 if the user can rename oldname to newname and 0 otherwise
+//*************************************************************************
+
+int lio_fs_rename_allowed(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, const char *newname)
+{
+    return((fs_osaz_object_remove(fs, ug, oldname) && fs_osaz_object_create(fs, ug, newname)) ? 1 : 0);
+}
+
+//***********************************************************************
+// lio_fs_create_allowed - Returns 1 if the user can make fname, which is the same as being able to remove
+//     it from its directory, and 0 otherwise
+//***********************************************************************
+
+int lio_fs_create_allowed(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname)
+{
+    return((fs_osaz_object_create(fs, ug, fname)) ? 1 : 0);
+}
+
+//*************************************************************************
 // lio_fs_rename - Renames a file.  Like rename(), if both names are the same file nothing is done.
 //*************************************************************************
 
@@ -3290,7 +3309,7 @@ int lio_fs_rename(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *oldname, c
     FS_MON_OBJ_CREATE("FS_RENAME: old=%s new=%s", oldname, newname);
 
     //** Make sure we can access it
-    if (!(fs_osaz_object_remove(fs, ug, oldname) && fs_osaz_object_create(fs, ug, newname))) {
+    if (!lio_fs_rename_allowed(fs, ug, oldname, newname)) {
         TBX_STATS_INC(fs->stats.op[FS_SLOT_RENAME].errors);
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
         return(-EACCES);
@@ -4486,7 +4505,7 @@ int lio_fs_setxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
     osaz_attr_filter_t filter;
     char *val;
     os_fd_t *ofd;
-    int v_size, err, lmode;
+    int v_size, err, lmode, exists;
     int n_readers, n_writers;
 
     v_size = size;
@@ -4530,11 +4549,13 @@ int lio_fs_setxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
 
 already_have_a_lock:
     if (flags != 0) { //** Got an XATTR_CREATE/XATTR_REPLACE
-        v_size = 0;
+        v_size = -fs->lc->max_attr;
         val = NULL;
         err = lio_getattr(fs->lc, fs->lc->creds, (char *)fname, fs->id, (char *)name, (void **)&val, &v_size);
+        if (val) tbx_free(val);
+        exists = ((err == OP_STATE_SUCCESS) && (v_size >= 0)) ? 1 : 0;  //** A missing attribute is a success with no value
         if (flags == XATTR_CREATE) {
-            if (err == OP_STATE_SUCCESS) {
+            if (exists) {
                 if (ofd) gop_sync_exec(os_close_object(fs->lc->os, ofd));  //** Close it if needed
                 FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EEXIST");
                 TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].errors);
@@ -4542,7 +4563,7 @@ already_have_a_lock:
                 return(-EEXIST);
             }
         } else if (flags == XATTR_REPLACE) {
-            if (err != OP_STATE_SUCCESS) {
+            if (!exists) {
                 if (ofd) gop_sync_exec(os_close_object(fs->lc->os, ofd));  //** Close it if needed
                 FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ENOATTR");
                 TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].errors);

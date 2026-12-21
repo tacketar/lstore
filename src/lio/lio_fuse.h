@@ -94,11 +94,15 @@ struct lio_fuse_t {
 #define CAP_PRINTF(fd, conn, cap) fprintf(fd, "#" #cap " : %d - %d\n", CAP_MANGLE(conn, cap)) \
 
 void lfs_pending_delete_mapping_remove(lio_fuse_t *lfs, const char *path);
+char *lfs_pending_delete_name(lio_fuse_t *lfs, lio_fd_t *fd);
+void lfs_pending_delete_last_close(lio_fuse_t *lfs, char *fname);
 int lfs_pending_delete_relocate_object(lio_fuse_t *lfs, const char *oldname, const char *newname);
 int lfs_pending_delete_remove_object(lio_fuse_t *lfs, const char *original, char *mapping);
 char *lfs_pending_delete_mapping_get(lio_fuse_t *lfs, const char *path);
 void _lfs_hint_release(lio_fuse_t *lfs, lio_os_authz_local_t *ug);
 void lfs_symlink_size_update(lio_fuse_t *lfs, struct stat *sbuf, char *flink);
+const char *lfs_symlink_target(lio_fuse_t *lfs, const char *link, char *abslink, int size);
+void lfs_readlink_target(lio_fuse_t *lfs, char *buf, size_t bsize);
 int lfs_rename_flags_check(lio_fuse_t *lfs, const char *newname, unsigned int flags);
 void lfs_ll_print_fuse_info(void *arg, FILE *fd);
 void *lfs_init_real(struct fuse_config *fuse_cfg, struct fuse_conn_info *conn, lio_fuse_init_args_t *lfs_init_args);

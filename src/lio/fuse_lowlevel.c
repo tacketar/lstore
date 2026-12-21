@@ -87,7 +87,7 @@ int ll_inode2path_from_os(lio_fuse_t *lfs, ex_id_t inode_target, char *path, int
 
     //** We got a valid object so parse and update the iLUT
     used = tbx_zigzag_decode((uint8_t *)blob, v_size, &v); n = v;
-    if (used < 0) goto bad;
+    if ((used < 0) || (n < 1)) goto bad;  //** There's always at least the root
 
     ftype = 0;
     path[0] = '\0';
@@ -343,6 +343,7 @@ retry:
         //** Add the dentry
         len = strlen(fname);
         snprintf(fname+len, OS_PATH_MAX-len, "/%s", name);
+        _lfs_hint_release(lfs, &ug);  //** The stat gets its own
         err = ll_fs_stat(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, &(fe.attr), &ftype);
     }
     _lfs_hint_release(lfs, &ug);
@@ -655,6 +656,22 @@ retry:
 
 
 //*****************************************************************
+// ll_reply_xattr_text - Replies to a getxattr with text that's len bytes, like getxattr() does: the size if size is 0,
+//    ERANGE if it doesn't fit, and otherwise the text
+//*****************************************************************
+
+static void ll_reply_xattr_text(fuse_req_t req, const char *buf, int len, size_t size)
+{
+    if (size == 0) {
+        fuse_reply_xattr(req, len);
+    } else if ((size_t)len > size) {
+        fuse_reply_err(req, ERANGE);
+    } else {
+        fuse_reply_buf(req, buf, len);
+    }
+}
+
+//*****************************************************************
 // _ll_inode_lookup_text - Takes the inode info and forms the return string
 //*****************************************************************
 
@@ -721,9 +738,6 @@ void ll_inode_lut_get(lio_fuse_t *lfs, fuse_req_t req, fuse_ino_t ino, const cha
     if (lfs->ilut == NULL) {
         fuse_reply_err(req, ENODATA);
         return;
-    } else if (size == 0) {
-        fuse_reply_xattr(req, 64*1024);
-        return;
     }
 
     inode_curr = inode_target;
@@ -754,7 +768,7 @@ void ll_inode_lut_get(lio_fuse_t *lfs, fuse_req_t req, fuse_ino_t ino, const cha
     //** Now form the return string
     len = _ll_inode_lookup_text(buf, sizeof(buf), n_dirs, dentry, inode_table, ftype);
 
-    fuse_reply_buf(req, buf, len);
+    ll_reply_xattr_text(req, buf, len, size);
     return;
 }
 
@@ -770,10 +784,6 @@ void ll_inode_os_get(lio_fuse_t *lfs, fuse_req_t req, fuse_ino_t ino, const char
 
     inode_target = 0;
     sscanf(name, XIDT, &inode_target);
-    if (size == 0) {
-        fuse_reply_xattr(req, 64*1024);
-        return;
-    }
 
     force_os = 1;
     fname[0] = 0;
@@ -784,8 +794,9 @@ void ll_inode_os_get(lio_fuse_t *lfs, fuse_req_t req, fuse_ino_t ino, const char
     }
 
     len = strlen(fname);
+    if (len >= OS_PATH_MAX-1) len = OS_PATH_MAX-2;  //** Room for the newline
     fname[len] = '\n'; fname[len+1]=0;
-    fuse_reply_buf(req, fname, len+1);
+    ll_reply_xattr_text(req, fname, len+1, size);
     return;
 }
 
@@ -819,8 +830,13 @@ void ll_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size)
     int err, ftype;
     int force_os = 0;
 
-    //** See if we have a special xattr we directly parse
+    //** See if we have a special xattr we directly parse.  They give any inode's path, using the mount's own creds,
+    //** so only root and the user running the mount can use them
     if (strncmp("lfs.inode.", name, 10) == 0) {
+        if ((fuse_req_ctx(req)->uid != 0) && (fuse_req_ctx(req)->uid != getuid())) {
+            fuse_reply_err(req, EPERM);
+            return;
+        }
         if (strncmp("lut.", name + 10, 4) == 0) {
             ll_inode_lut_get(lfs, req, ino, name + 14, size);
             return;
@@ -891,7 +907,7 @@ retry:
     err = lio_fs_setxattr(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, name, value, size, flags);
     _lfs_hint_release(lfs, &ug);
 
-    if (force_os == 0) { force_os = 1; goto retry; }
+    if ((err != 0) && (force_os == 0)) { force_os = 1; goto retry; }  //** The path could be stale so try the LServer's
 
     fuse_reply_err(req, -err);
 }
@@ -918,7 +934,7 @@ retry:
     err = lio_fs_removexattr(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, name);
     _lfs_hint_release(lfs, &ug);
 
-    if (force_os == 0) { force_os = 1; goto retry; }
+    if ((err != 0) && (force_os == 0)) { force_os = 1; goto retry; }  //** The path could be stale so try the LServer's
 
     fuse_reply_err(req, -err); //** fuse_reply_err expects a positive error
 }
@@ -957,7 +973,7 @@ retry:
     if (dit->fsit == NULL) {
         tbx_free(dit);
         if (force_os == 0) { force_os = 1; goto retry; }
-        fuse_reply_err(req, ENOENT);
+        fuse_reply_err(req, (lio_fs_exists(lfs->fs, fname) > 0) ? EACCES : ENOENT);  //** It's there so we can't read it
         return;
     }
 
@@ -1082,6 +1098,7 @@ void ll_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, stru
 
             //** Do the stat
             err = ll_fs_stat(lfs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), fname, &(de->fe.attr), &ftype);
+            _lfs_hint_release(lfs, &ug);
             log_printf(0, "ERROR:C MISSING_INODE! inode=" XIDT " de=%s dirname=%s fs_stat_err=%d\n", de->fe.attr.st_ino, de->dentry, dit->dirname, err);
             notify_printf(lfs->lc->notify, 1, lfs->lc->creds, "ERROR:C MISSING_INODE! inode=" XIDT " de=%s dirname=%s fs_stat_err=%d\n", de->fe.attr.st_ino, de->dentry, dit->dirname, err);
 
@@ -1222,17 +1239,7 @@ retry:
         return;
     }
 
-    //** If the link is an absolute path we need to peel off the mount point to the get attribs to link correctly
-    //** We only support symlinks within LFS
-    link2 = link;
-    if (link[0] == '/') { //** Got an abs symlink
-        if (strncmp(link, lfs->mount_point, lfs->mount_point_len) == 0) { //** abs symlink w/in LFS
-            link2 = &(link[lfs->mount_point_len]);
-        } else {  //** It's out of bounds of LFS so need to munge it to let FS know
-            snprintf(abslink, sizeof(abslink)-1, "%s%s", OS_SL_OOB_MAGIC, link); abslink[sizeof(abslink)-1] = '\0';
-            link2 = abslink;
-        }
-    }
+    link2 = lfs_symlink_target(lfs, link, abslink, sizeof(abslink));  //** Absolute ones are stored relative to the mount
 
     err = lio_fs_symlink(lfs->fs, _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), link2, path);
     _lfs_hint_release(lfs, &ug);
@@ -1355,8 +1362,8 @@ retry:
         if (force_os == 0) { force_os = 1; goto retry; }
     }
 
-    //** Remove the entry and return
-    os_inode_lut_dentry_del(lfs->ilut, 1, parent, name);
+    //** Remove the entry if it's gone and return
+    if (err == 0) os_inode_lut_dentry_del(lfs->ilut, 1, parent, name);
     fuse_reply_err(req, -err);
 }
 
@@ -1369,7 +1376,6 @@ void ll_rename(fuse_req_t req, fuse_ino_t parent, const char *name, fuse_ino_t n
     lio_fuse_t *lfs = _get_lfs_context();
     lio_os_authz_local_t ug;
     int err, ftype;
-    char *cptr;
     char oldpath[OS_PATH_MAX];
     char newpath[OS_PATH_MAX];
     ex_id_t inode;
@@ -1387,6 +1393,7 @@ retry:
         fuse_reply_err(req, ENOENT);
         return;
     }
+    _lfs_hint_release(lfs, &ug);  //** The rename gets its own
 
     //** See if we have a valid parent
     if (ll_new_object_prep(lfs, newparent, newname, newpath, &force_os) != 0) {
@@ -1396,20 +1403,14 @@ retry:
 
     err = lfs_rename_flags_check(lfs, newpath, flags);
     if (err) {
-        _lfs_hint_release(lfs, &ug);
         fuse_reply_err(req, -err);
         return;
     }
 
-    //**FIXME  Not sure how this works with the low-level drivers
-    //** See if this is a .fuse_hidden rename
-    cptr = rindex(newpath, '/');
-    if ((lfs->enable_pending_delete_relocate == 1) && (strncmp(cptr, "/.fuse_hidden", 13) == 0)) {
-        err = lfs_pending_delete_relocate_object(lfs, oldpath, newpath);
-    } else {
-        err = lio_fs_rename(lfs->fs,  _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), oldpath, newpath);
-        _lfs_hint_release(lfs, &ug);
-    }
+    //** Unlike the high-level library the low-level one doesn't hide removed files that are open, using .fuse_hidden
+    //** names, since fs_core handles them.  So those names are renamed like any other
+    err = lio_fs_rename(lfs->fs,  _ll_get_fuse_ug(lfs, &ug, fuse_req_ctx(req)), oldpath, newpath);
+    _lfs_hint_release(lfs, &ug);
 
     if (err == 0) os_inode_lut_dentry_rename(lfs->ilut, 1, inode, ftype, parent, name, newparent, newname);
 
@@ -1427,10 +1428,9 @@ void ll_readlink(fuse_req_t req, fuse_ino_t ino)
 {
     lio_fuse_t *lfs = _get_lfs_context();
     lio_os_authz_local_t ug;
-    int n, err, ftype, bsize;
+    int err, ftype, bsize;
     char buf[OS_PATH_MAX];
     char path[OS_PATH_MAX];
-    char flink[OS_PATH_MAX];
     int force_os = 0;
 
     //** See if we have a valid inode
@@ -1450,16 +1450,7 @@ retry:
         return;
     }
 
-    if (buf[0] == '/') { //** Absolute path so need to prepend the mount path
-        if (lfs->mount_point_len != 0) {
-            flink[OS_PATH_MAX-1] = 0;
-            n = snprintf(flink, OS_PATH_MAX, "%s%s", lfs->mount_point, buf);
-            memcpy(buf, flink, n+1);
-        }
-    } else if (strncmp(buf, OS_SL_OOB_MAGIC, OS_SL_OOB_MAGIC_LEN) == 0) {
-        strcpy(flink, buf + OS_SL_OOB_MAGIC_LEN);
-        strcpy(buf, flink);
-    }
+    lfs_readlink_target(lfs, buf, bsize);
 
     fuse_reply_readlink(req, buf);
 }
@@ -1529,16 +1520,7 @@ void ll_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
     lio_fd_t *fd = (lio_fd_t *)fi->fh;
     int err;
 
-    //** Check if we need to flag it as to remove on close by looking to see if it's in the trash LFS prefix
-    //** FUSE will abandon removing it if the parent directory is remoaved first.
-    if (strncmp(lfs->pending_delete_prefix, fd->fh->fname, lfs->pending_delete_prefix_len) == 0) {
-        if (fd->fh->fname[lfs->pending_delete_prefix_len] == '/') {
-            lio_fs_object_remove(lfs->fs, NULL, fd->fh->fname, OS_OBJECT_FILE_FLAG);
-            lfs_pending_delete_mapping_remove(lfs, fd->fh->fname);
-        }
-    }
-
-    err = lio_fs_close(lfs->fs, fd);
+    err = lio_fs_close(lfs->fs, fd);  //** fs_core removes it if it was removed while open
 
     fuse_reply_err(req, -err);
 }
@@ -1593,14 +1575,17 @@ void ll_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse
         fuse_reply_err(req, -err);
         if (buf != tmpbuf) {
             tbx_free(buf);
-            TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_FLL_LISTXATTR].finished);
+            TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_FLL_READ].finished);
         }
         return;
     }
 
     fuse_reply_buf(req, buf, err);
 
-    if (buf != tmpbuf) tbx_free(buf);
+    if (buf != tmpbuf) {
+        tbx_free(buf);
+        TBX_STATS_INC(_misc_stats[LIO_MISC_STATS_SLOT_FLL_READ].finished);
+    }
 }
 
 //********************************************************
