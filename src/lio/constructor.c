@@ -2,6 +2,7 @@
 #include <apr_general.h>
 #include <tbx/assert_result.h>
 #include <tbx/constructor_wrapper.h>
+#include <tbx/constructor.h>
 
 #ifdef ACCRE_CONSTRUCTOR_PREPRAGMA_ARGS
 #pragma ACCRE_CONSTRUCTOR_PREPRAGMA_ARGS(ibp_construct_fn)
@@ -25,5 +26,6 @@ static void lio_construct_fn() {
 }
 
 static void lio_destruct_fn() {
+    if (tbx_exit_guard_held()) return;  //** Still running so apr_terminate() would hang.  See tbx_destruct_fn()
     apr_terminate();
 }

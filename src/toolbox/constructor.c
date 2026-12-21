@@ -61,6 +61,17 @@ static void tbx_construct_fn() {
 //** This is a dummy routine to trigger loading the constructor when using a static library
 void tbx_construct_fn_static() { return; }
 
+//** How many holders of the exit guard there are
+static int _tbx_exit_guard = 0;
+
+void tbx_exit_guard_hold() { __atomic_add_fetch(&_tbx_exit_guard, 1, __ATOMIC_SEQ_CST); }
+void tbx_exit_guard_release() { __atomic_sub_fetch(&_tbx_exit_guard, 1, __ATOMIC_SEQ_CST); }
+int tbx_exit_guard_held() { return(__atomic_load_n(&_tbx_exit_guard, __ATOMIC_SEQ_CST) > 0); }
+
+//** apr_terminate() destroys every pool.  If the process is exiting without shutting down, LStore's threads
+//** are still waiting on condition variables in them and destroying those never returns, so it's skipped.
+//** The process is ending so the OS reclaims the memory anyway.
 static void tbx_destruct_fn() {
+    if (tbx_exit_guard_held()) return;
     apr_terminate();
 }

@@ -26,6 +26,13 @@ extern "C" {
 
 TBX_API void tbx_construct_fn_static();
 
+//** Exit guard.  While it's held the library destructors skip apr_terminate().  It's held while LStore's
+//** background threads run, from gop_init_opque_system() to gop_shutdown(), since apr_terminate() at exit
+//** would hang destroying the condition variables those threads are waiting on.
+TBX_API void tbx_exit_guard_hold();
+TBX_API void tbx_exit_guard_release();
+TBX_API int tbx_exit_guard_held();
+
 #ifdef __cplusplus
 }
 #endif
