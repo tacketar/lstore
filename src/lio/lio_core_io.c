@@ -1835,6 +1835,22 @@ look_again:  //** Someone else made it while we were.  See below
         }
     }
 
+    //** A file open for writing updates its attributes on flushes and the close.  Those go through an object handle,
+    //** which takes no lock, so they stay with the file if another client renames it or a directory above it.  By
+    //** name they'd go to whatever has the old name now.
+    if ((fd->ofd == NULL) && (op->mode & LIO_WRITE_MODE) && ((dtype & (OS_OBJECT_FIFO_FLAG|OS_OBJECT_SOCKET_FLAG)) == 0)) {
+        err = gop_sync_exec(os_open_object(lc->os, fd->creds, fd->path, OS_MODE_READ_IMMEDIATE, op->id, &(fd->ofd), op->max_wait));
+        if (err != OP_STATE_SUCCESS) {
+            log_printf(15, "ERROR opening os object fname=%s\n", fd->path);
+            fd->ofd = NULL;
+            tbx_free(fd);
+            *op->fd = NULL;
+            tbx_free(op->path);
+            _op_set_status(status, OP_STATE_FAILURE, -EIO);
+            return(status);
+        }
+    }
+
     //** Lock the Open/Close lock to sync.  The lock comes from the inode but loading the attributes gets the inode again.
     //** If the file was replaced since we looked it up they're different and we have the wrong lock, so switch and reload.
     //** If we didn't get an inode when we looked it up, there's nothing to compare.  A file without one gets a made up
