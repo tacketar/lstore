@@ -2828,13 +2828,13 @@ ssize_t lio_fs_pread(lio_fs_t *fs, lio_fd_t *fd, char *buf, size_t size, off_t o
     t1 = size;
     t2 = off;
 
-    FS_MON_OBJ_CREATE_IRATE(size, "FS_PREAD: off=" OT " size=" ST, off, size);
-    log_printf(2, "fname=%s size=" XOT " off=" XOT " fd=%p\n", fd->path, t1, t2, fd);
     if (fd == NULL) {
         log_printf(0, "ERROR: Got a null file desriptor\n");
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EDADF");
         return(-EBADF);
     }
+
+    FS_MON_OBJ_CREATE_IRATE(size, "FS_PREAD: off=" OT " size=" ST, off, size);
+    log_printf(2, "fname=%s size=" XOT " off=" XOT " fd=%p\n", fd->path, t1, t2, fd);
 
     if (size > SSIZE_MAX) {  //** No buffer is that big so Linux fails it too.  lio_read() would get a negative size
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EFAULT");
@@ -2922,17 +2922,29 @@ ssize_t lio_fs_read(lio_fs_t *fs, lio_fd_t *fd, char *buf, size_t size)
 }
 
 //*****************************************************************
+// _fs_rw_ex_error - The return for lio_fs_read_ex() and lio_fs_write_ex().  The errnos the I/O's own checks give are
+//    passed back, like EINVAL for a bad range.  Any other failure, like one from a depot, is EIO.
+//*****************************************************************
+
+static int _fs_rw_ex_error(gop_op_status_t status)
+{
+    if (status.op_status == OP_STATE_SUCCESS) return(0);
+    if ((status.error_code == -EINVAL) || (status.error_code == -EBADF) || (status.error_code == -EFBIG)) return(status.error_code);
+    return(-EIO);
+}
+
+//*****************************************************************
 // lio_fs_read_ex - Performs a multi-offset, ie gather, read
 //*****************************************************************
 
 int lio_fs_read_ex(lio_fs_t *fs, lio_fd_t *fd, int n_ex_iov, ex_tbx_iovec_t *ex_iov, const struct iovec *iov, int iovcnt, size_t iov_nbytes, off_t iov_off)
 {
     tbx_tbuf_t tbuf;
-    int err;
+    gop_op_status_t status;
     apr_time_t now;
     ex_off_t dti;
 
-    FS_MON_OBJ_CREATE_IRATE(iov_nbytes, "FS_READ_EX: n_ex=%d n_iov=%d off[0]=" OT " size=" XOT, n_ex_iov, iovcnt, ex_iov[0].offset, iov_nbytes);
+    FS_MON_OBJ_CREATE_IRATE(iov_nbytes, "FS_READ_EX: n_ex=%d n_iov=%d off[0]=" OT " size=" XOT, n_ex_iov, iovcnt, (n_ex_iov > 0) ? ex_iov[0].offset : 0, iov_nbytes);  //** There may not be any ranges
     tbx_monitor_obj_reference(&mo, &(fd->fh->mo));
 
     tbx_tbuf_vec(&tbuf, iov_nbytes, iovcnt, (struct iovec *)iov);
@@ -2940,7 +2952,7 @@ int lio_fs_read_ex(lio_fs_t *fs, lio_fd_t *fd, int n_ex_iov, ex_tbx_iovec_t *ex_
     now = apr_time_now();
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FREAD_OPS].submitted);
     TBX_STATS_ADD(fs->stats.op[FS_SLOT_FREAD_BYTES].submitted, iov_nbytes);
-    err = gop_sync_exec(lio_read_ex_gop(fd, n_ex_iov, ex_iov, &tbuf, iov_off, NULL));
+    status = gop_sync_exec_status(lio_read_ex_gop(fd, n_ex_iov, ex_iov, &tbuf, iov_off, NULL));
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FREAD_OPS].finished);
     TBX_STATS_ADD(fs->stats.op[FS_SLOT_FREAD_BYTES].finished, iov_nbytes);
     dti = apr_time_now() - now;
@@ -2951,7 +2963,7 @@ int lio_fs_read_ex(lio_fs_t *fs, lio_fd_t *fd, int n_ex_iov, ex_tbx_iovec_t *ex_
 
     FS_MON_OBJ_DESTROY();
 
-    return(((err == OP_STATE_SUCCESS) ? 0 : -EIO));
+    return(_fs_rw_ex_error(status));
 }
 
 //*****************************************************************
@@ -2970,14 +2982,15 @@ ssize_t lio_fs_pwrite(lio_fs_t *fs, lio_fd_t *fd, const char *buf, size_t size, 
     t1 = size;
     t2 = off;
 
-    FS_MON_OBJ_CREATE_IRATE(size, "FS_PWRITE: off=" OT " size=" ST, off, size);
-
-    log_printf(2, "fname=%s size=" XOT " off=" XOT " fd=%p\n", fd->path, t1, t2, fd);
-    tbx_log_flush();
     if (fd == NULL) {
         log_printf(0, "ERROR: Got a null LFS handle\n");
         return(-EBADF);
     }
+
+    FS_MON_OBJ_CREATE_IRATE(size, "FS_PWRITE: off=" OT " size=" ST, off, size);
+
+    log_printf(2, "fname=%s size=" XOT " off=" XOT " fd=%p\n", fd->path, t1, t2, fd);
+    tbx_log_flush();
 
     if (size > SSIZE_MAX) {  //** No buffer is that big so Linux fails it too.  lio_write() would get a negative size
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EFAULT");
@@ -3073,11 +3086,11 @@ ssize_t lio_fs_writev(lio_fs_t *fs, lio_fd_t *fd, const struct iovec *iov, int i
 int lio_fs_write_ex(lio_fs_t *fs, lio_fd_t *fd, int n_ex_iov, ex_tbx_iovec_t *ex_iov, const struct iovec *iov, int iovcnt, size_t iov_nbytes, off_t iov_off)
 {
     tbx_tbuf_t tbuf;
-    int err;
+    gop_op_status_t status;
     apr_time_t now;
     ex_off_t dti;
 
-    FS_MON_OBJ_CREATE_IRATE(iov_nbytes, "FS_WRITE_EX: n_ex=%d n_iov=%d off[0]=" OT " size=" XOT, n_ex_iov, iovcnt, ex_iov[0].offset, iov_nbytes);
+    FS_MON_OBJ_CREATE_IRATE(iov_nbytes, "FS_WRITE_EX: n_ex=%d n_iov=%d off[0]=" OT " size=" XOT, n_ex_iov, iovcnt, (n_ex_iov > 0) ? ex_iov[0].offset : 0, iov_nbytes);  //** There may not be any ranges
     tbx_monitor_obj_reference(&mo, &(fd->fh->mo));
 
     tbx_tbuf_vec(&tbuf, iov_nbytes, iovcnt, (struct iovec *)iov);
@@ -3085,7 +3098,7 @@ int lio_fs_write_ex(lio_fs_t *fs, lio_fd_t *fd, int n_ex_iov, ex_tbx_iovec_t *ex
     now = apr_time_now();
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FWRITE_OPS].submitted);
     TBX_STATS_ADD(fs->stats.op[FS_SLOT_FWRITE_BYTES].submitted, iov_nbytes);
-    err = gop_sync_exec(lio_write_ex_gop(fd, n_ex_iov, ex_iov, &tbuf, iov_off, NULL));
+    status = gop_sync_exec_status(lio_write_ex_gop(fd, n_ex_iov, ex_iov, &tbuf, iov_off, NULL));
     TBX_STATS_INC(fs->stats.op[FS_SLOT_FWRITE_OPS].finished);
     TBX_STATS_ADD(fs->stats.op[FS_SLOT_FWRITE_BYTES].finished, iov_nbytes);
     dti = apr_time_now() - now;
@@ -3096,7 +3109,7 @@ int lio_fs_write_ex(lio_fs_t *fs, lio_fd_t *fd, int n_ex_iov, ex_tbx_iovec_t *ex
 
     FS_MON_OBJ_DESTROY();
 
-    return(((err == OP_STATE_SUCCESS) ? 0 : -EIO));
+    return(_fs_rw_ex_error(status));
 }
 
 //*****************************************************************
@@ -3395,17 +3408,15 @@ int lio_fs_copy_lio2local(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *sr
     if (err == OP_STATE_SUCCESS) { //** See if we need to set the exec bits
         err = 0;
         ftype = lio_fs_exists(fs, src_lio_fname);
-        stat(dest_local_fname, &sbuf);
-        if (ftype & OS_OBJECT_EXEC_FLAG)  {
-            if (sbuf.st_mode & S_IRUSR) sbuf.st_mode |= S_IXUSR;
-            if (sbuf.st_mode & S_IRGRP) sbuf.st_mode |= S_IXGRP;
-            if (sbuf.st_mode & S_IROTH) sbuf.st_mode |= S_IXOTH;
-            chmod(dest_local_fname, sbuf.st_mode);
-        } else {
-            if (sbuf.st_mode & S_IRUSR) sbuf.st_mode ^= S_IXUSR;
-            if (sbuf.st_mode & S_IRGRP) sbuf.st_mode ^= S_IXGRP;
-            if (sbuf.st_mode & S_IROTH) sbuf.st_mode ^= S_IXOTH;
-            chmod(dest_local_fname, sbuf.st_mode);
+        if (stat(dest_local_fname, &sbuf) == 0) {
+            if (ftype & OS_OBJECT_EXEC_FLAG)  {  //** Whoever can read it can run it
+                if (sbuf.st_mode & S_IRUSR) sbuf.st_mode |= S_IXUSR;
+                if (sbuf.st_mode & S_IRGRP) sbuf.st_mode |= S_IXGRP;
+                if (sbuf.st_mode & S_IROTH) sbuf.st_mode |= S_IXOTH;
+            } else {  //** The source isn't executable so none of the exec bits should be set
+                sbuf.st_mode &= ~(S_IXUSR|S_IXGRP|S_IXOTH);
+            }
+            chmod(dest_local_fname, sbuf.st_mode & 07777);
         }
     } else {
         err = -1;
@@ -3841,6 +3852,7 @@ int lio_fs_listxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
     err = gop_sync_exec(os_open_object(fs->lc->os, fs->lc->creds, (char *)fname, OS_MODE_READ_IMMEDIATE, fs->id, &fd, fs->lc->timeout));
     if (err != OP_STATE_SUCCESS) {
         log_printf(15, "ERROR: opening file: %s err=%d\n", fname, err);
+        lio_os_regex_table_destroy(attr_regex);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_LISTXATTR].finished);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_LISTXATTR].errors);
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ENOENT");
@@ -3849,6 +3861,8 @@ int lio_fs_listxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
     it = os_create_attr_iter(fs->lc->os, fs->lc->creds, fd, attr_regex, 0);
     if (it == NULL) {
         log_printf(15, "ERROR creating iterator for fname=%s\n", fname);
+        gop_sync_exec(os_close_object(fs->lc->os, fd));
+        lio_os_regex_table_destroy(attr_regex);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_LISTXATTR].finished);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_LISTXATTR].errors);
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ENOENT");
@@ -3868,7 +3882,7 @@ int lio_fs_listxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, 
     }
     while (os_next_attr(fs->lc->os, it, &key, (void **)&val, &v_size) == 0) {
         n = strlen(key);
-        if ((n+bpos) > bufsize) {
+        if ((n+1+bpos) > bufsize) {  //** The name and its NUL
             bufsize = bufsize + n + 10*1024;
             tbx_type_realloc(buf, char, bufsize);
         }
@@ -4148,6 +4162,22 @@ void lio_fs_get_tape_attr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fn
 }
 
 //*****************************************************************
+// _fs_usr1_allowed - Returns 1 if the caller can use lfs.usr1, which writes a dump of the client's state to a file
+//    as the client's user.  Only root and the user running the client can.
+//*****************************************************************
+
+static int _fs_usr1_allowed(lio_fs_t *fs, lio_os_authz_local_t *ug)
+{
+    lio_os_authz_local_t dug, *ug_used;
+    int ok;
+
+    ug_used = _fs_get_ug(fs, ug, &dug);
+    ok = ((ug_used->uid == 0) || (ug_used->uid == getuid())) ? 1 : 0;
+    _fs_release_ug(fs, ug_used, &dug);
+    return(ok);
+}
+
+//*****************************************************************
 //  lio_fs_set_usr1 - Uses the provided attr value as a filename
 //      to store  the normal SIGUSR1 information
 //*****************************************************************
@@ -4292,7 +4322,7 @@ int lio_fs_getxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
 
     //** See if this are always empty attrs
     if (fs->enable_security_attr_checks == 0) {
-        if (strncmp("system.posix_", name, 17) == 0) {
+        if (strncmp("system.posix_acl_", name, 17) == 0) {
             if ((strcmp("access", name + 17) == 0) || (strcmp("default", name + 17) == 0)) {
                 FS_MON_OBJ_DESTROY_MESSAGE("ENODATA");
                 TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
@@ -4307,6 +4337,12 @@ int lio_fs_getxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
 
     //** See if we are trying to dump state
     if (strcmp("lfs.usr1", name) == 0) {
+        if (!_fs_usr1_allowed(fs, ug)) {
+            FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EPERM");
+            TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].errors);
+            TBX_STATS_INC(fs->stats.op[FS_SLOT_GETXATTR].finished);
+            return(-EPERM);
+        }
         vs = size;
         lio_fs_get_usr1(fs, ug, name, buf, &vs);
         FS_MON_OBJ_DESTROY();
@@ -4464,7 +4500,7 @@ int lio_fs_setxattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, c
 
     TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].submitted);
 
-    if (_fs_perms_attr_denied(fs, ug, name)) {
+    if ((_fs_perms_attr_denied(fs, ug, name)) || ((strcmp("lfs.usr1", name) == 0) && (!_fs_usr1_allowed(fs, ug)))) {
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EPERM");
         TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].errors);
         TBX_STATS_INC(fs->stats.op[FS_SLOT_SETXATTR].finished);
@@ -4581,7 +4617,9 @@ int lio_fs_removexattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname
     int n_readers, n_writers;
     os_fd_t *ofd;
 
-    FS_MON_OBJ_CREATE("FS_SETXATTR: fname=%s aname=%s", fname, name);
+    FS_MON_OBJ_CREATE("FS_RMXATTR: fname=%s aname=%s", fname, name);
+
+    TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].submitted);
 
     //** We don't allow setting these attributes from the FS
     if ((strcmp("system.posix_acl_access", name) == 0) ||
@@ -4589,18 +4627,20 @@ int lio_fs_removexattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname
         (strcmp("system.exnode.data", name) == 0)) {
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
         TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].errors);
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].finished);
         return(-EACCES);
     }
 
     if (_fs_perms_attr_denied(fs, ug, name)) {
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EPERM");
         TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].errors);
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].finished);
         return(-EPERM);
     }
 
-    if ((fs->enable_tape == 1) && (strcmp(name, LIO_FS_TAPE_ATTR) == 0)) {
+    if ((fs->enable_tape == 1) && (strcmp(name, LIO_FS_TAPE_ATTR) == 0)) {  //** Nothing to remove
         FS_MON_OBJ_DESTROY();
-        TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].errors);
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].finished);
         return(0);
     }
 
@@ -4608,10 +4648,9 @@ int lio_fs_removexattr(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname
     if (!fs_osaz_object_access(fs, ug, fname, OS_MODE_WRITE_IMMEDIATE)) {
         FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EACCES");
         TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].errors);
+        TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].finished);
         return(-EACCES);
     }
-
-    TBX_STATS_INC(fs->stats.op[FS_SLOT_RMXATTR].submitted);
 
     //** If needed get a lock
     ofd = NULL;
@@ -4865,7 +4904,7 @@ int lio_fs_statfs(lio_fs_t *fs, lio_os_authz_local_t *ug, const char *fname, str
 
     FS_MON_OBJ_CREATE("FS_STATFS");
 
-    memset(sfs, 0, sizeof(struct statvfs));
+    memset(sfs, 0, sizeof(*sfs));
 
     //** Get the config
     config = rs_get_rid_config(fs->lc->rs);
