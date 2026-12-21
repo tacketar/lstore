@@ -3158,6 +3158,7 @@ int lio_fs_flush(lio_fs_t *fs, lio_fd_t *fd)
 ex_off_t lio_fs_copy_file_range(lio_fs_t *fs, lio_fd_t *fd_in, off_t offset_in, lio_fd_t *fd_out, off_t offset_out, size_t size)
 {
     int err;
+    gop_op_status_t status;
     ex_off_t ssize, nbytes;
 
     if (fd_in == NULL) {
@@ -3206,11 +3207,13 @@ ex_off_t lio_fs_copy_file_range(lio_fs_t *fs, lio_fd_t *fd_in, off_t offset_in, 
     tbx_monitor_obj_reference(&mo, &(fd_in->fh->mo));
     tbx_monitor_obj_reference(&mo, &(fd_out->fh->mo));
 
-    //** Do the copy op
-    err = gop_sync_exec(lio_cp_lio2lio_gop(fd_in, fd_out, 0, NULL, offset_in, offset_out, nbytes, 0, fs->rw_hints));
-    if (err != OP_STATE_SUCCESS) {
-        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("EIO");
-        return(-EIO);
+    //** Do the copy op.  The errnos the copy's own checks give are passed back, like EINVAL for overlapping ranges in
+    //** the same file.  Any other failure, like one from a depot, is EIO.
+    status = gop_sync_exec_status(lio_cp_lio2lio_gop(fd_in, fd_out, 0, NULL, offset_in, offset_out, nbytes, 0, fs->rw_hints));
+    if (status.op_status != OP_STATE_SUCCESS) {
+        err = ((status.error_code == -EINVAL) || (status.error_code == -EFBIG) || (status.error_code == -EBADF)) ? status.error_code : -EIO;
+        FS_MON_OBJ_DESTROY_MESSAGE_ERROR("ERROR=%d", -err);
+        return(err);
     }
 
     FS_MON_OBJ_DESTROY();
