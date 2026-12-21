@@ -119,20 +119,28 @@ void tbx_siginfo_handler_remove(int signal, tbx_siginfo_fn_t fn, void *arg)
 }
 
 // ***************************************************************
-// tbx_siginfo_trigger - Does a manual triggering of the signal
+// tbx_siginfo_trigger - Does a manual triggering of the signal.  The dump
+//     file isn't opened through a symlink, and a new one is only readable
+//     by its owner since the dump has the program's internal state.
 // ***************************************************************
 
 void tbx_siginfo_trigger(int signal, const char *fname)
 {
     FILE *fd;
     si_task_t *t;
+    int ofd;
     if ((signal < 1) || (signal > MAX_SIG)) return;
     if (_si_pool == NULL) return;  //** Not installed or it's been shut down
 
     apr_thread_mutex_lock(_si_lock);
-    fd = tbx_io_fopen(fname, "w");
+    fd = NULL;
+    ofd = tbx_io_open(fname, O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC, 0600);
+    if (ofd != -1) {
+        fd = fdopen(ofd, "w");
+        if (fd == NULL) tbx_io_close(ofd);
+    }
     if (fd == NULL) {
-        log_printf(0, "Unable to dump info to %s for signal %d\n", _siginfo_name[signal], signal);
+        log_printf(0, "Unable to dump info to %s for signal %d errno=%d\n", fname, signal, errno);
         goto failed;
     }
 
