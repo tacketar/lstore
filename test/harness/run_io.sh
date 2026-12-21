@@ -48,7 +48,10 @@
 #**             with writes in pieces, a stalled reader and a byte corrupted on the wire)
 #**   mq        psk_test (PSK key text checks and reloads of a scratch PSK file, with leak checking on), mq_sig_test
 #**             (ZMQ contexts leave the program's SIGINT and SIGTERM handlers alone), mq_iter_test (listings through
-#**             the remote object service client that leave attributes unread or ask for 2000), 40 lio_ls at once
+#**             the remote object service client that leave attributes unread or ask for 2000, attribute list
+#**             listings into the caller's own buffer with an attribute missing), rc_unit (the remote object service client's requests and replies with no server:
+#**             fsck's request outliving its stack, -ENOKEY replies to attribute sets and user locks, the regex
+#**             aborts' IDs, negative sizes), 40 lio_ls at once
 #**             against the server (each client's ROUTER socket needs its own identity and ZMQ_ROUTER_MANDATORY)
 #**   gop       gop_test (gop ops and ques on their own with no server: failures of every kind reaching the que, ops
 #**             only running once, ques with 1 task, auto destroy, timed waits, a full portal and threads sharing a que)
@@ -287,6 +290,14 @@ mq() {
         ht_lio lio_rm -rd 5 "@:$d" > /dev/null 2>&1
     fi
 
+    #** rc_unit runs the client code with no server.  Stack use after return detection catches a request that still
+    #** points at a function's locals when it's sent
+    o=$HT_OUT/rc_unit.out
+    if p=$(ht_prog rc_unit); then
+        echo "rc_unit: $(ASAN_OPTIONS=$ASAN_OPTIONS:detect_leaks=1:detect_stack_use_after_return=1 timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: |SUMMARY: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+
     #** 40 clients logging in at once.  Each lists the normal area, which has to work and list something
     n=40; nbad=0
     l0=0; nl=$(ht_notify_log) && l0=$(wc -l < "$nl")
@@ -324,6 +335,15 @@ toolbox() {
             echo "$t: SKIP (not built: configure LStore with -DBUILD_TESTS=ON)"
         fi
     done
+
+    #** notify_test makes its logs in a directory of its own under $HT_OUT
+    o=$HT_OUT/notify_test.out
+    if p=$(ht_prog notify_test); then
+        x=$HT_OUT/notify_test.d; rm -rf "${x:?}"; mkdir -p "$x"
+        echo "notify_test: $(ASAN_OPTIONS=$ASAN_OPTIONS:detect_leaks=1 timeout 60 "$p" "$x" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: |SUMMARY: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+        rm -rf "${x:?}"
+    fi
 
     o=$HT_OUT/thread_pool_test.out
     if p=$(ht_prog thread_pool_test); then
