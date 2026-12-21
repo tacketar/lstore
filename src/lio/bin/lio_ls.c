@@ -265,7 +265,11 @@ int main(int argc, char **argv)
             info_printf(lio_ifd, 0, "ERROR: Failed with object_iter creation\n");
             log_printf(0, "ERROR: Failed with object_iter creation\n");
             return_code = EIO;
-            goto finished;
+            lio_path_release(&tuple);
+            if (rp_single != NULL) lio_os_regex_table_destroy(rp_single);
+            if (ro_single != NULL) lio_os_regex_table_destroy(ro_single);
+            rp_single = ro_single = NULL;
+            break;
         }
 
         while ((ftype = lio_next_object(tuple.lc, it, &fname, &prefix_len)) > 0) {
@@ -340,7 +344,6 @@ int main(int argc, char **argv)
 
     if (fcount == 0) return_code = 2;
 
-finished:
     gop_opque_free(q, OP_DESTROY);
 
     lio_shutdown();

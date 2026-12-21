@@ -1894,10 +1894,25 @@ static void path_options_tuple_check(lio_path_tuple_t *tuple, const char *path)
 }
 
 //***************************************************************
+// path_options_regex_check - Quits with EINVAL if the option's regex or glob didn't compile.  Going on without it
+//    would select everything, like lio_rm removing every object instead of the ones the -ro picks.
+//***************************************************************
+
+static void path_options_regex_check(lio_os_regex_table_t *table, const char *option, const char *value)
+{
+    if (table != NULL) return;
+
+    fprintf(stderr, "Invalid %s %s: %s\n", (option[1] == 'r') ? "regex" : "glob", option, value);
+    if (lio_gc) lio_shutdown();
+    exit(EINVAL);
+}
+
+//***************************************************************
 // lio_parse_path_options - Pulls the -rp/-gp path and -ro/-go object regex or glob options out of argv,
 //   leaving the other arguments in order.  An -rp or -gp path is resolved into tuple.  Returns 1 if any
 //   were found and 0 if not.  Like lio_option_values_check() it's for the command line tools: if an
-//   option is missing its value or its path can't be resolved, it says so, logs out and quits with EINVAL.
+//   option is missing its value, its path can't be resolved or its regex or glob is invalid, it says so, logs out
+//   and quits with EINVAL.
 //***************************************************************
 
 int lio_parse_path_options(int *argc, char **argv, int auto_mode, lio_path_tuple_t *tuple, lio_os_regex_table_t **rp, lio_os_regex_table_t **ro)
@@ -1919,11 +1934,13 @@ int lio_parse_path_options(int *argc, char **argv, int auto_mode, lio_path_tuple
             *tuple = lio_path_resolve(auto_mode, argv[i]);  //** Pick off the user/host
             path_options_tuple_check(tuple, argv[i]);
             *rp = lio_os_path_regex2table(tuple->path);
+            path_options_regex_check(*rp, "-rp", argv[i]);
             i++;
         } else if (strcmp(argv[i], "-ro") == 0) {  //** Regex for object
             lio_option_values_check(*argc, argv, i, 1);
             i++;
             *ro = lio_os_regex2table(argv[i]);
+            path_options_regex_check(*ro, "-ro", argv[i]);
             i++;
         } else if (strcmp(argv[i], "-gp") == 0) {  //** Glob for path
             lio_option_values_check(*argc, argv, i, 1);
@@ -1931,11 +1948,13 @@ int lio_parse_path_options(int *argc, char **argv, int auto_mode, lio_path_tuple
             *tuple = lio_path_resolve(auto_mode, argv[i]);  //** Pick off the user/host
             path_options_tuple_check(tuple, argv[i]);
             *rp = lio_os_path_glob2regex(tuple->path);
+            path_options_regex_check(*rp, "-gp", argv[i]);
             i++;
         } else if (strcmp(argv[i], "-go") == 0) {  //** Glob for object
             lio_option_values_check(*argc, argv, i, 1);
             i++;
             *ro = lio_os_path_glob2regex(argv[i]);
+            path_options_regex_check(*ro, "-go", argv[i]);
             i++;
         } else {
             if (i!=nargs)argv[nargs] = argv[i];
