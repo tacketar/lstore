@@ -6750,6 +6750,9 @@ int lowlevel_set_attr(lio_object_service_fn_t *os, char *attr_dir, char *attr, v
 
 //***********************************************************************
 // osf_set_attr - Sets the attribute given the name and base directory
+//     A v_size of -2 removes the attribute from the object itself, even if it's
+//     an attribute link.  Any other negative v_size removes it following the links.
+//     Virtual attributes get v_size as it is.
 //     NOTE: Assumes the ilock_obj and ilock_rp are held!!
 //***********************************************************************
 
@@ -6804,7 +6807,7 @@ int osf_set_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
         return(1);
     }
 
-    if ( v_size == -1) {  //** Want to delete the attribute target following the symlinks
+    if (v_size < 0) {  //** Want to delete the attribute target following the symlinks
         if (osaz_attr_remove(osf->osaz, creds, NULL, ofd->realpath, attr) == 0) return(1);
         if (safe_remove(os, fname) != 0) {
             notify_printf(osf->olog, 1, NULL, "ERROR: OSF_SET_ATTR v1 Failed removing attribute attr_dir=%s\n", fname);
