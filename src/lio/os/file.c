@@ -5319,6 +5319,7 @@ gop_op_status_t osfile_symlink_object_fn(void *arg, int id)
         eno = errno;
         log_printf(15, "Failed making symlink %s -> %s  err=%d\n", sfname, dfname, eno);
         notify_printf(osf->olog, 1, op->creds, "ERROR: SYMLINK(%s, %s) errno=%d\n", etext1, etext2, eno);
+        osf_object_remove(op->os, dfname, 0);  //** The placeholder's gone so remove its attribute directory too, or the name can't be used again
     } else {
         notify_printf(osf->olog, 1, op->creds, "SYMLINK(%s, %s)\n", etext1, etext2);
     }
