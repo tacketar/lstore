@@ -22,7 +22,6 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <string.h>
 #include <tbx/atomic_counter.h>
 #include <tbx/log.h>
 #include <tbx/random.h>
@@ -192,7 +191,7 @@ char *mq_address_to_string(mq_msg_t *address)
     n = 0;
     size = 0;
 
-    tbx_type_malloc(string, char, msg_size + frames);
+    tbx_type_malloc(string, char, msg_size + frames + 1);  //** +1 for an empty address
 
     for (curr = gop_mq_msg_iter_first(address); curr != NULL; curr = gop_mq_msg_iter_next(curr)) {
         f = gop_mq_msg_iter_frame(curr);
@@ -202,7 +201,8 @@ char *mq_address_to_string(mq_msg_t *address)
         if(size == 0) break;
         *(string + (n++)) = ',';
     }
-    *(string + (--n)) = 0; // remove the trailing comma and make this the end of the string
+    if (n > 0) n--;  //** Drop the trailing comma if there is one
+    string[n] = 0;
 
     // For testing:
     //log_printf(0, "DEBUG: string created = %s, malloc size = %d, actual size = %lu\n", string, (msg_size+frames), strlen(string));

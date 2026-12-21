@@ -394,7 +394,7 @@ void rcs_get_config_cb(void *arg, gop_mq_task_t *task)
         goto fail;
     }
 
-    if (n>(int)sizeof(buffer)) {
+    if (n>=(int)sizeof(buffer)) {  //** No room for the terminator
         buffer[0] = 0;
     } else {
         strncpy(buffer, data, n);

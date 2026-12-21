@@ -27,12 +27,12 @@
 #include "mq_portal.h"
 
 //**************************************************************
-//  gop_mq_get_frame - Returns the frame data
+//  gop_mq_get_frame - Returns the frame data.  A missing frame, as when
+//    popping past the end of a message, is returned as an empty one.
 //**************************************************************
 
 int gop_mq_get_frame(gop_mq_frame_t *f, void **data, int *size)
 {
-    FATAL_UNLESS(f != NULL);
     if (f == NULL) {
         *data = NULL;
         *size = 0;
@@ -174,6 +174,8 @@ gop_mq_frame_t *gop_mq_frame_dup(gop_mq_frame_t *f)
 
 void gop_mq_frame_destroy(gop_mq_frame_t *f)
 {
+    if (f == NULL) return;  //** Popped past the end of the message
+
     if ((f->auto_free == MQF_MSG_AUTO_FREE) && (f->data)) {
         tbx_free(f->data);
         f->data = NULL;
@@ -210,7 +212,7 @@ void gop_mq_msg_append_msg(mq_msg_t *msg, mq_msg_t *extra, int mode)
     gop_mq_frame_t *f;
     char *data;
 
-    tbx_stack_move_to_top(msg);
+    tbx_stack_move_to_bottom(msg);
     for (curr = tbx_stack_get_top(extra);
             curr != NULL;
             curr = tbx_stack_ele_get_down(curr)) {
