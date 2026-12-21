@@ -480,9 +480,9 @@ int rc_client_get_config(gop_mq_context_t *mqc, lio_creds_t *creds, char *rc_str
     lio_parse_path(rc_string, rc_user, &mq, &rc_host, &port, &rc_file, &rc_section, hints_string, NULL, 0);
 
     //** Make the object name
-    n = 9 + sizeof(mq) + 1 + sizeof(rc_host) + 1 + 6 + sizeof(rc_file) + 1 + sizeof(rc_section) + 20;
+    n = 9 + strlen(mq) + 1 + ((rc_host) ? strlen(rc_host) : 0) + 1 + 11 + 1 + strlen(rc_file) + 1 + strlen(rc_section) + 1;
     tbx_type_malloc(*obj_name, char, n);
-    snprintf(*obj_name, n, "lstore://%s|%s:%d:%s:%s", mq, rc_host, port, rc_file, rc_section);
+    snprintf(*obj_name, n, "lstore://%s|%s:%d:%s:%s", mq, (rc_host) ? rc_host : "", port, rc_file, rc_section);
     snprintf(s, sizeof(s), "%s|tcp://%s:%d", mq, rc_host, port);
     log_printf(10, "address=%s file=%s section=%s\n", s, rc_file, rc_section);
     address = gop_mq_string_to_address(s);
