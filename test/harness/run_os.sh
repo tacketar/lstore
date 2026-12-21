@@ -6,7 +6,7 @@
 #**             each suite makes in turn.  Each run has to finish without a hang, a leak, a sanitizer error, or
 #**             leaving anything behind.  About 7 minutes
 #**   core      core_os_test: creates, removes, moves, links and lio_fsck repairs of objects with missing or bad
-#**             attributes, with leak checking, and lio_rmdir exit codes and regex paths
+#**             attributes, with leak checking, lio_rmdir exit codes, regex paths and invalid regexes
 #**   inode     lio_inode_mgmt: builds an inode DB of a small tree in $HT_WORK, looks every object up, deletes one, and
 #**             checks a missing start directory and a missing DB exit 1.  Then merges changelog entries for objects
 #**             that moved, were renamed or removed, looks up through the in-memory LUT, and checks 0 shards is refused.
@@ -484,6 +484,15 @@ core() {
     ht_lio lio_rmdir -rp "@:$D/rx[0-9]" < /dev/null > "$o" 2>&1; got=$?
     [ "$got" = 0 ] && [ "$(names "@:$D/*")" = "rx10 ry " ] || bad="$bad lio_rmdir -rp: rc=$got left '$(names "@:$D/*")';"
     [ -n "$(ht_asan "$o")" ] && bad="$bad lio_rmdir -rp: $(ht_asan "$o");"
+    #** A path or object regex or glob that isn't valid stops the tool with EINVAL.  Going on without it would pick
+    #** everything, so lio_rm would remove every object
+    for want in "lio_rm -gp @:$D -ro x[ -rd 1" "lio_rm -gp @:$D -go x[ -rd 1" "lio_rm -rp @:$D/r(x -rd 1" "lio_ls -rp @:$D/x["; do
+        # shellcheck disable=SC2086
+        ht_lio $want < /dev/null > "$o" 2>&1; got=$?
+        [ "$got" = 22 ] || bad="$bad $want: rc=$got;"
+        [ -n "$(ht_asan "$o")" ] && bad="$bad $want: $(ht_asan "$o");"
+    done
+    [ "$(names "@:$D/*")" = "rx10 ry " ] || bad="$bad a bad regex removed some: left '$(names "@:$D/*")';"
     echo "lio_rmdir exit codes: $([ -z "$bad" ] && echo PASS || echo "FAIL$bad")"
     ht_lio lio_rm -rd 5 "@:$D" > /dev/null 2>&1
 }
