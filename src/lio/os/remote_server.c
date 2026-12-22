@@ -104,8 +104,12 @@ typedef struct {
 typedef struct {
     char *handle;
     apr_ssize_t handle_len;
+    int kind;                   //** OSRS_ABORT_OPEN or OSRS_ABORT_LOCK.  An abort only acts on its own kind
     gop_op_generic_t *gop;
 } osrs_abort_handle_t;
+
+#define OSRS_ABORT_OPEN 0
+#define OSRS_ABORT_LOCK 1
 
 typedef struct {
     char *key;
@@ -249,6 +253,56 @@ static char *osrs_frame_string(gop_mq_frame_t *f, int *len)
 }
 
 //***********************************************************************
+// osrs_frame_key - Returns the open file key a frame holds.  *ok is 0 if the
+//    frame isn't the size of one.
+//***********************************************************************
+
+static intptr_t osrs_frame_key(gop_mq_frame_t *f, int *ok)
+{
+    char *d;
+    int len;
+    intptr_t key = 0;
+
+    gop_mq_get_frame(f, (void **)&d, &len);
+    *ok = ((d) && (len == (int)sizeof(intptr_t))) ? 1 : 0;
+    if (*ok) memcpy(&key, d, sizeof(key));
+    return(key);
+}
+
+//***********************************************************************
+// osrs_spin_id - Finds the spin heartbeat ID in an abort's frame.  The frame
+//    has the ID's length then the ID.  Returns 0 and sets id and len if it's
+//    well formed and -1 otherwise.
+//***********************************************************************
+
+static int osrs_spin_id(gop_mq_frame_t *f, char **id, int *len)
+{
+    unsigned char *d;
+    int n, fsize;
+    int64_t v;
+
+    gop_mq_get_frame(f, (void **)&d, &fsize);
+    if ((d == NULL) || (fsize <= 0)) return(-1);
+    n = tbx_zigzag_decode(d, fsize, &v);
+    if ((n < 0) || (v < 0) || (v != (fsize - n))) return(-1);
+    *id = (char *)d + n;
+    *len = v;
+    return(0);
+}
+
+//***********************************************************************
+// osrs_check_min - Warns and uses the default if a setting is below 1
+//***********************************************************************
+
+static void osrs_check_min(int *value, const char *key, int def, const char *section)
+{
+    if (*value >= 1) return;
+    log_printf(0, "WARNING: [%s] %s=%d is too small.  Using %d\n", section, key, *value, def);
+    fprintf(stderr, "WARNING: [%s] %s=%d is too small.  Using %d\n", section, key, *value, def);
+    *value = def;
+}
+
+//***********************************************************************
 // osrs_get_creds - Retreives the creds from the message
 //
 // =====NOTE: this routine is a hack to pass around the userid and host ===
@@ -314,7 +368,7 @@ gop_op_status_t osrs_perform_abort_handle(lio_object_service_fn_t *os, char *han
     apr_thread_mutex_lock(osrs->abort_lock);
     ah = apr_hash_get(osrs->abort, handle, handle_len);
 
-    if (ah != NULL) {
+    if ((ah != NULL) && (ah->kind == OSRS_ABORT_OPEN)) {
         gop = os_abort_open_object(osrs->os_child, ah->gop);
         gop_waitall(gop);
         status = gop_get_status(gop);
@@ -995,6 +1049,9 @@ void osrs_remove_regex_object_cb(void *arg, gop_mq_task_t *task)
     //** run the task
     if (creds != NULL) {
         gop = os_remove_regex_object(osrs->os_child, creds, path, object_regex, obj_types, recurse_depth);
+        apr_thread_mutex_lock(osrs->lock);  //** An abort uses it.  It's freed below with the spin entry
+        spin.gop = gop;
+        apr_thread_mutex_unlock(osrs->lock);
 
         loop = 0;
         while ((g = gop_waitany_timed(gop, 1)) == NULL) {
@@ -1018,7 +1075,6 @@ void osrs_remove_regex_object_cb(void *arg, gop_mq_task_t *task)
 
         gop_waitall(gop);
         status = gop_get_status(gop);
-        gop_free(gop, OP_DESTROY);
     } else {
         status = bad_creds_status;
     }
@@ -1073,19 +1129,22 @@ void osrs_abort_remove_regex_object_cb(void *arg, gop_mq_task_t *task)
     msg = task->msg;
     gop_mq_remove_header(msg, 0);
 
-    gop_mq_frame_destroy(mq_msg_pop(msg));  //** This is the ID
+    fid = mq_msg_pop(msg);  //** This is the ID for the response
     gop_mq_frame_destroy(mq_msg_pop(msg));  //** Drop the application command frame
-    fid = mq_msg_pop(msg);  //** Host/user ID
+    gop_mq_frame_destroy(mq_msg_pop(msg));  //** Host/user ID
 
     fcred = mq_msg_pop(msg);  //** This has the creds
     creds = osrs_get_creds(os, fcred);
 
-    fspin = mq_msg_pop(msg);  //** This has the Spin ID
-    gop_mq_get_frame(fspin, (void **)&spin_hb, &fsize);
+    fspin = mq_msg_pop(msg);  //** This has the Spin ID's length then the ID
+    if (osrs_spin_id(fspin, &spin_hb, &fsize) != 0) {
+        spin_hb = NULL;
+        fsize = 0;
+    }
 
-    //** Now check if the handle is valid
+    //** Now check if the handle is valid.  The op's gop is set once it's running.
     apr_thread_mutex_lock(osrs->lock);
-    if ((spin = apr_hash_get(osrs->spin, spin_hb, fsize)) != NULL) {
+    if ((creds != NULL) && (spin_hb != NULL) && ((spin = apr_hash_get(osrs->spin, spin_hb, fsize)) != NULL) && (spin->gop != NULL)) {
         gop = os_abort_remove_regex_object(osrs->os_child, spin->gop);
         gop_waitall(gop);
         status = gop_get_status(gop);
@@ -1094,6 +1153,8 @@ void osrs_abort_remove_regex_object_cb(void *arg, gop_mq_task_t *task)
         log_printf(5, "Invalid handle!\n");
     }
     apr_thread_mutex_unlock(osrs->lock);
+
+    if (!creds) status = bad_creds_status;
 
     //** Form the response
     response = gop_mq_make_response_core_msg(msg, fid);
@@ -1431,13 +1492,16 @@ void osrs_open_object_cb(void *arg, gop_mq_task_t *task)
     } else if (creds != NULL) {
         gop_mq_get_frame(fhandle, (void **)&(ah.handle), &n);
         ah.handle_len = n;
+        ah.kind = OSRS_ABORT_OPEN;
         id = gop_mq_frame_strdup(fuid);
         OSRS_LONG_RUNNING(osrs->server_portal, mode);
         ah.gop = os_open_object(osrs->os_child, creds, src_name, mode, id, &fd, max_wait);
         osrs_add_abort_handle(os, &ah);  //** Add us to the abort list
 
-        status = gop_sync_exec_status(ah.gop);
-        osrs_remove_abort_handle(os, &ah);  //** Can remove us now since finished
+        gop_waitall(ah.gop);
+        osrs_remove_abort_handle(os, &ah);  //** An abort uses the gop so it's freed after we're out of the table
+        status = gop_get_status(ah.gop);
+        gop_free(ah.gop, OP_DESTROY);
 
         if (id != NULL) tbx_free(id);
     } else {
@@ -1637,6 +1701,7 @@ void osrs_lock_user_object_cb(void *arg, gop_mq_task_t *task)
     fabort = mq_msg_pop(msg);  //** Abort handle
     gop_mq_get_frame(fabort, (void **)&(ah.handle), &hsize);
     ah.handle_len = hsize;
+    ah.kind = OSRS_ABORT_LOCK;
 
     fhid = mq_msg_pop(msg);  //** Host handle
     gop_mq_get_frame(fhid, (void **)&fhandle, &hsize);
@@ -1686,12 +1751,14 @@ void osrs_lock_user_object_cb(void *arg, gop_mq_task_t *task)
         ah.gop = gop;
         osrs_add_abort_handle(os, &ah);
         entry = pending_lock_inc(os, fd);  //** We track pending locks in case of a dead client to properly order the FD closing
-        status = gop_sync_exec_status(gop);
+        gop_waitall(gop);
         pending_lock_dec(os, entry);
-        osrs_remove_abort_handle(os, &ah);
-        gop_mq_ongoing_release(osrs->ongoing, &ohandle);
+        osrs_remove_abort_handle(os, &ah);  //** An abort uses the gop so it's freed after we're out of the table
+        status = gop_get_status(gop);
+        gop_free(gop, OP_DESTROY);
 
 fail_fd:
+        gop_mq_ongoing_release(osrs->ongoing, &ohandle);
         gop_mq_frame_destroy(fdata);
     }
 
@@ -1727,7 +1794,7 @@ gop_op_status_t osrs_perform_abort_lock_user_handle(lio_object_service_fn_t *os,
     apr_thread_mutex_lock(osrs->abort_lock);
     ah = apr_hash_get(osrs->abort, handle, handle_len);
 
-    if (ah != NULL) {
+    if ((ah != NULL) && (ah->kind == OSRS_ABORT_LOCK)) {
         gop = os_abort_lock_user_object(osrs->os_child, ah->gop);
         gop_waitall(gop);
         status = gop_get_status(gop);
@@ -1802,6 +1869,7 @@ void osrs_get_mult_attr_fn(void *arg, gop_mq_task_t *task, int is_immediate)
     int *v_size;
     os_fd_t *fd;
     intptr_t fd_key;
+    int key_ok = 1;
 
     log_printf(5, "Processing incoming request\n");
 
@@ -1836,17 +1904,19 @@ void osrs_get_mult_attr_fn(void *arg, gop_mq_task_t *task, int is_immediate)
             if (path[len-1] != 0) path[len-1] = 0;  //** Make sure it's NULL terminated
         } else {
             if (os_notify_handle) tbx_notify_printf(os_notify_handle, 1, NULL, "osrs_get_mult_attr_fn: ERROR path_len=%d! host=%s\n", len, id);
+            path = NULL;  //** Fails below
         }
     } else {
-        fd_key = *(intptr_t *)data;
+        fd_key = osrs_frame_key(ffd, &key_ok);
     }
 
     fdata = mq_msg_pop(msg);  //** attr list
     gop_mq_get_frame(fdata, (void **)&data, &fsize);
 
-    //** Now check if the handle is valid
+    //** Now check if the handle or path is valid
+    if ((is_immediate) && (path == NULL)) goto fail_fd;
     if (!is_immediate) {
-        if ((fd = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key, &ohandle)) == NULL) {
+        if ((!key_ok) || ((fd = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key, &ohandle)) == NULL)) {
             log_printf(5, "Invalid handle!\n");
             goto fail_fd;
         }
@@ -2020,6 +2090,7 @@ void osrs_set_mult_attr_fn(lio_object_service_fn_t *os, gop_mq_task_t *task, int
     int *v_size;
     os_fd_t *fd;
     intptr_t fd_key;
+    int key_ok = 1;
 
     log_printf(5, "Processing incoming request\n");
 
@@ -2053,17 +2124,19 @@ void osrs_set_mult_attr_fn(lio_object_service_fn_t *os, gop_mq_task_t *task, int
             if (path[len-1] != 0) path[len-1] = 0;  //** Make sure it's NULL terminated
         } else {
             if (os_notify_handle) tbx_notify_printf(os_notify_handle, 1, NULL, "osrs_set_mult_attr_fn: ERROR path_len=%d! host=%s\n", len, id);
+            path = NULL;  //** Fails below
         }
     } else {
-        fd_key = *(intptr_t *)data;
+        fd_key = osrs_frame_key(ffd, &key_ok);
     }
 
     fdata = mq_msg_pop(msg);  //** attr list to set
     gop_mq_get_frame(fdata, (void **)&data, &fsize);
 
-    //** Now check if the handle is valid
+    //** Now check if the handle or path is valid
+    if ((is_immediate) && (path == NULL)) goto fail_fd;
     if (!is_immediate) {
-        if ((fd = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key, &ohandle)) == NULL) {
+        if ((!key_ok) || ((fd = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key, &ohandle)) == NULL)) {
           log_printf(5, "Invalid handle!\n");
             goto fail_fd;
         }
@@ -2222,19 +2295,22 @@ void osrs_abort_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
     msg = task->msg;
     gop_mq_remove_header(msg, 0);
 
-    gop_mq_frame_destroy(mq_msg_pop(msg));  //** This is the ID
+    fid = mq_msg_pop(msg);  //** This is the ID for the response
     gop_mq_frame_destroy(mq_msg_pop(msg));  //** Drop the application command frame
-    fid = mq_msg_pop(msg);  //** Host/user ID
+    gop_mq_frame_destroy(mq_msg_pop(msg));  //** Host/user ID
 
     fcred = mq_msg_pop(msg);  //** This has the creds
     creds = osrs_get_creds(os, fcred);
 
-    fspin = mq_msg_pop(msg);  //** This has the Spin ID
-    gop_mq_get_frame(fspin, (void **)&spin_hb, &fsize);
+    fspin = mq_msg_pop(msg);  //** This has the Spin ID's length then the ID
+    if (osrs_spin_id(fspin, &spin_hb, &fsize) != 0) {
+        spin_hb = NULL;
+        fsize = 0;
+    }
 
-    //** Now check if the handle is valid
+    //** Now check if the handle is valid.  The op's gop is set once it's running.
     apr_thread_mutex_lock(osrs->lock);
-    if ((spin = apr_hash_get(osrs->spin, spin_hb, fsize)) != NULL) {
+    if ((creds != NULL) && (spin_hb != NULL) && ((spin = apr_hash_get(osrs->spin, spin_hb, fsize)) != NULL) && (spin->gop != NULL)) {
         gop = os_abort_regex_object_set_multiple_attrs(osrs->os_child, spin->gop);
         gop_waitall(gop);
         status = gop_get_status(gop);
@@ -2244,7 +2320,7 @@ void osrs_abort_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
     }
     apr_thread_mutex_unlock(osrs->lock);
 
-    if (!creds) { status = bad_creds_status; }
+    if (!creds) status = bad_creds_status;
 
     //** Form the response
     response = gop_mq_make_response_core_msg(msg, fid);
@@ -2413,7 +2489,10 @@ void osrs_regex_set_mult_attr_cb(void *arg, gop_mq_task_t *task)
 
     //** run the task
     if (creds != NULL) {
-        spin.gop = os_regex_object_set_multiple_attrs(osrs->os_child, creds, call_id, path, object_regex, obj_types, recurse_depth, key, (void **)val, v_size, n_attrs);
+        g = os_regex_object_set_multiple_attrs(osrs->os_child, creds, call_id, path, object_regex, obj_types, recurse_depth, key, (void **)val, v_size, n_attrs);
+        apr_thread_mutex_lock(osrs->lock);  //** An abort uses it
+        spin.gop = g;
+        apr_thread_mutex_unlock(osrs->lock);
 
         loop= 0;
         while ((g = gop_waitany_timed(spin.gop, 1)) == NULL) {
@@ -2503,6 +2582,7 @@ void osrs_copy_mult_attr_cb(void *arg, gop_mq_task_t *task)
     gop_mq_ongoing_handle_t ohandle_src;
     gop_mq_ongoing_handle_t ohandle_dest;
     intptr_t fd_key_src, fd_key_dest;
+    int key_ok, key2_ok;
 
     log_printf(5, "Processing incoming request\n");
 
@@ -2527,12 +2607,11 @@ void osrs_copy_mult_attr_cb(void *arg, gop_mq_task_t *task)
 
     //** Get the fd handles
     ffd_src = mq_msg_pop(msg);  //** Host/user ID
-    gop_mq_get_frame(ffd_src, (void **)&data, &len);
-    fd_key_src = *(intptr_t *)data;
+    fd_key_src = osrs_frame_key(ffd_src, &key_ok);
+    len = sizeof(intptr_t);
 
     ffd_dest = mq_msg_pop(msg);  //** Host/user ID
-    gop_mq_get_frame(ffd_dest, (void **)&data, &len);
-    fd_key_dest = *(intptr_t *)data;
+    fd_key_dest = osrs_frame_key(ffd_dest, &key2_ok);
 
     log_printf(5, "PTR key_src=%" PRIdPTR " len=%d\n", fd_key_src, len);
 
@@ -2542,7 +2621,7 @@ void osrs_copy_mult_attr_cb(void *arg, gop_mq_task_t *task)
     log_printf(5, "PTR key_src=%" PRIdPTR " len=%d id=%s id_len=%d\n", fd_key_src, len, id, id_size);
 
     //** Now check if the handles are valid
-    if ((fd_src = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key_src, &ohandle_src)) == NULL) {
+    if ((!key_ok) || (!key2_ok) || ((fd_src = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key_src, &ohandle_src)) == NULL)) {
         log_printf(5, "Invalid SOURCE handle!\n");
         goto fail_fd;
     }
@@ -2670,6 +2749,7 @@ void osrs_move_mult_attr_cb(void *arg, gop_mq_task_t *task)
     char **key_dest;
     os_fd_t *fd_src;
     intptr_t fd_key_src;
+    int key_ok;
 
     log_printf(5, "Processing incoming request\n");
 
@@ -2692,8 +2772,8 @@ void osrs_move_mult_attr_cb(void *arg, gop_mq_task_t *task)
 
     //** Get the fd handles
     ffd_src = mq_msg_pop(msg);  //** Host/user ID
-    gop_mq_get_frame(ffd_src, (void **)&data, &len);
-    fd_key_src = *(intptr_t *)data;
+    fd_key_src = osrs_frame_key(ffd_src, &key_ok);
+    len = sizeof(intptr_t);
 
     log_printf(5, "PTR key_src=%" PRIdPTR " len=%d\n", fd_key_src, len);
 
@@ -2703,7 +2783,7 @@ void osrs_move_mult_attr_cb(void *arg, gop_mq_task_t *task)
     log_printf(5, "PTR key_src=%" PRIdPTR " len=%d id=%s id_len=%d\n", fd_key_src, len, id, id_size);
 
     //** Now check if the handles are valid
-    if ((fd_src = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key_src, &ohandle)) == NULL) {
+    if ((!key_ok) || ((fd_src = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key_src, &ohandle)) == NULL)) {
         log_printf(5, "Invalid SOURCE handle!\n");
         goto fail_fd;
     }
@@ -2825,6 +2905,7 @@ void osrs_symlink_mult_attr_cb(void *arg, gop_mq_task_t *task)
     char **key_dest;
     os_fd_t *fd_dest;
     intptr_t fd_key_dest;
+    int key_ok;
 
     log_printf(5, "Processing incoming request\n");
 
@@ -2848,8 +2929,8 @@ void osrs_symlink_mult_attr_cb(void *arg, gop_mq_task_t *task)
 
     //** Get the fd handles
     ffd_dest = mq_msg_pop(msg);  //** Host/user ID
-    gop_mq_get_frame(ffd_dest, (void **)&data, &len);
-    fd_key_dest = *(intptr_t *)data;
+    fd_key_dest = osrs_frame_key(ffd_dest, &key_ok);
+    len = sizeof(intptr_t);
 
     log_printf(5, "PTR key_dest=%" PRIdPTR " len=%d\n", fd_key_dest, len);
 
@@ -2859,7 +2940,7 @@ void osrs_symlink_mult_attr_cb(void *arg, gop_mq_task_t *task)
     log_printf(5, "PTR key_dest=%" PRIdPTR " len=%d id=%s id_len=%d\n", fd_key_dest, len, id, id_size);
 
     //** Now check if the handles are valid
-    if ((fd_dest = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key_dest, &ohandle)) == NULL) {
+    if ((!key_ok) || ((fd_dest = gop_mq_ongoing_get(osrs->ongoing, (char *)id, id_size, fd_key_dest, &ohandle)) == NULL)) {
         log_printf(5, "Invalid SOURCE handle!\n");
         goto fail_fd;
     }
@@ -3432,6 +3513,8 @@ void osrs_attr_iter_cb(void *arg, gop_mq_task_t *task)
     //** Do the host lookup for the file handle
     if ((handle = gop_mq_ongoing_get(osrs->ongoing, id, id_size, fhkey, &ohandle)) == NULL) {
         log_printf(6, "ERROR missing host=%s\n", id);
+        timeout = 60;
+        goto fail;
     }
 
     //** Parse the buffer
@@ -3459,7 +3542,8 @@ void osrs_attr_iter_cb(void *arg, gop_mq_task_t *task)
 
     log_printf(15, "bpos=%d fsize=%d\n", bpos, fsize);
 
-    //** run the task
+    //** run the task.  We have no buffer for the values so they're always allocated.
+    v_size_init = -llabs(v_size_init);
     if (creds != NULL) {
         it = os_create_attr_iter(osrs->os_child, creds, handle, attr_regex, v_size_init);
     } else {
@@ -3777,7 +3861,7 @@ void osrs_print_running_config(lio_object_service_fn_t *os, FILE *fd, int print_
     }
     fprintf(fd, "max_stream = %d\n", osrs->max_stream);
     fprintf(fd, "os_local = %s\n", osrs->os_local_section);
-    fprintf(fd, "max_active = %d\n", osrs->max_active);
+    fprintf(fd, "active_size = %d\n", osrs->max_active);
     fprintf(fd, "\n");
 
      if (osrs->os_child) os_print_running_config(osrs->os_child, fd, 1);
@@ -3881,6 +3965,8 @@ lio_object_service_fn_t *object_service_remote_server_create(lio_service_manager
 
     //** Max Stream size
     osrs->max_stream = tbx_inip_get_integer(fd, section, "max_stream", osrs_default_options.max_stream);
+    osrs->ongoing_interval = tbx_inip_get_integer(fd, section, "ongoing_interval", osrs_default_options.ongoing_interval);
+    osrs_check_min(&(osrs->ongoing_interval), "ongoing_interval", osrs_default_options.ongoing_interval, section);
 
     //** Start the child OS.
     stype = tbx_inip_get_string(fd, section, "os_local", osrs_default_options.os_local_section);
@@ -3968,6 +4054,7 @@ lio_object_service_fn_t *object_service_remote_server_create(lio_service_manager
 
     //** This is for the active tables
     osrs->max_active = tbx_inip_get_integer(fd, section, "active_size", osrs_default_options.max_active);
+    osrs_check_min(&(osrs->max_active), "active_size", osrs_default_options.max_active, section);
     osrs->pending_lock_table = apr_hash_make(osrs->mpool);
     osrs->active_lru = tbx_stack_new();
     osrs->active_table = apr_hash_make(osrs->mpool);
