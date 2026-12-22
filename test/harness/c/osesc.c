@@ -20,6 +20,15 @@
 //** read /osesc_ro and can't use anything in /osesc_none.  Through al's links x (/osesc_ro's exnode), y
 //** (/osesc_none/f's exnode) and t (/osesc_none/f's user.v) it has to get a read-only exnode or nothing, and writes
 //** have to fail.  The attribute cache doesn't keep values apart by account, so tc leaves those out.
+//** attrdir: in plain, acl_reader can't remove, create or move attributes of /osesc_ro, which it can only read, by
+//** their paths in its attribute directory, and can't resolve or open a symlink to one.
+//** fsck: in plain, acl_reader can have a missing attribute directory reported but can't repair or remove the object,
+//** and tester can repair it.
+//** warmlist: listings of files only, like the warmer's, which with piter_enable read the attributes without opening
+//** the object.  They have to resolve links, refuse ones that lead out and apply the path ACL filter.  osl.sh PITER=1
+//** turns piter_enable on.
+//** chain: chains of attribute links made with the API.  21 resolve, 22 are refused, and 22 whose last link's raw
+//** target is a host path outside the namespace can't read or write it.
 //** The bare os.attr_type and os.attr_link are checked last, since without the fix they read past the key.
 //** usage: osesc -c cfg plain|tc SECS THREADS   (SECS and THREADS are ignored)
 #include <stdio.h>
@@ -45,6 +54,7 @@ void _tm_free(void *ptr);  //** What LStore returns is from its tracked malloc s
 #define OKST(e) ((e) == OP_STATE_SUCCESS)
 static lio_creds_t *cr, rd; static int nwrong = 0, nchk = 0, next_inode = 5000;
 static char BASE[4096];
+static int ltypes = OS_OBJECT_ANY_FLAG;  //** The object types listings ask for
 static const char *D = "/d1/d2", *AD = "/d1/d2/ad", *C = "/d1/d2/ad/c", *F = "/d1/d2/al", *LNK = "/d1/d2/esc";
 static const char *FDIR = "/d1/d2/_^FA^_/_^FA^_al", *CDIR = "/d1/d2/ad/_^FA^_/_^FA^_c";  //** Their attribute directories
 //** A key that climbs from al's attribute directory to the outside directory's attribute
@@ -100,7 +110,7 @@ static void lget(lio_creds_t *c, const char *glob, const char *path, const char 
     char *keys[1], *fname; void *vals[1] = { NULL }; int vs[1] = { -(n-1) }, plen;
     os_object_iter_t *it;
     keys[0] = (char *)key; snprintf(b, n, "(none)");
-    it = lio_create_object_iter_alist(lio_gc, c, rx, NULL, OS_OBJECT_ANY_FLAG, 0, keys, vals, vs, 1);
+    it = lio_create_object_iter_alist(lio_gc, c, rx, NULL, ltypes, 0, keys, vals, vs, 1);
     while (it && (lio_next_object(lio_gc, it, &fname, &plen) > 0)) {
         if ((strcmp(fname, path) == 0) && vals[0] && (vs[0] > 0)) snprintf(b, n, "%.*s", vs[0], (char *)vals[0]);
         if (vals[0]) { tbx_free(vals[0]); vals[0] = NULL; }
@@ -340,6 +350,121 @@ static void rmlink()
     check("   as a symlink works", ok, "removed=%d", ok);
 }
 
+//** A chain of n links made with the API on file p: user.a0 -> user.a1 -> ... -> user.a(n-1) -> tkey on tpath
+static void mkchain(const char *p, int n, const char *tpath, const char *tkey)
+{
+    char key[32], next[32], *sp[1], *ks[1], *kd[1]; os_fd_t *fd = NULL; int i;
+    mk(p, OS_OBJECT_FILE_FLAG, NULL);
+    if (!OKST(gop_sync_exec(os_open_object(lio_gc->os, cr, (char *)p, OS_MODE_READ_IMMEDIATE, "me", &fd, 5)))) { printf("can't open %s\n", p); return; }
+    for (i=0; i<n; i++) {
+        snprintf(key, sizeof(key), "user.a%d", i); snprintf(next, sizeof(next), "user.a%d", i+1);
+        sp[0] = (char *)((i == n-1) ? tpath : p); ks[0] = (i == n-1) ? (char *)tkey : next; kd[0] = key;
+        if (!OKST(gop_sync_exec(os_symlink_multiple_attrs(lio_gc->os, cr, sp, ks, fd, kd, 1)))) printf("can't make %s's %s\n", p, key);
+    }
+    gop_sync_exec(os_close_object(lio_gc->os, fd));
+}
+
+static void chain()
+{
+    char b[256], host[8192];
+    printf("Chains of attribute links.  Past the depth limit what's left is a link that wasn't checked\n");
+    mkchain("/d1/d2/ch21", 21, C, "user.v");
+    want(cr, "/d1/d2/ch21", "user.a0", "child", "   21 links to c's user.v resolve");
+    mkchain("/d1/d2/ch22", 22, C, "user.v");
+    want(cr, "/d1/d2/ch22", "user.a0", "(none)", "   22 links are too many");
+    snprintf(host, sizeof(host), "%s/outside/_^FA^_", BASE);   //** The last link's raw target is this host path
+    mkchain("/d1/d2/chout", 22, host, "user.v");
+    want(cr, "/d1/d2/chout", "user.a0", "(none)", "   22 links whose last leads out can't read it");
+    check("   or write it", !set(cr, "/d1/d2/chout", "user.a0", "written"), "%d", 0);
+    dread("outside/_^FA^_/user.v", b, sizeof(b));
+    check("      the outside value is unchanged", strcmp(b, "outside") == 0, "%s", b);
+    if (strcmp(b, "outside") != 0) dwrite("outside/_^FA^_/user.v", "outside");
+}
+
+//** Listings of files only, with no symlinks, like the warmer's.  With piter_enable they read the attributes without
+//** opening the object, and that has to check and resolve them like any other read
+static void warmlist(int tc)
+{
+    char b[256], host[8192], *sp[1], *sk[1], *dk[1]; os_fd_t *fd;
+
+    printf("Listing files only, like the warmer\n");
+    ltypes = OS_OBJECT_FILE_FLAG|OS_OBJECT_NO_SYMLINK_FLAG|OS_OBJECT_NO_BROKEN_LINK_FLAG;
+    lget(cr, F, F, "user.v", b, sizeof(b)); check("   al's own user.v", strcmp(b, "own") == 0, "got %s", b);
+    lget(cr, F, F, "user.i", b, sizeof(b)); check("   i -> ad/c/user.v resolves", strcmp(b, "child") == 0, "got %s", b);
+    lget(cr, F, F, "user.o", b, sizeof(b)); check("   o, which leads out, gets nothing", strcmp(b, "(none)") == 0, "got %s", b);
+    snprintf(host, sizeof(host), "%s/outside/_^FA^_", BASE); sp[0] = host; sk[0] = "user.v"; dk[0] = "user.h";
+    fd = op(cr, F);
+    if (!fd || !OKST(gop_sync_exec(os_symlink_multiple_attrs(lio_gc->os, cr, sp, sk, fd, dk, 1)))) printf("can't make al's link h\n");
+    if (fd) gop_sync_exec(os_close_object(lio_gc->os, fd));
+    lget(cr, F, F, "user.h", b, sizeof(b)); check("   h, whose raw target is the host path of outside's user.v, gets nothing", strcmp(b, "(none)") == 0, "got %s", b);
+    lget(cr, "/d1/d2/chout", "/d1/d2/chout", "user.a0", b, sizeof(b)); check("   chout's 22 links get nothing", strcmp(b, "(none)") == 0, "got %s", b);
+    if (!tc) {
+        lget(&rd, "/osesc_ro", "/osesc_ro", "system.exnode", b, sizeof(b)); capsof(b, b, sizeof(b));
+        check("   acl_reader gets /osesc_ro's exnode read-only", strcmp(b, "r=1 w=0 m=0") == 0, "got %s", b);
+        lget(&rd, F, F, "user.x", b, sizeof(b)); capsof(b, b, sizeof(b));
+        check("   and through x", strcmp(b, "r=1 w=0 m=0") == 0, "got %s", b);
+        lget(&rd, F, F, "user.y", b, sizeof(b)); capsof(b, b, sizeof(b));
+        check("   and nothing through y", strcmp(b, "(none)") == 0, "got %s", b);
+    }
+    ltypes = OS_OBJECT_ANY_FLAG;
+}
+
+//** fsck on /osesc_ro with its attribute directory moved aside.  acl_reader can only read it, so it can have the
+//** problem reported but can't fix it either way.  tester can.  Last, since an unfixed remove deletes /osesc_ro
+static void fsck()
+{
+    char fa[8192], saved[8300], ff[8192]; struct stat st; int r, there;
+
+    snprintf(fa, sizeof(fa), "%s/file/_^FA^_/_^FA^_osesc_ro", BASE); snprintf(saved, sizeof(saved), "%s.saved", fa);
+    snprintf(ff, sizeof(ff), "%s/file/osesc_ro", BASE);
+    printf("fsck on /osesc_ro with its attribute directory gone\n");
+    if (rename(fa, saved) != 0) { printf("can't move %s aside: %s\n", fa, strerror(errno)); return; }
+    r = gop_sync_exec_status(os_fsck_object(lio_gc->os, &rd, "/osesc_ro", OS_OBJECT_FILE_FLAG, OS_FSCK_MANUAL)).error_code;
+    check("   acl_reader can have it reported", (r == OS_FSCK_MISSING_ATTR) && (stat(fa, &st) != 0), "fsck=%d", r);
+    r = gop_sync_exec_status(os_fsck_object(lio_gc->os, &rd, "/osesc_ro", OS_OBJECT_FILE_FLAG, OS_FSCK_REPAIR)).error_code;
+    there = (stat(fa, &st) == 0);
+    check("   but can't repair it", !there, "fsck=%d attribute directory made=%d", r, there);
+    if (there) rmdir(fa);
+    r = gop_sync_exec_status(os_fsck_object(lio_gc->os, &rd, "/osesc_ro", OS_OBJECT_FILE_FLAG, OS_FSCK_REMOVE)).error_code;
+    there = (lstat(ff, &st) == 0);
+    check("   or remove it", there, "fsck=%d still there=%d", r, there);
+    if (!there) return;
+    r = gop_sync_exec_status(os_fsck_object(lio_gc->os, cr, "/osesc_ro", OS_OBJECT_FILE_FLAG, OS_FSCK_REPAIR)).error_code;
+    there = (stat(fa, &st) == 0);
+    check("   tester can repair it", (r == OS_FSCK_GOOD) && there, "fsck=%d attribute directory made=%d", r, there);
+    if (there) rmdir(fa);
+    rename(saved, fa);
+}
+
+//** acl_reader can only read /osesc_ro, but the path of its attribute directory, /_^FA^_/_^FA^_osesc_ro, is under the
+//** default rule.  Namespace calls can't be used on paths in an attribute directory, directly or through a symlink
+static void attrdir()
+{
+    const char *AD0 = "/_^FA^_/_^FA^_osesc_ro"; char p1[512], b[OS_PATH_MAX]; int ok; os_fd_t *fd;   //** realpath fills OS_PATH_MAX
+
+    printf("acl_reader and the paths in /osesc_ro's attribute directory\n");
+    want(cr, "/osesc_ro", "user.v", "ro", "   /osesc_ro's user.v to start");
+    snprintf(p1, sizeof(p1), "%s/user.v", AD0);
+    ok = OKST(gop_sync_exec(os_remove_object(lio_gc->os, &rd, p1)));
+    check("   removing user.v by its path fails", !ok, "removed=%d", ok);
+    want(cr, "/osesc_ro", "user.v", "ro", "      it's still there");
+    snprintf(p1, sizeof(p1), "%s/user.new", AD0);
+    ok = OKST(gop_sync_exec(os_create_object(lio_gc->os, &rd, p1, OS_OBJECT_FILE_FLAG, "me")));
+    check("   creating an attribute by its path fails", !ok, "created=%d", ok);
+    snprintf(p1, sizeof(p1), "%s/system.exnode", AD0);
+    ok = OKST(gop_sync_exec(os_move_object(lio_gc->os, &rd, p1, "/osesc_stolen")));
+    check("   moving the exnode out fails", !ok, "moved=%d", ok);
+    wantcaps(cr, "/osesc_ro", "system.exnode", "r=1 w=1 m=1", "      it's still there");
+    gop_sync_exec(os_symlink_object(lio_gc->os, &rd, p1, "/osesc_peek", "me"));   //** A link can dangle, so it can be made
+    ok = OKST(gop_sync_exec(lio_gc->os->realpath(lio_gc->os, &rd, "/osesc_peek", b)));
+    check("   a symlink to the exnode can't be resolved", !ok, "realpath=%d %s", ok, ok ? b : "");
+    fd = op(&rd, "/osesc_peek");
+    check("   or opened", fd == NULL, "opened=%d", fd != NULL);
+    if (fd) gop_sync_exec(os_close_object(lio_gc->os, fd));
+    ok = OKST(gop_sync_exec(os_remove_object(lio_gc->os, &rd, "/osesc_peek")));
+    check("   but it can be removed", ok, "removed=%d", ok);
+}
+
 int main(int argc, char **argv)
 {
     char *tch[] = { "--ini-hint-replace", "lio/os=os_timecache", "--ini-hint-add", "os_timecache/type=os_timecache",
@@ -394,6 +519,10 @@ int main(int argc, char **argv)
     resolve();
     if (!tc) acl();
     rmlink();
+    chain();
+    warmlist(tc);
+    if (!tc) attrdir();
+    if (!tc) fsck();
 
     printf("The bare prefixes, with no attribute after them\n");
     want(cr, AD, "os.attr_type", "(none)", "   os.attr_type");

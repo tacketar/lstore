@@ -39,8 +39,9 @@
 #**   escapes   Paths, attribute names and attribute links that lead out of where they should.  osl.sh osesc runs the
 #**             object service in-process, plain and through the attribute cache: paths above the root or through a
 #**             symlink that leads out, attribute names with a / or that are . or .., in every call that takes one,
-#**             attribute links that lead out of the namespace or resolve differently in the cache, and the path ACLs of
-#**             what a link leads to.  Then esc.sh checks the paths through the server, with and without the cache
+#**             attribute links that lead out of the namespace or resolve differently in the cache, chains of links
+#**             past the depth limit, and the path ACLs of what a link leads to.  plain runs again with parallel
+#**             listings (piter_enable), which the warmer uses.  Then esc.sh checks the paths through the server, with and without the cache
 #**   pacl      pacl_test: the path ACL rules with no server.  Which rule a path gets, parsing, printing, the override
 #**             attributes, the read only exnode filter, and reloading the rules while they're in use
 #**   cache     tc_test: the attribute cache (os_timecache) over the local object service in-process, with no server and
@@ -437,6 +438,7 @@ escapes() {
     echo "=== paths, attribute names and attribute links that lead out"
     local m
     for m in plain tc; do "$HT_HOME/osl.sh" osesc $m 0 1; done
+    PITER=1 NAME=osesc_piter "$HT_HOME/osl.sh" osesc plain 0 1
     "$HT_HOME/esc.sh" normal
 }
 

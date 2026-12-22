@@ -53,7 +53,7 @@
 #**             fsck's request outliving its stack, -ENOKEY replies to attribute sets and user locks, the regex
 #**             aborts' IDs, negative sizes), rs_unit (the remote object service server's handlers with no network: regex
 #**             removes and sets aborted by a lost heartbeat or the client's abort, an unknown handle, aborts as an
-#**             open or lock finishes, short handle frames, positive attribute listing sizes, an abort of the wrong kind),
+#**             open or lock finishes, positive attribute listing sizes, an abort of the wrong kind, config minimums),
 #**             40 lio_ls at once
 #**             against the server (each client's ROUTER socket needs its own identity and ZMQ_ROUTER_MANDATORY)
 #**   gop       gop_test (gop ops and ques on their own with no server: failures of every kind reaching the que, ops

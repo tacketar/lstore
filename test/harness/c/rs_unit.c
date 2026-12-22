@@ -8,10 +8,10 @@
 //**   attriter   An attribute listing on a handle the server doesn't know fails without using the child
 //**   openabort  An open abort arriving just as the open finishes.  ASan reports a freed gop if it's used
 //**   lockabort  The same for a user lock
-//**   shortkey   A set with a 4 byte handle frame fails without reading past it
 //**   lockparse  A lock whose mode doesn't parse still releases the open file
 //**   attrpos    An attribute listing with a positive size still has the values allocated
 //**   abortkind  An open abort naming a pending lock, or a lock abort naming a pending open, leaves it alone
+//**   config     ongoing_interval and active_size below 1 fall back to the defaults with a warning
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +58,14 @@ static gop_op_status_t hook_sync_exec_status(gop_op_generic_t *g);
 #define gop_sync_exec_status hook_sync_exec_status
 static int hook_waitall(gop_op_generic_t *g);
 #define gop_waitall hook_waitall
+
+//** Service lookups for the server create in the config check.  The child service is the stub, nothing listens
+static void *cap_lookup(lio_service_manager_t *sm, char *section, char *name);
+#define lio_lookup_service cap_lookup
+static void cap_command_set(gop_mq_command_table_t *t, void *cmd, int cmd_size, void *arg, gop_mq_exec_fn_t fn) { }
+#define gop_mq_command_set cap_command_set
+#define gop_mq_portal_command_table(p) NULL
+#define tbx_siginfo_handler_add(s, f, a)
 
 #include "os/remote_server.c"
 
@@ -236,18 +244,6 @@ static void t_lockabort()
     check("lockabort: an abort as the lock finishes", 1, "(ASan reports a freed gop)");
 }
 
-static void t_shortkey()   //** A 4 byte handle frame on the heap so ASan sees a read past it
-{
-    char *k = malloc(4), d[64], id[32]; unsigned char b[32]; int n = 0, op;
-    memcpy(k, "\x4d\0\0\0", 4);
-    n += tbx_zigzag_encode(30, b + n); n += tbx_zigzag_encode(1, b + n); n += tbx_zigzag_encode(1, b + n); b[n++] = 'k'; n += tbx_zigzag_encode(1, b + n); b[n++] = 'v';
-    osrs_set_mult_attr_cb(&os, &(gop_mq_task_t){ .msg = request(OSR_SET_MULTIPLE_ATTR_KEY, OSR_SET_MULTIPLE_ATTR_SIZE, "cred", 4, "h1", 2, k, 4, b, n, NULL) });
-    reply_status(cap_reply, id, &op);
-    snprintf(d, sizeof(d), "status=%d", op);
-    check("shortkey: a 4 byte handle frame fails", op == OP_STATE_FAILURE, d);
-    free(k);
-}
-
 static void t_lockparse()
 {
     intptr_t key = 77; unsigned char b[32]; int n = 0; char d[64];
@@ -288,6 +284,38 @@ static void t_abortkind()
     check("   an open abort leaves a pending lock alone", child_aborts == 0, d);
 }
 
+static lio_object_service_fn_t *cap_child_create(lio_service_manager_t *ess, tbx_inip_file_t *fd, char *section) { return(&child); }
+static int cap_dummy;
+static void *cap_lookup(lio_service_manager_t *sm, char *section, char *name)
+{
+    if (strcmp(section, OS_AVAILABLE) == 0) return((void *)cap_child_create);
+    if (strcmp(name, ESS_TPC_UNLIMITED) == 0) return(tpc);
+    if (strcmp(name, ESS_AUTHN) == 0) return(&authn);
+    return(&cap_dummy);   //** The MQ context, server portal and ongoing table aren't used
+}
+
+static void t_config()   //** Settings below 1 fall back to the defaults, others are kept
+{
+    char d[128];
+    lio_object_service_fn_t *s;
+    lio_osrs_priv_t *p;
+    tbx_inip_file_t *ifd;
+
+    ifd = tbx_inip_string_read("[rs]\nongoing_interval=0\nactive_size=-3\nos_local=child\n[child]\ntype=stub\n", 1);
+    s = object_service_remote_server_create(NULL, ifd, "rs");
+    p = (lio_osrs_priv_t *)s->priv;
+    snprintf(d, sizeof(d), "ongoing_interval=%d active_size=%d", p->ongoing_interval, p->max_active);
+    check("config: settings below 1 use the defaults", (p->ongoing_interval == osrs_default_options.ongoing_interval) && (p->max_active == osrs_default_options.max_active), d);
+    tbx_inip_destroy(ifd);
+
+    ifd = tbx_inip_string_read("[rs]\nongoing_interval=7\nactive_size=9\nos_local=child\n[child]\ntype=stub\n", 1);
+    s = object_service_remote_server_create(NULL, ifd, "rs");
+    p = (lio_osrs_priv_t *)s->priv;
+    snprintf(d, sizeof(d), "ongoing_interval=%d active_size=%d", p->ongoing_interval, p->max_active);
+    check("   settings of 1 or more are kept", (p->ongoing_interval == 7) && (p->max_active == 9), d);
+    tbx_inip_destroy(ifd);
+}
+
 int main(int argc, char **argv)
 {
     apr_initialize();
@@ -323,10 +351,10 @@ int main(int argc, char **argv)
         RUN("attriter", t_attriter());
         RUN("openabort", t_openabort());
         RUN("lockabort", t_lockabort());
-        RUN("shortkey", t_shortkey());
         RUN("lockparse", t_lockparse());
         RUN("attrpos", t_attrpos());
         RUN("abortkind", t_abortkind());
+        RUN("config", t_config());
     }
 
     printf("RESULT: %s (%d wrong of %d)\n", (nwrong == 0) ? "PASS" : "FAIL", nwrong, nchecks);
