@@ -78,6 +78,7 @@ static lio_osfile_priv_t osf_default_options = {
     .base_path = "/lio/osfile",
     .os_activity = "notify_os_activity",
     .piter_enable = 0,
+    .log_exnode_reads = 1,
     .n_piter_threads = 2,
     .n_piter_que_fname = 1024,
     .n_piter_que_attr = 1024,
@@ -430,7 +431,6 @@ os_object_iter_t *osfile_create_object_iter(lio_object_service_fn_t *os, lio_cre
 int osfile_next_object(os_object_iter_t *oit, char **fname, int *prefix_len);
 void osfile_destroy_object_iter(os_object_iter_t *it);
 gop_op_status_t osf_set_multiple_attr_fn(void *arg, int id);
-int lowlevel_set_attr(lio_object_service_fn_t *os, char *attr_dir, char *attr, void *val, int v_size);
 char *object_attr_dir(lio_object_service_fn_t *os, const char *prefix, const char *path, int ftype);
 int osf_purge_dir(lio_object_service_fn_t *os, const char *path, int depth);
 int safe_remove(lio_object_service_fn_t *os, const char *path);
@@ -1180,6 +1180,7 @@ int rename_dir(lio_object_service_fn_t *os, const char *sobj, const char *dobj)
         log_printf(0, "ERROR: Failed opendir on src. src=%s dest=%s errno=%d\n", sobj, dobj, errno);
         notify_printf(osf->olog, 1, NULL, "ERROR: RENAME_DIR(%s, %s) Failed opendir on source errno=%d\n", sobj, dobj, err);
         tbx_io_remove(dobj);
+        return(err);
     }
 
     //** No iterate over all the objects
@@ -1280,8 +1281,9 @@ int rename_object(lio_object_service_fn_t *os, const char *sobj, const char *dob
 //                           resolved.
 //      if NO path can be resolved NULL is returned and rpath is an empty string.
 //      The same goes for a path that resolves outside the namespace, like
-//      a .. above the root or a symlink that leads out of it.  The root is
-//      always "/".
+//      a .. above the root or a symlink that leads out of it, and for one in
+//      an attribute directory: a component that starts with FILE_ATTR_PREFIX.
+//      The root is always "/".
 //*************************************************************
 
 char *_osf_realpath(lio_object_service_fn_t *os, const char *path, char *rpath, int include_basename)
@@ -1338,6 +1340,14 @@ retry:
     //** past file_path_len isn't a path in it.
     if ((strncmp(rp, osf->file_path, osf->file_path_len) != 0) || ((rp[osf->file_path_len] != '/') && (rp[osf->file_path_len] != '\0'))) {
         log_printf(1, "Outside the namespace: path=%s rp=%s\n", path, rp);
+        rpath[0] = '\0';
+        return(NULL);
+    }
+
+    //** Attribute directories aren't objects.  Their names start with the prefix, so a path with a component that does
+    //** is inside one, and the path ACL for it would be the directory's, not the object's
+    if (strstr(rp + osf->file_path_len, "/" FILE_ATTR_PREFIX) != NULL) {
+        log_printf(1, "In an attribute directory: path=%s rp=%s\n", path, rp);
         rpath[0] = '\0';
         return(NULL);
     }
@@ -1413,8 +1423,8 @@ int osf_attr_key_ok(const char *key)
 //  osf_resolve_attr_path - Stores the file holding the attribute in
 //     real_path, following attribute symlinks.  Returns 0 on success and
 //     1 if it can't be resolved.  That includes an attribute name that isn't
-//     one (see osf_attr_key_ok) and a link to an object outside the
-//     namespace.
+//     one (see osf_attr_key_ok), a link to an object outside the
+//     namespace, and a chain of links deeper than max_recurse.
 //     If acc isn't NULL, each link is only followed if acc->creds has
 //     acc->mode access to the attribute it leads to, on the object it's on,
 //     and a filter from that check replaces acc->filter.  Path ACLs only
@@ -1526,8 +1536,10 @@ int osf_resolve_attr_path(lio_object_service_fn_t *os, char *attr_dir, char *rea
     if (dtype & OS_OBJECT_SYMLINK_FLAG) {  //** Need to recurseively resolve the link
         if (max_recurse > 0) {
             err = osf_resolve_attr_path(os, NULL, real_path, &(fullname[osf->file_path_len]), dkey, dtype, &n, max_recurse-1, acc);
-        } else {
+        } else {  //** What's left is a link that wasn't checked, so it can't be used
             log_printf(0, "Oops! Hit max recurse depth! last path=%s\n", real_path);
+            real_path[0] = '\0';
+            err = 1;
         }
     }
 
@@ -3823,79 +3835,6 @@ int attr_list_is_special(lio_object_service_fn_t *os, char **key, int n_keys)
 }
 
 //***********************************************************************
-// fast_get_attr - Optimized get_attr. It assumes no special files or symlinked objects or attrs
-//***********************************************************************
-
-int fast_get_attr(lio_object_service_fn_t *os, osfile_fd_t *ofd, char *attr, void **val, int *v_size)
-{
-    FILE *fd;
-    char *ca;
-    char fname[OS_PATH_MAX];
-    int n, bsize, err;
-
-    err = 0;
-
-    fd = NULL;
-    if (osf_attr_key_ok(attr)) {
-        snprintf(fname, OS_PATH_MAX, "%s/%s", ofd->attr_dir, attr);
-        fd = tbx_io_fopen(fname, "r");
-    }
-    if (fd == NULL) {
-        if (*v_size < 0) *val = NULL;
-        *v_size = -1;
-        return(1);
-    }
-
-    if (*v_size < 0) { //** Need to determine the size
-        tbx_io_fseek(fd, 0L, SEEK_END);
-        n = tbx_io_ftell(fd);
-        tbx_io_fseek(fd, 0L, SEEK_SET);
-        if (n < 1) {    //** Either have an error (-1) or an empty file (0)
-           *v_size = 0;
-            *val = NULL;
-            tbx_io_fclose(fd);
-            return((n<0) ? 1 : 0);
-        } else {
-            *v_size = (n > (-*v_size)) ? -*v_size : n;
-            bsize = *v_size + 1;
-            log_printf(15, " adjusting v_size=%d n=%d\n", *v_size, n);
-            tbx_type_malloc(*val, char, bsize);
-         }
-    } else {
-        bsize = *v_size;
-    }
-
-    *v_size = tbx_io_fread(*val, 1, *v_size, fd);
-    if (bsize > *v_size) {
-        ca = (char *)(*val);    //** Add a NULL terminator in case it may be a string
-        ca[*v_size] = 0;
-    }
-
-    tbx_io_fclose(fd);
-
-    return(err);
-}
-
-//***********************************************************************
-
-gop_op_status_t my_osf_get_multiple_attr_fn(void *arg, int id)
-{
-    osfile_attr_op_t *op = (osfile_attr_op_t *)arg;
-    int err, i;
-    gop_op_status_t status;
-
-    status = gop_success_status;
-
-    err = 0;
-    for (i=0; i<op->n; i++) {
-        err += fast_get_attr(op->os, op->fd, op->key[i], (void **)&(op->val[i]), &(op->v_size[i]));
-    }
-
-    if (err) status = gop_failure_status;
-    return(status);
-}
-
-//***********************************************************************
 // pattr_append - Adds an entry to the que_attr
 //***********************************************************************
 
@@ -3904,31 +3843,26 @@ int pattr_append_optimized(osf_object_iter_t *it, piq_attr_t *pa, int *aslot, pi
     lio_osfile_priv_t *osf = (lio_osfile_priv_t *)it->os->priv;
     int v_size[it->n_list];
     void *value[it->n_list];
-    osfile_attr_op_t aop;
     osfile_fd_t fd_manual;
-    osfile_fd_t *fd;
     int slot = *aslot;
-    int i, nbytes;
+    int i, nbytes, atype;
 
+    //** The object isn't opened or locked, but each attribute is read like any other: its access is checked, the
+    //** path ACL filter is applied and attribute links are resolved.  The values are always allocated.
     nbytes = 0;
     memset(&fd_manual, 0, sizeof(fd_manual));
+    fd_manual.os = it->os;
     fd_manual.object_name = pf->fname;
     fd_manual.opath = pf->fname;
     fd_manual.ftype = pf->ftype;
+    strncpy(fd_manual.realpath, (pf->realpath) ? pf->realpath : "", OS_PATH_MAX-1);
     fd_manual.attr_dir = object_attr_dir(it->os, osf->file_path, fd_manual.object_name, fd_manual.ftype);
-    fd = &fd_manual;
-    aop.os = it->os;
-    aop.creds = it->creds;
-    aop.fd = fd;
-    aop.key = it->key;
-    aop.ug = &(it->ug);
-    aop.realpath = pf->realpath;
-
-    aop.val = value;
-    aop.v_size = v_size;
-    memcpy(v_size, it->v_size_user, sizeof(int)*it->n_list);
-    aop.n = it->n_list;
-    my_osf_get_multiple_attr_fn(&aop, 0);
+    for (i=0; i<it->n_list; i++) {
+        value[i] = NULL;
+        v_size[i] = -abs(it->v_size_user[i]);
+        atype = 0;
+        osf_get_attr(it->os, it->creds, &fd_manual, it->key[i], &(value[i]), &(v_size[i]), &atype, &(it->ug), fd_manual.realpath, 0);
+    }
 
     //** Dump the info into the slot
     pa[slot].len = pf->ftype; slot++;
@@ -3968,6 +3902,7 @@ int pattr_append_general(osf_object_iter_t *it, piq_attr_t *pa, int *aslot, piq_
     nbytes = 0;
 
     //** Open the file and make the attr iterator
+    memset(&op, 0, sizeof(op));
     op.os = it->os;
     op.creds = it->creds;
     op.path = tbx_stk_strdup(pf->fname);
@@ -3980,7 +3915,11 @@ int pattr_append_general(osf_object_iter_t *it, piq_attr_t *pa, int *aslot, piq_
     op.realpath = pf->realpath;
     tbx_random_get_bytes(&(op.uuid), sizeof(op.uuid));
     status = osfile_open_object_fn(&op, 0);
-    if (status.op_status != OP_STATE_SUCCESS) return(0);
+    if (status.op_status != OP_STATE_SUCCESS) {  //** It's gone so it's left out of the listing
+        tbx_free(pf->fname);   //** Not cleared: the caller's loop stops at a NULL name, and it's not used again
+        if (pf->realpath) { tbx_free(pf->realpath); pf->realpath = NULL; }
+        return(0);
+    }
 
     aop.os = it->os;
     aop.creds = it->creds;
@@ -3991,7 +3930,10 @@ int pattr_append_general(osf_object_iter_t *it, piq_attr_t *pa, int *aslot, piq_
 
     aop.val = value;
     aop.v_size = v_size;
-    memcpy(v_size, it->v_size_user, sizeof(int)*it->n_list);
+    for (i=0; i<it->n_list; i++) {  //** The values are always allocated
+        value[i] = NULL;
+        v_size[i] = -abs(it->v_size_user[i]);
+    }
     aop.n = it->n_list;
     osf_get_multiple_attr_fn(&aop, 0);
 
@@ -6398,7 +6340,7 @@ int osf_get_attr(lio_object_service_fn_t *os, lio_creds_t *creds, osfile_fd_t *o
     }
 
     //** We log exnode or data access
-    if ((strcmp(attr, "system.exnode") == 0) || (strcmp(attr, "system.exnode.data") == 0)) {
+    if ((osf->log_exnode_reads) && ((strcmp(attr, "system.exnode") == 0) || (strcmp(attr, "system.exnode.data") == 0))) {
         notify_printf(osf->olog, 1, creds, "ATTR_READ(%s, %d, %s)\n", attr, ofd->ftype, ofd->realpath);
     }
 
@@ -6724,28 +6666,6 @@ gop_op_generic_t *osfile_get_multiple_attrs_immediate(lio_object_service_fn_t *o
     op->n = n;
 
     return(gop_tp_op_new(osf->tpc, NULL, osf_get_multiple_attr_immediate_fn, (void *)op, tbx_free, 1));
-}
-
-//***********************************************************************
-// lowlevel_set_attr - Lowlevel routione to set an attribute without cred checks
-//     Designed for use with timestamps or other auto touched fields
-//***********************************************************************
-
-int lowlevel_set_attr(lio_object_service_fn_t *os, char *attr_dir, char *attr, void *val, int v_size)
-{
-    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)os->priv;
-    char fname[OS_PATH_MAX];
-
-    snprintf(fname, OS_PATH_MAX, "%s/%s", attr_dir, attr);
-    if (v_size < 0) { //** Want to remove the attribute
-        if (safe_remove(os, fname) != 0) {
-            notify_printf(osf->olog, 1, NULL, "ERROR: LOWLEVEL_SET_ATTR Failed removing attribute attr=%s attr_dir=%s\n", attr, attr_dir);
-        }
-    } else {
-        if (osf_store_attr(os, fname, val, v_size, 0) != 0) return(-1);
-    }
-
-    return(0);
 }
 
 //***********************************************************************
@@ -7701,12 +7621,13 @@ gop_op_generic_t *osfile_abort_open_object(lio_object_service_fn_t *os, gop_op_g
 gop_op_status_t osfile_close_object_fn(void *arg, int id)
 {
     osfile_open_op_t *op = (osfile_open_op_t *)arg;
-    lio_osfile_priv_t *osf = (lio_osfile_priv_t *)op->cfd->os->priv;
+    lio_osfile_priv_t *osf;
     int umode;
     gop_op_status_t lstatus;
     osfile_lock_user_op_t lop;
 
     if (op->cfd == NULL) return(gop_success_status);
+    osf = (lio_osfile_priv_t *)op->cfd->os->priv;
 
     if ((op->cfd->mode & (OS_MODE_READ_BLOCKING|OS_MODE_WRITE_BLOCKING)) != 0)  tbx_notify_printf(osf->olog, 1, op->cfd->id, "OBJECT_CLOSE: fname=%s mode=%d\n",op->cfd->opath, op->cfd->mode);
 
@@ -7950,8 +7871,8 @@ int osf_fsck_check_file(lio_object_service_fn_t *os, lio_creds_t *creds, char *f
     int ftype;
     FILE *fd;
 
-    //** Check if we can access it.  If not flag success and return
-    if (osaz_object_access(osf->osaz, creds, NULL, _osf_realpath(os, fname, rpath, 1), OS_MODE_READ_IMMEDIATE) != 2) return(OS_FSCK_GOOD);
+    //** Check if we can access it.  If not flag success and return.  Fixing it takes write access
+    if (osaz_object_access(osf->osaz, creds, NULL, _osf_realpath(os, fname, rpath, 1), (dofix == OS_FSCK_MANUAL) ? OS_MODE_READ_IMMEDIATE : OS_MODE_WRITE_IMMEDIATE) != 2) return(OS_FSCK_GOOD);
 
     //** Make sure the proxy entry exists
     snprintf(fullname, OS_PATH_MAX, "%s%s", osf->file_path, fname);
@@ -8013,8 +7934,8 @@ int osf_fsck_check_dir(lio_object_service_fn_t *os, lio_creds_t *creds, char *fn
     char rpath[OS_PATH_MAX], fullname[OS_PATH_MAX];
     int ftype, fatype;
 
-    //** Check if we can access it.  If not flag success and return
-    if (osaz_object_access(osf->osaz, creds,NULL,  _osf_realpath(os, fname, rpath, 1), OS_MODE_READ_IMMEDIATE) != 2) return(OS_FSCK_GOOD);
+    //** Check if we can access it.  If not flag success and return.  Fixing it takes write access
+    if (osaz_object_access(osf->osaz, creds, NULL, _osf_realpath(os, fname, rpath, 1), (dofix == OS_FSCK_MANUAL) ? OS_MODE_READ_IMMEDIATE : OS_MODE_WRITE_IMMEDIATE) != 2) return(OS_FSCK_GOOD);
 
     snprintf(fullname, OS_PATH_MAX, "%s%s", osf->file_path, fname);
     ftype = lio_os_local_filetype(fullname);
@@ -8444,6 +8365,28 @@ int rebalance_find_destination(lio_object_service_fn_t *os, shard_stats_t *shard
 }
 
 //***********************************************************************
+// osf_dirent_type - Fills in entry->d_type from lstat() if the filesystem left it DT_UNKNOWN.  Some, like older
+//     XFS and network filesystems, don't set it.  It stays DT_UNKNOWN if lstat() fails.
+//***********************************************************************
+
+static void osf_dirent_type(const char *dir, struct dirent *entry)
+{
+    char path[OS_PATH_MAX];
+    struct stat sbuf;
+
+    if (entry->d_type != DT_UNKNOWN) return;
+    snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
+    if (lstat(path, &sbuf) != 0) return;
+    if (S_ISDIR(sbuf.st_mode)) {
+        entry->d_type = DT_DIR;
+    } else if (S_ISLNK(sbuf.st_mode)) {
+        entry->d_type = DT_LNK;
+    } else if (S_ISREG(sbuf.st_mode)) {
+        entry->d_type = DT_REG;
+    }
+}
+
+//***********************************************************************
 // du_dir - Caclulates the disk usage in the given directory
 //***********************************************************************
 
@@ -8478,6 +8421,7 @@ ex_off_t du_dir(lio_object_service_fn_t *os, const char *base_path)
         errno = 0;
         while ((entry = tbx_io_readdir(dirfd)) != NULL) {
             if ((strcmp(".", entry->d_name) == 0) || (strcmp("..", entry->d_name) == 0)) { errno = 0; continue; }
+            osf_dirent_type(dir_prefix, entry);
             snprintf(path, sizeof(path)-1, "%s/%s", dir_prefix, entry->d_name); path[sizeof(path)-1] = '\0';
             if (lstat(path, &sbuf) != 0) { //** Got an error so kick out
                 tbx_notify_printf(osf->rebalance_log, 1, "", "ERROR: du_dir: Unable to stat path: %s\n", path);
@@ -8592,6 +8536,7 @@ ex_off_t copy_dir(lio_object_service_fn_t *os, const char *src_path, const char 
         errno = 0;
         while ((entry = tbx_io_readdir(dirfd)) != NULL) {
             if ((strcmp(".", entry->d_name) == 0) || (strcmp("..", entry->d_name) == 0)) { errno = 0; continue; }
+            osf_dirent_type(dir_prefix, entry);
             snprintf(spath, sizeof(spath)-1, "%s/%s", dir_prefix, entry->d_name); spath[sizeof(spath)-1] = '\0';
             snprintf(dpath, sizeof(dpath)-1, "%s/%s", dest_prefix, entry->d_name); dpath[sizeof(dpath)-1] = '\0';
             if (lstat(spath, &sbuf) != 0) { //** Got an error so kick out
@@ -8636,7 +8581,7 @@ ex_off_t copy_dir(lio_object_service_fn_t *os, const char *src_path, const char 
                     total = -1;
                     goto finished;
                 }
-            } else if (entry->d_type == DT_REG) { //** Symlink
+            } else if (entry->d_type == DT_REG) { //** Regular file
                 err = _copy_file(os, spath, dpath);
                 if (err) {
                     total = -1;
@@ -9109,6 +9054,7 @@ void *rebalance_thread(apr_thread_t *th, void *data)
         dir_prefix = tbx_stack_pop(stack);  //** Also get the prefix
         errno = 0;
         while ((entry = tbx_io_readdir(dirfd)) != NULL) {
+            osf_dirent_type(dir_prefix, entry);   //** shuffle_if_needed() uses it too
             if (strcmp(entry->d_name, ".") == 0) {
                 errno = 0;
                 continue;
@@ -9310,6 +9256,7 @@ void osfile_print_running_config(lio_object_service_fn_t *os, FILE *fd, int prin
 
     }
 
+    fprintf(fd, "log_exnode_reads = %d #** Log each exnode read to the notify log\n", osf->log_exnode_reads);
     fprintf(fd, "piter_enable = %d\n", osf->piter_enable);
     if (osf->piter_enable) {
         fprintf(fd, "n_piter_threads = %d #** Number of threads for each alist iterator\n", osf->n_piter_threads);
@@ -9528,6 +9475,7 @@ lio_object_service_fn_t *object_service_file_create(lio_service_manager_t *ess, 
         osf->max_copy = 1024*1024;
         osf->hardlink_dir_size = 256;
         osf->os_activity = tbx_stk_strdup(osf_default_options.os_activity);
+        osf->log_exnode_reads = osf_default_options.log_exnode_reads;
     } else {
         osf->base_path = tbx_inip_get_string(fd, section, "base_path", osf_default_options.base_path);
         osf->os_activity = tbx_inip_get_string(fd, section, "log_activity", osf_default_options.os_activity);
@@ -9573,6 +9521,9 @@ lio_object_service_fn_t *object_service_file_create(lio_service_manager_t *ess, 
         osf->rebalance_config_fname = tbx_inip_get_string(fd, section, "rebalance_config_fname", osf_default_options.rebalance_config_fname);
         osf->rebalance_section = tbx_inip_get_string(fd, section, "rebalance_section", osf_default_options.rebalance_section);
         rebalance_load(os, fd, section);
+
+        //** The warmer reads every exnode and turns this off
+        osf->log_exnode_reads = tbx_inip_get_integer(fd, section, "log_exnode_reads", osf_default_options.log_exnode_reads);
 
         //** Get all the parallel iter values if enabled
         osf->piter_enable = tbx_inip_get_integer(fd, section, "piter_enable", osf_default_options.piter_enable);  //** Enable parallel iterators

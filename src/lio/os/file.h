@@ -77,6 +77,7 @@ struct lio_osfile_priv_t {
     int hardlink_dir_size;
     int shard_enable;
     int piter_enable;
+    int log_exnode_reads;       //** 1 logs each system.exnode and system.exnode.data read to the notify log
     int n_piter_threads;
     int n_piter_que_fname;
     int n_piter_que_attr;
