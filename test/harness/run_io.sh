@@ -51,7 +51,10 @@
 #**             the remote object service client that leave attributes unread or ask for 2000, attribute list
 #**             listings into the caller's own buffer with an attribute missing), rc_unit (the remote object service client's requests and replies with no server:
 #**             fsck's request outliving its stack, -ENOKEY replies to attribute sets and user locks, the regex
-#**             aborts' IDs, negative sizes), 40 lio_ls at once
+#**             aborts' IDs, negative sizes), rs_unit (the remote object service server's handlers with no network: regex
+#**             removes and sets aborted by a lost heartbeat or the client's abort, an unknown handle, aborts as an
+#**             open or lock finishes, short handle frames, positive attribute listing sizes, an abort of the wrong kind),
+#**             40 lio_ls at once
 #**             against the server (each client's ROUTER socket needs its own identity and ZMQ_ROUTER_MANDATORY)
 #**   gop       gop_test (gop ops and ques on their own with no server: failures of every kind reaching the que, ops
 #**             only running once, ques with 1 task, auto destroy, timed waits, a full portal and threads sharing a que)
@@ -295,6 +298,13 @@ mq() {
     o=$HT_OUT/rc_unit.out
     if p=$(ht_prog rc_unit); then
         echo "rc_unit: $(ASAN_OPTIONS=$ASAN_OPTIONS:detect_leaks=1:detect_stack_use_after_return=1 timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: |SUMMARY: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+
+    #** rs_unit runs the server code with no network.  The messages it captures aren't freed, so no leak checking
+    o=$HT_OUT/rs_unit.out
+    if p=$(ht_prog rs_unit); then
+        echo "rs_unit: $(ASAN_OPTIONS=$ASAN_OPTIONS:detect_leaks=0 timeout 60 "$p" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: |SUMMARY: ' "$o" | head -2 | tr '\n' ' ')")"
         grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
     fi
 

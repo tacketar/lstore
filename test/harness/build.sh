@@ -85,9 +85,9 @@ for n in "${names[@]}"; do
         xsrc="$HT_ROOT/src/lio/notify.c $HT_ROOT/src/lio/cred_default.c"
         xlib="-lsodium -lzmq"
     fi
-    #** rc_unit includes src/lio/os/remote_client.c, which frees strings the toolbox made, so it needs liblio's memory
+    #** rc_unit and rs_unit include src/lio/os/remote_client.c and remote_server.c, which free strings the toolbox made, so it needs liblio's memory
     #** tracking define, if it has it.  It finds remote_client.c's own headers through -I$HT_ROOT/src/lio/os
-    if [ "$n" = rc_unit ]; then
+    if [ "$n" = rc_unit ] || [ "$n" = rs_unit ]; then
         xinc="-I$HT_ROOT/src/lio/os -I$HT_ROOT/src/ibp -I$HT_BUILD/src/ibp $(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
     fi
     #** core_os_test frees strings liblio made, so it needs the memory tracking define, if liblio has it
