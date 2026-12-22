@@ -58,6 +58,13 @@
 #**             against the server (each client's ROUTER socket needs its own identity and ZMQ_ROUTER_MANDATORY)
 #**   gop       gop_test (gop ops and ques on their own with no server: failures of every kind reaching the que, ops
 #**             only running once, ques with 1 task, auto destroy, timed waits, a full portal and threads sharing a que)
+#**   ibp       ibp_unit (the IBP client with no depot: copy labels and the checksum command codes picked when a copy is
+#**             sent, checksum get's buffer, depot modify's hostport, modify count with bad arguments, merge's
+#**             connection settings, a 3 GiB op's workload, appends never coalesced with writes, bad hosts flagged in
+#**             hostports, parse_cap() with 1 slash after ibp:, no port, RID and round robin suffixes with the counter
+#**             wrapping, rr_size from the config and no keys in the log); if $HT_IBP_DEPOT is set ("host port rid" of a
+#**             scratch depot), ibp_perf (plain, -proxy, -network_chksum), ibp_copyperf, and ibp_tool's version,
+#**             allocate, probe and remove with ibp_rid_bulk_warm on the allocation, all exiting cleanly
 #**   toolbox   from the LStore build (BUILD_TESTS=ON): range_stack_test (the range lists lio_inspect keeps its bad
 #**             ranges in, merged and overlap only, bad input and an empty list), que_test (the que's order, bulk calls,
 #**             finished ques, TBX_QUE_BLOCK waits, how closedir stops its readdir thread, timed waits), pigeon_test
@@ -333,6 +340,45 @@ gop() {
         grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
     fi
 }
+ibp() {
+    echo "=== IBP client"
+    local p o h port rid a x opt bin=$HT_BUILD/src/ibp rc nsan mcap rcap
+    o=$HT_OUT/ibp_unit.out
+    if p=$(ht_prog ibp_unit); then
+        echo "ibp_unit: $(timeout 60 "$p" "$HT_OUT" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+
+    #** The IBP tools against a scratch depot.  They make and remove their own allocations
+    [ -n "$HT_IBP_DEPOT" ] || { echo "IBP tools: SKIP (set HT_IBP_DEPOT=\"host port rid\" to a scratch depot to run them)"; return; }
+    read -r h port rid <<< "$HT_IBP_DEPOT"
+    #** Each run's line: its exit code, error lines and sanitizer reports
+    t() { local n=$1 o=$HT_OUT/ibp_$1.out; shift
+          timeout 300 "$@" > "$o" 2>&1; rc=$?
+          echo "$n: rc=$rc errors=$(grep -acE 'occured|Error|ERROR' "$o") sanitizer=$(grep -ac 'ERROR: AddressSanitizer' "$o")"; }
+    a="1 $h $port $rid 4 30 10 10 4 1024 64 0.5 20 1 64 0.5"
+    for x in plain proxy chksum; do
+        case $x in plain) opt="";; proxy) opt="-proxy";; chksum) opt="-network_chksum MD5 64";; esac
+        t ibp_perf_$x "$bin/ibp_perf" -duration 600 $opt $a
+    done
+    t ibp_copyperf "$bin/ibp_copyperf" -duration 600 1 $h $port $rid 1 $h $port $rid 2 30 4 64
+    grep -aq "Depot-depot copy" "$HT_OUT/ibp_ibp_copyperf.out" || echo "  WRONG: ibp_copyperf didn't copy"
+    t ibp_tool_version "$bin/ibp_tool" -c IBP_STATUS IBP_ST_VERSION $h $port 30
+    t ibp_tool_ridlist "$bin/ibp_tool" -c IBP_STATUS IBP_ST_RES $h $port 30
+    grep -aqx "$rid" "$HT_OUT/ibp_ibp_tool_ridlist.out" || echo "  WRONG: the RID list doesn't have RID $rid"
+
+    #** An allocation of its own for the probe, the warm and the remove
+    t ibp_tool_alloc "$bin/ibp_tool" -c IBP_ALLOCATE $h $port $rid IBP_SOFT IBP_BYTEARRAY 600 4096 30
+    mcap=$(awk '/^Manage cap:/ {print $3}' "$HT_OUT/ibp_ibp_tool_alloc.out"); rcap=$(awk '/^Read cap:/ {print $3}' "$HT_OUT/ibp_ibp_tool_alloc.out")
+    [ -n "$mcap" ] || { echo "  WRONG: ibp_tool didn't make an allocation"; return; }
+    t ibp_tool_probe "$bin/ibp_tool" -c IBP_MANAGE IBP_PROBE "$mcap" 30
+    grep -aq "^Read ref count" "$HT_OUT/ibp_ibp_tool_probe.out" || echo "  WRONG: the probe didn't find the allocation"
+    t ibp_rid_bulk_warm "$bin/ibp_rid_bulk_warm" --depot $h $port $rid "$mcap"
+    grep -aq "FINISHED: good=1 failed=0" "$HT_OUT/ibp_ibp_rid_bulk_warm.out" || echo "  WRONG: the warm didn't succeed: $(tail -1 "$HT_OUT/ibp_ibp_rid_bulk_warm.out")"
+    t ibp_tool_remove "$bin/ibp_tool" -c IBP_MANAGE IBP_DECR "$mcap" IBP_READCAP 30
+    "$bin/ibp_tool" -c IBP_MANAGE IBP_PROBE "$mcap" 30 > "$HT_OUT/ibp_ibp_tool_probe2.out" 2>&1
+    grep -aq "IBP_E_CAP_NOT_FOUND" "$HT_OUT/ibp_ibp_tool_probe2.out" && echo "ibp_tool remove: the allocation is gone" || echo "  WRONG: the allocation is still there after the remove: $(head -1 "$HT_OUT/ibp_ibp_tool_probe2.out")"
+}
 toolbox() {
     echo "=== toolbox code on its own"
     local t p o x
@@ -391,7 +437,7 @@ rw() {
 }
 
 for p in race_test append_test open_test posix_test wrap_test wfifo_test hit_test ppage_test user_test sym_test psym_test; do ht_prog $p > /dev/null || exit 1; done
-sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear net mq gop toolbox counters rw)
+sections=("$@"); [ ${#sections[@]} -eq 0 ] && sections=(symlinks race append open wrapper fuse cache crypt linear net mq gop ibp toolbox counters rw)
 t0=$SECONDS
 for s in "${sections[@]}"; do
     declare -F "$s" > /dev/null || { echo "No section $s"; exit 1; }

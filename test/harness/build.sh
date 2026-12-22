@@ -90,6 +90,13 @@ for n in "${names[@]}"; do
     if [ "$n" = rc_unit ] || [ "$n" = rs_unit ]; then
         xinc="-I$HT_ROOT/src/lio/os -I$HT_ROOT/src/ibp -I$HT_BUILD/src/ibp $(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
     fi
+    #** ibp_unit includes src/ibp/op.c, op_cmd.c and misc.c, and the rest of libibp (but constructor.c) is compiled next to
+    #** it from source, since libibp.so hides its internal symbols.  It needs libibp's LSTORE_HACK_EXPORT and memory
+    #** tracking defines, if it has them
+    if [ "$n" = ibp_unit ]; then
+        xinc="-I$HT_ROOT/src/ibp -I$HT_BUILD/src/ibp $(grep -oE -- '-D(ENABLE_TBX_TYPE_MALLOC_PROFILE|LSTORE_HACK_EXPORT)' "$HT_BUILD/src/ibp/CMakeFiles/ibp.dir/flags.make" 2>/dev/null | sort -u | tr '\n' ' ')"
+        xsrc="$HT_ROOT/src/ibp/config.c $HT_ROOT/src/ibp/types.c $HT_ROOT/src/ibp/io_wrapper.c $HT_ROOT/src/ibp/iovec_sync.c $HT_ROOT/src/ibp/ibp_version.c"
+    fi
     #** core_os_test frees strings liblio made, so it needs the memory tracking define, if liblio has it
     if [ "$n" = core_os_test ]; then
         xinc="$(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"

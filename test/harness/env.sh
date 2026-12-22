@@ -32,8 +32,9 @@ HT_SERVER_PORT=${HT_SERVER_PORT:-7711}
 HT_SERVER_LOG=${HT_SERVER_LOG:-}                        #** Output of the server being tested, if you have it
 HT_SERVER_NOTIFY=${HT_SERVER_NOTIFY:-/lio/log/dev-server.log}  #** Its notify log: fname in its config's notify section
 HT_SERVER_INFO=${HT_SERVER_INFO:-/tmp/lio_info.txt}       #** Where its state goes on kill -USR1: info_fname in its [lio] section
+HT_IBP_DEPOT=${HT_IBP_DEPOT:-}                           #** "host port rid" of a scratch depot for run_io.sh ibp's tool runs.  Unset skips them
 
-export HT_HOME HT_ROOT HT_BUILD HT_LIO_BIN HT_WORK HT_BIN HT_OUT HT_CFG HT_NORMAL HT_ENCRYPTED HT_TAG HT_WRAP_PREFIX HT_FUSERMOUNT HT_SERVER_CMD HT_SERVER_PORT HT_SERVER_LOG HT_SERVER_NOTIFY HT_SERVER_INFO
+export HT_HOME HT_ROOT HT_BUILD HT_LIO_BIN HT_WORK HT_BIN HT_OUT HT_CFG HT_NORMAL HT_ENCRYPTED HT_TAG HT_WRAP_PREFIX HT_FUSERMOUNT HT_SERVER_CMD HT_SERVER_PORT HT_SERVER_LOG HT_SERVER_NOTIFY HT_SERVER_INFO HT_IBP_DEPOT
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
 mkdir -p "$HT_BIN" "$HT_OUT"
 

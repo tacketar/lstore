@@ -980,7 +980,8 @@ void perform_splitmerge_tests(ibp_depot_t *depot)
     ibp_attributes_t attr;
     ibp_capset_t mcaps, caps, caps2;
     ibp_capstatus_t probe;
-    int err, max_size, curr_size, dummy;
+    int err, dummy;
+    ibp_off_t max_size, curr_size;
     ibp_timer_t timer;
     int fstart = failed_tests;
 
@@ -1035,7 +1036,7 @@ void perform_splitmerge_tests(ibp_depot_t *depot)
     ibp_cap_getstatus(&probe, &dummy, &dummy, &curr_size, &max_size, &attr);
     if ((curr_size != 1024) && (max_size != 1024)) {
         failed_tests++;
-        printf("perform_splitmerge_tests:  FAILED Error with master allocation size!! curr_size=%d * max_size=%d should both be 1024\n", curr_size, max_size);
+        printf("perform_splitmerge_tests:  FAILED Error with master allocation size!! curr_size=" I64T " * max_size=" I64T " should both be 1024\n", curr_size, max_size);
         return;
     }
 
@@ -1050,7 +1051,7 @@ void perform_splitmerge_tests(ibp_depot_t *depot)
     ibp_cap_getstatus(&probe, &dummy, &dummy, &curr_size, &max_size, &attr);
     if ((curr_size != 0) && (max_size != 1024)) {
         failed_tests++;
-        printf("perform_splitmerge_tests:  FAILED Error with master allocation size!! curr_size=%d * max_size=%d should be 0 and 1024\n", curr_size, max_size);
+        printf("perform_splitmerge_tests:  FAILED Error with master allocation size!! curr_size=" I64T " * max_size=" I64T " should be 0 and 1024\n", curr_size, max_size);
         return;
     }
 
@@ -1110,7 +1111,7 @@ void perform_splitmerge_tests(ibp_depot_t *depot)
     ibp_cap_getstatus(&probe, &dummy, &dummy, &curr_size, &max_size, &attr);
     if ((curr_size != 1024) && (max_size != 1024)) {
         failed_tests++;
-        printf("perform_splitmerge_tests: FAILED  Error with master allocation size2!! curr_size=%d * max_size=%d should both be 1024\n", curr_size, max_size);
+        printf("perform_splitmerge_tests: FAILED  Error with master allocation size2!! curr_size=" I64T " * max_size=" I64T " should both be 1024\n", curr_size, max_size);
         return;
     }
 
@@ -1146,7 +1147,7 @@ void perform_splitmerge_tests(ibp_depot_t *depot)
     ibp_cap_getstatus(&probe, &dummy, &dummy, &curr_size, &max_size, &attr);
     if ((curr_size != 1024) && (max_size != 2048)) {
         failed_tests++;
-        printf("perform_splitmerge_tests: FAILED Error with master allocation size after merge!! curr_size=%d * max_size=%d should both 1024 and 2048\n", curr_size, max_size);
+        printf("perform_splitmerge_tests: FAILED Error with master allocation size after merge!! curr_size=" I64T " * max_size=" I64T " should both 1024 and 2048\n", curr_size, max_size);
         return;
     }
 
