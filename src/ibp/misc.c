@@ -18,11 +18,8 @@
 
 #include <signal.h>
 #include <stdio.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <string.h>
-#include <sys/signal.h>
 #include <tbx/atomic_counter.h>
 #include <tbx/log.h>
 #include <tbx/string_token.h>
@@ -32,7 +29,7 @@
 #include "types.h"
 
 //*************************************************************
-// ibppc_form_host forms the host string for hte portal context
+// ibppc_form_host forms the host string for the portal context
 //    based on the IC connection mode
 //*************************************************************
 
@@ -44,7 +41,7 @@ void ibppc_form_host(ibp_context_t *ic, char *hoststr, int n_host, char *host, i
     //** Everybody gets the host copied
     for (i=0 ; (i<n_host) && (host[i] != '\0') ; i++) hoststr[i] = host[i];
     if (i>=n_host-2) { //** Space isn't big enough so truncate and return
-        if (i<n_host) hoststr[i] = '\0';
+        hoststr[(i<n_host) ? i : n_host-1] = '\0';
         return;
     }
 
@@ -59,8 +56,7 @@ void ibppc_form_host(ibp_context_t *ic, char *hoststr, int n_host, char *host, i
     case IBP_CMODE_ROUND_ROBIN:
         hoststr[i] = '#';
         i++;
-        n = tbx_atomic_inc(ic->rr_count);
-        n = n % ic->rr_size;
+        n = (unsigned int)tbx_atomic_inc(ic->rr_count) % (unsigned int)ic->rr_size;  //** Unsigned so it stays in range when the counter wraps
         snprintf(rr, sizeof(rr), "%d", n);
         for (j=0; (i<n_host) && (rr[j] != '\0'); i++, j++) {
             hoststr[i] = rr[j];
@@ -80,14 +76,20 @@ void ibppc_form_host(ibp_context_t *ic, char *hoststr, int n_host, char *host, i
 
 //*************************************************************
 // parse_cap - Parses the provided capability
-//    NOTE:  host, key, and typekey should have at least 256 char
+//    host and rid have to be MAX_HOST_SIZE and key and typekey MAX_KEY_SIZE.
+//    They're always terminated, empty for any part of the cap that's missing.
+//    The rid is the part of the key before its "#", and empty if the key has none.
+//    Returns 0 on success and 1 if the cap is missing parts or its port
+//    isn't a number from 1 to 65535, in which case the port is -1.
+//    With no context the host is used as is, as in the host connection mode.
 //*************************************************************
 
 int parse_cap(ibp_context_t *ic, ibp_cap_t *cap, char *host, int *port, char *key, char *typekey, char *rid)
 {
-    char *bstate, *kptr, *rptr;
+    char *bstate, *kptr, *rptr, *pend;
     int finished = 0;
-    int i, j, n, m;
+    int i, j, n;
+    long lport;
     char rr[16];
 
     host[MAX_HOST_SIZE-1] = '\0';
@@ -96,6 +98,7 @@ int parse_cap(ibp_context_t *ic, ibp_cap_t *cap, char *host, int *port, char *ke
     key[0] = '\0';
     typekey[MAX_KEY_SIZE-1] = '\0';
     typekey[0] = '\0';
+    if (rid) rid[0] = '\0';
     *port = -1;
 
     if (cap == NULL) return(1);
@@ -105,74 +108,58 @@ int parse_cap(ibp_context_t *ic, ibp_cap_t *cap, char *host, int *port, char *ke
     tbx_stk_string_token(temp, "/", &bstate, &finished); //** gets the ibp:/
     ptr = tbx_stk_string_token(NULL, ":", &bstate, &finished); //** This should be the hostname
     if (finished) goto error;
-    ptr = &(ptr[1]);  //** Skip the extra "/"
-    sscanf(tbx_stk_string_token(NULL, "/", &bstate, &finished), "%d", port);
+    if (ptr[0] == '/') ptr = &(ptr[1]);  //** Skip the 2nd "/" of "ibp://"
+    kptr = tbx_stk_string_token(NULL, "/", &bstate, &finished);  //** The port has to be the whole field
+    lport = strtol(kptr, &pend, 10);
+    *port = ((pend == kptr) || (*pend != '\0') || (lport < 1) || (lport > 65535)) ? -1 : lport;
     strncpy(host,  ptr, MAX_HOST_SIZE-1); //** This should be the host name
+    kptr = strchr(host, '/');    //** Without a port the rest of the cap, keys and all, would end up in the host
+    if (kptr) *kptr = '\0';
 
-    strncpy(key, tbx_stk_string_token(NULL, "/", &bstate, &finished), 255);
-    strncpy(typekey, tbx_stk_string_token(NULL, "/", &bstate, &finished), 255);
+    strncpy(key, tbx_stk_string_token(NULL, "/", &bstate, &finished), MAX_KEY_SIZE-1);
+    strncpy(typekey, tbx_stk_string_token(NULL, "/", &bstate, &finished), MAX_KEY_SIZE-1);
 
-    if (rid) {
-        kptr = key; rptr = rid;
-        *rptr = '\0';
-        while (*kptr != '\0') {
-            if (*kptr == '#') {
-                *rptr = '\0';
-                break;
-            }
-            *rptr = *kptr;
-            rptr++; kptr++;
-        }
+    //** The RID is the part of the key before the "#".  A key without one has no RID, since it's all secret
+    rptr = strchr(key, '#');
+    if (rid && rptr) {
+        n = rptr - key;
+        memcpy(rid, key, n);
+        rid[n] = '\0';
     }
 
-    switch (ic->connection_mode) {
-    case IBP_CMODE_RID:
+    switch ((ic) ? ic->connection_mode : IBP_CMODE_HOST) {
+    case IBP_CMODE_RID:   //** Add "#RID" if there's a RID and room for at least "#?"
         n = strlen(host);
-        host[n] = '#';
-        n++;
-        m = strlen(key);
-        m = ((m+n) > MAX_HOST_SIZE-1) ? MAX_HOST_SIZE-1 - n : m;
-        for (i=0; i<m; i++) {
-            if (key[i] == '#') {
-                host[i+n] = 0;
-                break;
-            }
-            host[i+n] = key[i];
+        if ((rptr != NULL) && (rptr != key) && (n < MAX_HOST_SIZE-2)) {
+            host[n] = '#';
+            n++;
+            for (i=0; (key[i] != '\0') && (key[i] != '#') && (n < MAX_HOST_SIZE-1); i++, n++) host[n] = key[i];
+            host[n] = '\0';
         }
         break;
-    case IBP_CMODE_ROUND_ROBIN:
-        n = tbx_atomic_inc(ic->rr_count);
-        n = n % ic->rr_size;
-        snprintf(rr, sizeof(rr), "%d", n);
+    case IBP_CMODE_ROUND_ROBIN:   //** Add "#n" if there's room for at least "#?"
+        j = (unsigned int)tbx_atomic_inc(ic->rr_count) % (unsigned int)ic->rr_size;  //** Unsigned so it stays in range when the counter wraps
+        snprintf(rr, sizeof(rr), "%d", j);
         n = strlen(host);
-        host[n] = '#';
-        n++;
-        for (j=0, i=n; (i<MAX_HOST_SIZE) && (rr[j] != '\0'); i++, j++) host[i] = rr[j];
-        if (i<1024) {
-            host[i] = '\0';
-        } else {
-            host[MAX_HOST_SIZE-1] = '\0';
+        if (n < MAX_HOST_SIZE-2) {
+            host[n] = '#';
+            n++;
+            for (j=0; (rr[j] != '\0') && (n < MAX_HOST_SIZE-1); j++, n++) host[n] = rr[j];
+            host[n] = '\0';
         }
     }
 
 error:
     tbx_free(temp);
 
-    log_printf(14, "parse_cap: CAP=%s * parsed=[%s]:%d/%s/%s\n", cap, host, *port, key, typekey);
+    if ((*port < 1) || (*port > 65535)) finished = 1;  //** No usable port
 
-    if (finished == 1) log_printf(0, "parse_cap:  Error parsing cap %s\n", cap);
+    //** The keys are what grant access so only the host and port are logged
+    log_printf(14, "parse_cap: host=%s port=%d\n", host, *port);
+
+    if (finished == 1) log_printf(0, "parse_cap:  Error parsing the cap. host=%s port=%d\n", host, *port);
 
     return(finished);
-}
-
-//*************************************************************
-// parse_cmpstr - Parses the cmpstr for an IO_op_t.
-//     cmpstr format: host:port: size
-//*************************************************************
-
-int parse_cmpstr(char *str, char *host, int *port, int *size)
-{
-    return(sscanf(str, "%s:%d:%d\n", host, port, size));
 }
 
 //*****************************************************************************

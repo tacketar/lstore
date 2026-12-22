@@ -42,8 +42,6 @@
 #include "op.h"
 #include "types.h"
 
-#define ibp_set_status(v, opstat, errcode) (v).op_status = status; (v).error_code = errorcode
-
 apr_time_t gop_get_end_time(gop_op_generic_t *gop, int *state);
 void _ibp_op_free(gop_op_generic_t *op, int mode);
 
@@ -166,14 +164,15 @@ void set_hostport(char *hostport, int max_size, char *host, int port, ibp_connec
 
     hostport[max_size-1] = '\0';
 
-    i = 0;
-    while (host[i] != 0) {   //** Kick out if end of string
-        if (!isprint(host[i])) {  //** If not printable then sanitize and flag an error which shows up in a new HP with USR1 signal
-            snprintf(hostport, max_size-1, "ERROR_WITH_HOSTNAME-%.*s" HP_HOSTPORT_SEPARATOR "%d" HP_HOSTPORT_SEPARATOR "%d" HP_HOSTPORT_SEPARATOR "0",
+    //** A host that's empty, not printable or has the separator in it would be parsed back as a different host and port,
+    //** so it's sanitized and flagged as an error which shows up in a new HP with the USR1 signal
+    for (i=0; host[i] != '\0'; i++) {
+        if ((!isprint((unsigned char)host[i])) || (host[i] == HP_HOSTPORT_SEPARATOR[0])) break;
+    }
+    if ((i == 0) || (host[i] != '\0')) {
+        snprintf(hostport, max_size-1, "ERROR_WITH_HOSTNAME-%.*s" HP_HOSTPORT_SEPARATOR "%d" HP_HOSTPORT_SEPARATOR "%d" HP_HOSTPORT_SEPARATOR "0",
                  i, host, port, type);
-            return;
-        }
-        i++;
+        return;
     }
 
     //** If we made it here then the host string is good
@@ -185,17 +184,19 @@ void set_hostport(char *hostport, int max_size, char *host, int port, ibp_connec
 char *change_hostport_cc(char *old_hostport, ibp_connect_context_t *cc)
 {
     char host[MAX_HOST_SIZE], new_hostport[MAX_HOST_SIZE];
-    char *hp2 = tbx_stk_strdup(old_hostport);
-    char *bstate;
-    int fin, port;
+    char *sep;
+    int n, port;
 
-    strncpy(host, tbx_stk_string_token(hp2, HP_HOSTPORT_SEPARATOR, &bstate, &fin), sizeof(host)-1);
-    host[sizeof(host)-1] = '\0';
-    port = atoi(bstate);
+    //** The host is everything before the 1st separator, even if that's nothing, and the port comes right after it
+    sep = strchr(old_hostport, HP_HOSTPORT_SEPARATOR[0]);
+    n = (sep) ? (int)(sep - old_hostport) : (int)strlen(old_hostport);
+    if (n > (int)sizeof(host)-1) n = sizeof(host)-1;
+    memcpy(host, old_hostport, n);
+    host[n] = '\0';
+    port = (sep) ? atoi(sep+1) : 0;
 
     set_hostport(new_hostport, sizeof(new_hostport), host, port, cc);
 
-    tbx_free(hp2);
     return(tbx_stk_strdup(new_hostport));
 }
 
@@ -257,7 +258,7 @@ ibp_op_t *new_ibp_op(ibp_context_t *ic)
     return(op);
 }
 
-void init_ibp_base_op(ibp_op_t *iop, char *logstr, int timeout_sec, int workload, char *hostport,
+void init_ibp_base_op(ibp_op_t *iop, char *logstr, int timeout_sec, int64_t workload, char *hostport,
                       int cmp_size, int primary_cmd, int sub_cmd)
 {
     gop_command_op_t *cmd = &(iop->dop.cmd);
@@ -351,6 +352,11 @@ gop_op_generic_t *ibp_read_gop(ibp_context_t *ic, ibp_cap_t *cap, ibp_off_t offs
 
 gop_op_generic_t *ibp_vec_read_gop(ibp_context_t *ic, ibp_cap_t *cap, int n_vec, ibp_tbx_iovec_t *vec, tbx_tbuf_t *buffer, ibp_off_t boff, ibp_off_t len, int timeout)
 {
+    if ((n_vec <= 0) || (vec == NULL)) {
+        log_printf(0, "ERROR: No vector! n_vec=%d cap=%s\n", n_vec, cap);
+        return(NULL);
+    }
+
     ibp_op_t *op = new_ibp_op(ic);
     if (op == NULL) return(NULL);
 
@@ -375,6 +381,11 @@ gop_op_generic_t *ibp_write_gop(ibp_context_t *ic, ibp_cap_t *cap, ibp_off_t off
 
 gop_op_generic_t *ibp_vec_write_gop(ibp_context_t *ic, ibp_cap_t *cap, int n_iovec, ibp_tbx_iovec_t *iovec, tbx_tbuf_t *buffer, ibp_off_t bpos, ibp_off_t len, int timeout)
 {
+    if ((n_iovec <= 0) || (iovec == NULL)) {
+        log_printf(0, "ERROR: No vector! n_iovec=%d cap=%s\n", n_iovec, cap);
+        return(NULL);
+    }
+
     ibp_op_t *op = new_ibp_op(ic);
     if (op == NULL) return(NULL);
     gop_op_generic_t *gop = ibp_get_gop(op);
@@ -396,6 +407,12 @@ gop_op_generic_t *ibp_append_gop(ibp_context_t *ic, ibp_cap_t *cap, tbx_tbuf_t *
     if (gop == NULL) return(NULL);
 
     gop->op->cmd.send_command = append_command;
+
+    //** Appends can't be coalesced.  The merged op is sent as a vector write at each op's offset, which is 0 for an append
+    gop->op->cmd.on_submit = NULL;
+    gop->op->cmd.before_exec = NULL;
+    gop->op->cmd.on_drop = NULL;
+
     return(gop);
 }
 
@@ -562,6 +579,8 @@ gop_op_generic_t *ibp_alloc_chksum_get_gop(ibp_context_t *ic, ibp_cap_t *mcap,
     cmd->blocksize = blocksize;
     cmd->nblocks = nblocks;
     cmd->n_chksumbytes = nbytes;
+    cmd->buffer = buffer;
+    cmd->bufsize = bufsize;
 
     gop->op->cmd.send_command = get_chksum_command;
     gop->op->cmd.send_phase = NULL;
@@ -683,7 +702,7 @@ gop_op_generic_t *ibp_merge_alloc_gop(ibp_context_t *ic, ibp_cap_t *mcap, ibp_ca
 
     log_printf(15, "set_ibp_merge_op: start. ic=%p\n", op->ic);
 
-    init_ibp_base_op(op, "rename", timeout, op->ic->other_new_command, NULL, 1, IBP_RENAME, IBP_NOP);
+    init_ibp_base_op(op, "merge_alloc", timeout, op->ic->other_new_command, NULL, 1, IBP_MERGE_ALLOCATE, IBP_NOP);
 
     cmd = &(op->ops.merge_op);
 
@@ -737,6 +756,26 @@ gop_op_generic_t *ibp_proxy_alloc_gop(ibp_context_t *ic, ibp_capset_t *caps, ibp
     return(ibp_get_gop(op));
 }
 
+//** Returns 0 if the command, mode and cap type can be used for a modify count op
+static int modify_count_args_ok(int command, int mode, int captype)
+{
+    if ((command != IBP_MANAGE) && (command != IBP_PROXY_MANAGE)) {
+        log_printf(0, "Invalid command! should be IBP_MANAGE or IBP_PROXY_MANAGE.  Got %d\n", command);
+        return(1);
+    }
+    if ((mode != IBP_INCR) && (mode != IBP_DECR)) {
+        log_printf(0, "Invalid mode! should be IBP_INCR or IBP_DECR.  Got %d\n", mode);
+        return(1);
+    }
+    if ((captype != IBP_WRITECAP) && (captype != IBP_READCAP)) {
+        log_printf(0, "Invalid captype! should be IBP_READCAP or IBP_WRITECAP.  Got %d\n", captype);
+        return(1);
+    }
+
+    return(0);
+}
+
+//** The arguments have to pass modify_count_args_ok() first
 void set_ibp_generic_modify_count_op(int command, ibp_op_t *op, ibp_cap_t *cap, ibp_cap_t *mcap, int mode, int captype, int timeout)
 {
     gop_op_generic_t *gop = ibp_get_gop(op);
@@ -745,19 +784,6 @@ void set_ibp_generic_modify_count_op(int command, ibp_op_t *op, ibp_cap_t *cap, 
     char host[MAX_HOST_SIZE];
     char rid[MAX_HOST_SIZE];
     ibp_op_probe_t *cmd;
-
-    if ((command != IBP_MANAGE) && (command != IBP_PROXY_MANAGE)) {
-        log_printf(0, "set_ibp_generic_modify_count_op: Invalid command! should be IBP_MANAGE or IBP_PROXY_MANAGE.  Got %d\n", command);
-        return;
-    }
-    if ((mode != IBP_INCR) && (mode != IBP_DECR)) {
-        log_printf(0, "ibp_modify_count_gop: Invalid mode! should be IBP_INCR or IBP_DECR\n");
-        return;
-    }
-    if ((captype != IBP_WRITECAP) && (captype != IBP_READCAP)) {
-        log_printf(0, "ibp_modify_count_gop: Invalid captype! should be IBP_READCAP or IBP_WRITECAP\n");
-        return;
-    }
 
     init_ibp_base_op(op, "modify_count", timeout, op->ic->other_new_command, NULL, 1, command, mode);
 
@@ -788,7 +814,10 @@ void set_ibp_generic_modify_count_op(int command, ibp_op_t *op, ibp_cap_t *cap, 
 
 gop_op_generic_t *ibp_modify_count_gop(ibp_context_t *ic, ibp_cap_t *cap, int mode, int captype, int timeout)
 {
-    ibp_op_t *op = new_ibp_op(ic);
+    ibp_op_t *op;
+
+    if (modify_count_args_ok(IBP_MANAGE, mode, captype) != 0) return(NULL);
+    op = new_ibp_op(ic);
 
     set_ibp_generic_modify_count_op(IBP_MANAGE, op, cap, NULL, mode, captype, timeout);
 
@@ -797,7 +826,10 @@ gop_op_generic_t *ibp_modify_count_gop(ibp_context_t *ic, ibp_cap_t *cap, int mo
 
 gop_op_generic_t *ibp_proxy_modify_count_gop(ibp_context_t *ic, ibp_cap_t *cap, ibp_cap_t *mcap, int mode, int captype, int timeout)
 {
-    ibp_op_t *op = new_ibp_op(ic);
+    ibp_op_t *op;
+
+    if (modify_count_args_ok(IBP_PROXY_MANAGE, mode, captype) != 0) return(NULL);
+    op = new_ibp_op(ic);
 
     set_ibp_generic_modify_count_op(IBP_PROXY_MANAGE, op, cap, mcap, mode, captype, timeout);
 
@@ -1004,14 +1036,7 @@ gop_op_generic_t *ibp_copyappend_gop(ibp_context_t *ic, int ns_type, char *path,
         cmd->path = "\0";
     }
 
-    //** Want chksumming so tweak the command
-    if (tbx_ns_chksum_is_valid(&(op->ncs)) == 1) {
-        if (cmd->ibp_command == IBP_SEND) {
-            cmd->ibp_command = IBP_SEND_CHKSUM;
-        } else {
-            cmd->ibp_command = IBP_PHOEBUS_SEND_CHKSUM;
-        }
-    }
+    //** The checksum version of the command is picked when it's sent since the network checksum can be set after this
 
     tbx_monitor_obj_label_irate(gop_mo(gop), size, "IBP_SEND_APPEND: command=%d [SOURCE] host=%s rid=%s typekey=%s offset=" I64T " size=" I64T, cmd->ibp_command, op->dop.cmd.hostport, rid, cmd->src_typekey, src_offset, size);
 
@@ -1047,7 +1072,7 @@ gop_op_generic_t *ibp_copy_gop(ibp_context_t *ic, int mode, int ns_type,
     init_ibp_base_op(op, "copy", src_timeout, op->ic->rw_new_command + size, NULL, size, IBP_SEND, IBP_NOP);
 
     cmd = &(op->ops.copy_op);
-    ibp_name = (cmd->ibp_command == IBP_PUSH) ? "IBP_PUSH" : "IBP_PULL";
+    ibp_name = (mode == IBP_PUSH) ? "IBP_PUSH" : "IBP_PULL";
     parse_cap(op->ic, srccap, host, &port, cmd->src_key, cmd->src_typekey, rid);
     set_hostport(hoststr, sizeof(hoststr), host, port, &(op->ic->cc[IBP_SEND]));
     op->dop.cmd.hostport = tbx_stk_strdup(hoststr);
@@ -1062,16 +1087,7 @@ gop_op_generic_t *ibp_copy_gop(ibp_context_t *ic, int mode, int ns_type,
         cmd->path = "\0";
     }
 
-    //** Want chksumming so tweak the command
-    if (tbx_ns_chksum_is_valid(&(op->ncs)) == 1) {
-        if (cmd->ibp_command == IBP_PUSH) {
-            cmd->ibp_command = IBP_PUSH_CHKSUM;
-            ibp_name = "IBP_PUSH_CHKSUM";
-        } else {
-            cmd->ibp_command = IBP_PULL_CHKSUM;
-            ibp_name = "IBP_PUSH_CHKSUM";
-        }
-    }
+    //** The checksum version of the command is picked when it's sent since the network checksum can be set after this
 
     tbx_monitor_obj_label_irate(gop_mo(gop), size, "%s: [SOURCE] host=%s rid=%s typekey=%s offset=" I64T " size=" I64T " dest_offset=" I64T,  ibp_name, op->dop.cmd.hostport, rid, cmd->src_typekey, src_offset, size, dest_offset);
 
@@ -1095,11 +1111,18 @@ gop_op_generic_t *ibp_depot_modify_gop(ibp_context_t *ic, ibp_depot_t *depot, ch
 {
     ibp_op_t *op = new_ibp_op(ic);
     gop_op_generic_t *gop = ibp_get_gop(op);
+    char hoststr[MAX_HOST_SIZE];
+    char pchost[MAX_HOST_SIZE];
 
     ibp_op_depot_modify_t *cmd = &(op->ops.depot_modify_op);
 
-    init_ibp_base_op(op, "depot_modify", timeout, op->ic->other_new_command, NULL,
+    ibppc_form_host(op->ic, pchost, sizeof(pchost), depot->host, depot->rid);
+    set_hostport(hoststr, sizeof(hoststr), pchost, depot->port, &(op->ic->cc[IBP_STATUS]));
+
+    init_ibp_base_op(op, "depot_modify", timeout, op->ic->other_new_command, tbx_stk_strdup(hoststr),
                      op->ic->other_new_command, IBP_STATUS, IBP_ST_CHANGE);
+
+    tbx_monitor_obj_label(gop_mo(gop), "IBP_DEPOT_MODIFY: host=%s", hoststr);
 
     cmd->depot = depot;
     cmd->password = password;

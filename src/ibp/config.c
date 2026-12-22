@@ -30,7 +30,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <string.h>
 #include <tbx/atomic_counter.h>
 #include <tbx/dns_cache.h>
 #include <tbx/fmttypes.h>
@@ -47,8 +46,6 @@
 #include "misc.h"
 #include "op.h"
 #include "types.h"
-
-extern apr_thread_once_t *_err_once;
 
 //** These are in bip_op.c
 gop_op_status_t vec_read_command(gop_op_generic_t *gop, tbx_ns_t *ns);
@@ -429,7 +426,6 @@ void _ibp_op_free(gop_op_generic_t *gop, int mode)
     ibp_op_t *iop;
 
     log_printf(15, "_ibp_op_free: mode=%d gid=%d gop=%p\n", mode, gop_id(gop), gop);
-    tbx_log_flush();
 
     if (gop->op->cmd.hostport != NULL) {
         tbx_free(gop->op->cmd.hostport);
@@ -447,7 +443,6 @@ void _ibp_op_free(gop_op_generic_t *gop, int mode)
 
     if (mode == OP_DESTROY) tbx_free(gop->free_ptr);
     log_printf(15, "_ibp_op_free: END\n");
-    tbx_log_flush();
 
 }
 
@@ -498,15 +493,19 @@ void _ibp_destroy_connect_context(void *connect_context)
 //**********************************************************
 // _ibp_connect - Makes an IBP connection to a remote host
 //     If connect_context == NULL then a standard socket based
-//     connection is made.
+//     connection is made.  In the RID and round robin connection
+//     modes the host ends with "#RID" or "#n", which isn't part
+//     of the name connected to.  The host is shared by all the
+//     host's connections so it's left as is.
 //**********************************************************
 
 int _ibp_connect(tbx_ns_t *ns, void *connect_context, char *host, int port, tbx_ns_timeout_t timeout)
 {
     ibp_connect_context_t *cc = (ibp_connect_context_t *)connect_context;
-    int i, n;
+    int i;
     int encrypted;
     int to = timeout;
+    char hname[MAX_HOST_SIZE];
 
     log_printf(3, "HOST host=%s to=%d\n", host, to);
 
@@ -526,18 +525,11 @@ int _ibp_connect(tbx_ns_t *ns, void *connect_context, char *host, int port, tbx_
 
     if (encrypted) tbx_ns_encrypt_enable(ns);
 
-    //** See if we have an RID if so peel it off
-    i = 0;
-    while ((host[i] != 0) && (host[i] != '#')) i++;
+    //** Connect to the name before any "#"
+    for (i=0; (host[i] != '\0') && (host[i] != '#') && (i < (int)sizeof(hname)-1); i++) hname[i] = host[i];
+    hname[i] = '\0';
 
-    if (host[i] == '#') {
-        host[i] = 0;
-        i=-i;
-    }
-    n = tbx_ns_connect(ns, host, port, timeout);
-    if (i<0) host[-i] = '#';
-
-    return(n);
+    return(tbx_ns_connect(ns, hname, port, timeout));
 }
 
 
@@ -558,9 +550,13 @@ void ibp_context_chksum_get(ibp_context_t *ic, tbx_ns_chksum_t *ncs)
 {
     *ncs = ic->ncs;
 };
+//** The TCP buffer size is used by every command's connections
 void ibp_tcpsize_set(ibp_context_t *ic, int n)
 {
+    int i;
+
     ic->tcpsize = n;
+    for (i=0; i<=IBP_MAX_NUM_CMDS; i++) ic->cc[i].tcpsize = n;
 }
 int  ibp_context_tcpsize_get(ibp_context_t *ic)
 {
@@ -653,7 +649,9 @@ char *cc_type2str(int cctype)
 }
 
 //**********************************************************
-// ibp_print_running_config - Print the running config info
+// ibp_print_running_config - Print the running config info.
+//    The connect types are loaded from the [ibp_connect] section
+//    so they're printed last, under that heading.
 //**********************************************************
 
 void ibp_print_running_config( ibp_context_t *ic, FILE *fd, int print_section_heading)
@@ -673,6 +671,7 @@ void ibp_print_running_config( ibp_context_t *ic, FILE *fd, int print_section_he
     fprintf(fd, "transfer_rate = %s\n", tbx_stk_pretty_print_int_with_scale(ic->transfer_rate, text));
     fprintf(fd, "\n");
 
+    fprintf(fd, "[ibp_connect]\n");
     fprintf(fd, "ibp_allocate = %s\n", cc_type2str(ic->cc[IBP_ALLOCATE].type));
     fprintf(fd, "ibp_store = %s\n", cc_type2str(ic->cc[IBP_STORE].type));
     fprintf(fd, "ibp_status = %s\n", cc_type2str(ic->cc[IBP_STATUS].type));
@@ -691,7 +690,9 @@ void ibp_print_running_config( ibp_context_t *ic, FILE *fd, int print_section_he
 }
 
 //**********************************************************
-// cc_load - Stores a CC from the given keyfile
+// cc_load - Stores a CC from the given keyfile.  Only sockets can
+//    be connected so any other type is logged and the CC is left
+//    as it is.
 //**********************************************************
 
 void cc_load(tbx_inip_file_t *kf, char *name, ibp_connect_context_t *cc)
@@ -702,19 +703,16 @@ void cc_load(tbx_inip_file_t *kf, char *name, ibp_connect_context_t *cc)
 
     if (strcmp(type, "socket") == 0) {
         cc->type = NS_TYPE_SOCK;
-    } else if (strcmp(type, "phoebus") == 0) {
-        cc->type = NS_TYPE_PHOEBUS;
-    } else if (strcmp(type, "ssl1") == 0) {
-        cc->type = NS_TYPE_1_SSL;
-    } else if (strcmp(type, "ssl2") == 0) {
-        cc->type = NS_TYPE_2_SSL;
     } else {
-        log_printf(0, "cc_load: Invalid CC type! command: %s type: %s\n", name, type);
+        log_printf(0, "cc_load: Unsupported CC type! command: %s type: %s.  Only socket connections are supported\n", name, type);
     }
+
+    tbx_free(type);
 }
 
 //**********************************************************
-// ibp_cc_table_load - Loads the default connect_context for commands
+// ibp_cc_load - Loads the default connect_context for commands.
+//    They all use the context's TCP buffer size.
 //**********************************************************
 
 void ibp_cc_load(tbx_inip_file_t *kf, ibp_context_t *cfg)
@@ -724,7 +722,7 @@ void ibp_cc_load(tbx_inip_file_t *kf, ibp_context_t *cfg)
 
     //** Set everything to the default **
     cc.type = NS_TYPE_SOCK;
-    cc.tcpsize = 0;
+    cc.tcpsize = cfg->tcpsize;
     cc_load(kf, "default", &cc);
     for (i=0; i<=IBP_MAX_NUM_CMDS; i++) cfg->cc[i] = cc;
 
@@ -753,6 +751,7 @@ int ibp_config_load(ibp_context_t *ic, tbx_inip_file_t *keyfile, char *section)
 {
     if (section == NULL) section = "ibp";
 
+    if (ic->section) tbx_free(ic->section);
     ic->section = tbx_stk_strdup(section);
     ic->tcpsize = tbx_inip_get_integer(keyfile, section, "tcpsize", ic->tcpsize);
     ic->rw_new_command = tbx_inip_get_integer(keyfile, section, "rw_command_weight", ic->rw_new_command);
@@ -763,6 +762,10 @@ int ibp_config_load(ibp_context_t *ic, tbx_inip_file_t *keyfile, char *section)
     ic->connection_mode = tbx_inip_get_integer(keyfile, section, "connection_mode", ic->connection_mode);
     ic->transfer_rate = tbx_inip_get_double(keyfile, section, "transfer_rate", ic->transfer_rate);
     ic->rr_size = tbx_inip_get_integer(keyfile, section, "rr_size", ic->rr_size);
+    if (ic->rr_size < 1) {  //** It's used as a modulus
+        log_printf(0, "rr_size=%d is less than 1. Using 1\n", ic->rr_size);
+        ic->rr_size = 1;
+    }
 
     ibp_cc_load(keyfile, ic);
 
@@ -805,6 +808,8 @@ void default_ibp_config(ibp_context_t *ic)
 
     tbx_ns_chksum_clear(&(ic->ncs));
 
+    if (ic->section) tbx_free(ic->section);
+    ic->section = tbx_stk_strdup(ibp_default_options.section);
     ic->tcpsize = ibp_default_options.tcpsize;
     ic->rw_new_command = ibp_default_options.rw_new_command;
     ic->other_new_command = ibp_default_options.other_new_command;
@@ -843,10 +848,6 @@ ibp_context_t *ibp_context_create()
     default_ibp_config(ic);
 
     tbx_apr_pool_create(&(ic->mpool), NULL);
-
-    if (_ibp_context_count == 0) {
-        ibp_errno_init();
-    }
 
     _ibp_context_count++;
 

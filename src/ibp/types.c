@@ -18,8 +18,6 @@
 
 #include <assert.h>
 #include <stdio.h>
-#include <string.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <tbx/assert_result.h>
@@ -69,35 +67,27 @@ void ibp_depot_set(ibp_depot_t *d, char *host, int port, ibp_rid_t rid)
 }
 
 //*****************************************************************
-//  ibp_cap2depot - Takes a capability and strips out the depot bits and stores it
+//  ibp_cap2depot - Takes a capability and stores its depot: host, port and RID.
+//    The cap is parsed like any other so a cap that's missing parts gives an
+//    empty host and a port of -1.  Only the part of the key before the "#"
+//    is the RID.  Without one the RID is the empty RID, "0", which no depot has.
 //*****************************************************************
 
 void ibp_cap2depot(const ibp_cap_t *cap, ibp_depot_t *d)
 {
     char host[MAX_HOST_SIZE];
-    char *bstate;
-    char *rid;
-    int port, finished;
+    char rid[MAX_HOST_SIZE];
+    char key[MAX_KEY_SIZE];
+    char typekey[MAX_KEY_SIZE];
+    int port;
 
-    host[MAX_HOST_SIZE-1] = '\0';
-    host[0] = '\0';
-    port = -1;
-
-    char *temp = tbx_stk_strdup(cap);
-    char *ptr;
-    tbx_stk_string_token(temp, "/", &bstate, &finished); //** gets the ibp:/
-    ptr = tbx_stk_string_token(NULL, ":", &bstate, &finished); //** This should be the hostname
-    ptr = &(ptr[1]);  //** Skip the extra "/"
-    sscanf(tbx_stk_string_token(NULL, "/", &bstate, &finished), "%d", &port);
-    strncpy(host,  ptr, MAX_HOST_SIZE-1); //** This should be the host name
-
-    ptr = tbx_stk_string_token(NULL, "#", &bstate, &finished); //** This should be the RID
-    rid = tbx_stk_unescape_text('\\', ptr);
-
+    parse_cap(NULL, (ibp_cap_t *)cap, host, &port, key, typekey, rid);
     ibp_depot_set(d, host, port, ibp_str2rid(rid));
+    if (rid[0] == '\0') ibp_rid_empty(&(d->rid));  //** An empty field would shift the rest of a command
 
-    tbx_free(temp); //** Cleanup
-    tbx_free(rid);
+    //** Don't leave the keys on the stack
+    memset(key, 0, sizeof(key));
+    memset(typekey, 0, sizeof(typekey));
 }
 
 //===================================================================
@@ -209,11 +199,12 @@ void ibp_cap_destroy(ibp_cap_t *cap)
 }
 
 //*****************************************************************
-// dup_ibp_cap - Duplicates an IBP capability
+// dup_ibp_cap - Duplicates an IBP capability.  A missing cap stays NULL.
 //*****************************************************************
 
 ibp_cap_t *dup_ibp_cap(ibp_cap_t *src)
 {
+    if (src == NULL) return(NULL);
     return(tbx_stk_strdup(src));
 }
 
@@ -420,7 +411,7 @@ void copy_ibp_capstatus(ibp_capstatus_t *src, ibp_capstatus_t *dest)
 //*****************************************************************
 
 void ibp_cap_getstatus(ibp_capstatus_t *cs, int *readcount, int *writecount,
-                       int *current_size, int *max_size, ibp_attributes_t *attrib)
+                       ibp_off_t *current_size, ibp_off_t *max_size, ibp_attributes_t *attrib)
 {
     *readcount = cs->readRefCount;
     *writecount = cs->writeRefCount;
@@ -435,8 +426,11 @@ void ibp_cap_getstatus(ibp_capstatus_t *cs, int *readcount, int *writecount,
 
 //*****************************************************************
 
+//** Any list already there is replaced
+
 void ridlist_init(ibp_ridlist_t *rlist, int size)
 {
+    if (rlist->rl) tbx_free(rlist->rl);
     tbx_type_malloc_clear(rlist->rl, ibp_rid_t, size);
     FATAL_UNLESS(rlist->rl != NULL);
 
@@ -472,7 +466,7 @@ int ibp_ridlist_size_get(ibp_ridlist_t *rlist)
 
 ibp_rid_t ibp_ridlist_element_get(ibp_ridlist_t *rlist, int index)
 {
-    if (index >= rlist->n) {
+    if ((index < 0) || (index >= rlist->n)) {
         log_printf(0, "ibp_ridlist_element_get:  Invalid index!  size=%d index=%d\n", rlist->n, index);
         ibp_rid_t rid;
         ibp_rid_empty(&rid);

@@ -44,6 +44,7 @@ http://www.accre.vanderbilt.edu
 #include <tbx/network.h>
 #include <tbx/random.h>
 #include <tbx/siginfo.h>
+#include <tbx/string_token.h>
 #include <tbx/fmttypes.h>
 #include <tbx/log.h>
 #include "op.h"
@@ -498,7 +499,8 @@ int cmd_probe(char **argv, int argc)
     ibp_attributes_t attr;
     ibp_capstatus_t probe;
     ibp_cap_t *cap;
-    int rcnt, wcnt, csize, msize, rel, type;
+    int rcnt, wcnt, rel, type;
+    ibp_off_t csize, msize;
     char print_time[128];
     apr_time_t dt, duration;
     time_t d;
@@ -527,7 +529,7 @@ int cmd_probe(char **argv, int argc)
 
     printf("Probing Capability: %s\n", cap);
     printf("Read ref count: %d    Write ref count: %d\n", rcnt, wcnt);
-    printf("Current Size: %d      Max Size: %d\n", csize, msize);
+    printf("Current Size: " I64T "      Max Size: " I64T "\n", csize, msize);
     printf("Reliability: %s(%d)\n", _ibp_rel_map[rel], rel);
     printf("Type: %s(%d)\n", _ibp_type_map[type], type);
     if (duration > time(NULL)) {
@@ -652,7 +654,7 @@ int cmd_version(char **argv, int argc)
 int cmd_ridlist(char **argv, int argc)
 {
     ibp_depot_t depot;
-    ibp_ridlist_t ridlist;
+    ibp_ridlist_t *ridlist;
     char srid[1024];
     int i;
     int timeout;
@@ -666,18 +668,21 @@ int cmd_ridlist(char **argv, int argc)
     store_depot(&depot, argv, 1);
     timeout = atoi(argv[2]);
 
-    status = gop_sync_exec_status(ibp_query_resources_gop(ic, &depot, &ridlist, timeout));
+    ridlist = ibp_ridlist_create();
+    status = gop_sync_exec_status(ibp_query_resources_gop(ic, &depot, ridlist, timeout));
     if (status.error_code != IBP_OK) {
         printf("cmd_ridlist: Error %s(%d)\n", _ibp_error_map[-status.error_code], status.error_code);
+        ibp_ridlist_destroy(ridlist);
         return(0);
     }
 
-    printf("Resource list for %s:%s  (%d resources)\n", argv[0], argv[1], ibp_ridlist_size_get(&ridlist));
-    for (i=0; i<ibp_ridlist_size_get(&ridlist); i++) {
-        ibp_rid2str(ibp_ridlist_element_get(&ridlist, i), srid);
+    printf("Resource list for %s:%s  (%d resources)\n", argv[0], argv[1], ibp_ridlist_size_get(ridlist));
+    for (i=0; i<ibp_ridlist_size_get(ridlist); i++) {
+        ibp_rid2str(ibp_ridlist_element_get(ridlist, i), srid);
         printf("%s\n", srid);
     }
 
+    ibp_ridlist_destroy(ridlist);
     return(0);
 }
 
@@ -735,7 +740,7 @@ int main(int argc, char **argv)
 
     gop_init_opque_system();  //** Initialize GOP.  This needs to be done after any fork() call
     tbx_random_startup();
-    tbx_siginfo_install(strdup("/tmp/lio_info.txt"), SIGUSR1);
+    tbx_siginfo_install(tbx_stk_strdup("/tmp/lio_info.txt"), SIGUSR1);  //** Siginfo frees it with tbx_free()
     ic = ibp_context_create();  //** Initialize IBP
 
     if (strcmp(argv[i], "-d") == 0) { //** Enable debugging

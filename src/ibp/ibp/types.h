@@ -51,7 +51,7 @@ IBP_API void ibp_capset_clear(ibp_capset_t *caps);
 IBP_API void ibp_capset_destroy(ibp_capset_t *caps);
 IBP_API ibp_cap_t *ibp_cap_get(ibp_capset_t *caps, int ctype);
 IBP_API int ibp_cap_set(ibp_capset_t *caps, int ctype, ibp_cap_t *c, int dofree);
-IBP_API void ibp_cap_getstatus(ibp_capstatus_t *cs, int *readcount, int *writecount,int *current_size, int *max_size, ibp_attributes_t *attrib);
+IBP_API void ibp_cap_getstatus(ibp_capstatus_t *cs, int *readcount, int *writecount,ibp_off_t *current_size, ibp_off_t *max_size, ibp_attributes_t *attrib);
 IBP_API ibp_capset_t *ibp_capset_new();
 IBP_API char *ibp_rid2str(ibp_rid_t rid, char *buffer);
 IBP_API int ibp_rid_compare(ibp_rid_t rid1, ibp_rid_t rid2);
