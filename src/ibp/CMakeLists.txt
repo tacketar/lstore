@@ -34,7 +34,6 @@ set(LSTORE_INCLUDE_PUBLIC ${PROJECT_SOURCE_DIR})
 set(LSTORE_PROJECT_OBJS
     constructor.c
     config.c
-    error.c
     misc.c
     op.c
     op_cmd.c
