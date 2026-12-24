@@ -28,6 +28,8 @@
 #include <arpa/inet.h>
 #include <limits.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <string.h>
 #include <stdlib.h>
@@ -306,8 +308,23 @@ int sock_timeout_set(tbx_net_sock_t *sock, tbx_ns_timeout_t timeout)
 }
 
 //*********************************************************************
+// sock_nodelay - Turns off Nagle's algorithm.  Replies and commands are often sent in several writes and
+//     Nagle holds back the last one until the first is ACKed, which the other side delays by up to 40ms.
+//     A failure only costs speed so it's just logged.
+//*********************************************************************
+
+static void sock_nodelay(int fd)
+{
+    int one = 1;
+
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
+        log_printf(1, "WARNING: Unable to set TCP_NODELAY fd=%d errno=%d\n", fd, errno);
+    }
+}
+
+//*********************************************************************
 // sock_connect - Creates a connection to a remote host.  The socket is close-on-exec, so a program this one runs
-//     doesn't hold the connection open.
+//     doesn't hold the connection open, and has TCP_NODELAY set.
 //*********************************************************************
 
 int sock_connect(net_sock_t *nsock, const char *hostname, int port, tbx_ns_timeout_t timeout)
@@ -342,6 +359,7 @@ int sock_connect(net_sock_t *nsock, const char *hostname, int port, tbx_ns_timeo
     }
 
     if (connect(sock->fd, &sa, sizeof(sa)) == -1) goto fail;
+    sock_nodelay(sock->fd);
 
     flags = tbx_io_fcntl(sock->fd, F_GETFL, 0);
     if (flags < 0) goto fail;
@@ -385,7 +403,7 @@ int sock_connection_request(net_sock_t *nsock, int timeout)
 
 //*********************************************************************
 //  sock_accept - Accepts a socket request.  The new socket is close-on-exec, so a program this one runs doesn't hold
-//     the connection open.  Returns NULL if the accept fails.  If that's because there are no fds or memory free,
+//     the connection open, and has TCP_NODELAY set.  Returns NULL if the accept fails.  If that's because there are no fds or memory free,
 //     the connection is still waiting, and the monitor thread would report it again at once, so it waits
 //     SOCK_ACCEPT_BACKOFF first.
 //*********************************************************************
@@ -409,6 +427,7 @@ net_sock_t *sock_accept(net_sock_t *nsock)
         if ((err == EMFILE) || (err == ENFILE) || (err == ENOBUFS) || (err == ENOMEM)) apr_sleep(SOCK_ACCEPT_BACKOFF);
         return(NULL);
     }
+    sock_nodelay(sock->fd);
 
     //** The accepted socket blocks.  sock_timeout_set() sets SO_RCVTIMEO and SO_SNDTIMEO, so a read or write that
     //** can't go waits this long in readv() or writev(), before and after sock_io_wait() does the real waiting.
