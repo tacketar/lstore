@@ -28,7 +28,7 @@ typedef struct {
     int id;                     //** Command id
     int start;                  //** Command start time
     int end;                    //** Command start time
-    int nbytes;                 //** Amount of data transfered
+    int64_t nbytes;             //** Amount of data transfered
     int dir;                    //** Direction of traffic
     char address[IP_LEN];       //** IP address of command
 } Transfer_stat_t;

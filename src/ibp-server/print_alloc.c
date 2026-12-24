@@ -26,7 +26,11 @@
 #include "print_alloc.h"
 
 //****************************************************************************
-// print_manage_history - Prints the manage history to the buffer
+// print_manage_history - Prints the manage history to the buffer.  The
+//     reliability and expiration columns depend on the record:
+//       IBP_INCR/IBP_DECR    the read and write reference counts after the change
+//       IBP_MERGE_ALLOCATE   neither is kept, so both print as "-"
+//       IBP_ALIAS_*          the alias offset in place of the reliability
 //****************************************************************************
 
 void print_manage_history(char *buffer, int *used, int nbytes, Allocation_manage_ts_t *ts_list,
@@ -40,7 +44,7 @@ void print_manage_history(char *buffer, int *used, int nbytes, Allocation_manage
     char relbuf[256];
     const char *cmd, *subcmd, *rel;
     apr_time_t t, t2;
-    int slot, n;
+    int slot, n, no_rel_exp;
     Allocation_manage_ts_t *ts;
 
     for (slot = 0; slot < count; slot++) {
@@ -48,6 +52,7 @@ void print_manage_history(char *buffer, int *used, int nbytes, Allocation_manage
 
         t = ibp2apr_time(ts->ts.time);
         if (t != 0) {
+            no_rel_exp = 0;
             switch (ts->subcmd) {
             case IBP_PROBE:
                 subcmd = "IBP_PROBE   ";
@@ -88,6 +93,11 @@ void print_manage_history(char *buffer, int *used, int nbytes, Allocation_manage
                 cmd = "IBP_ALIAS_ALLOCATE";
                 subcmd = "            ";
                 break;
+            case IBP_MERGE_ALLOCATE:
+                cmd = "IBP_MERGE_ALLOCATE";
+                subcmd = "            ";
+                no_rel_exp = 1;
+                break;
             case IBP_RID_BULK_WARM:
                 cmd = "IBP_RID_BULK_WARM ";
                 break;
@@ -109,11 +119,24 @@ void print_manage_history(char *buffer, int *used, int nbytes, Allocation_manage
                 rel = relbuf;
             }
 
+            //** IBP_INCR/IBP_DECR records hold the reference counts in place of the reliability and expiration
+            if (((ts->cmd == IBP_MANAGE) || (ts->cmd == IBP_ALIAS_MANAGE)) && ((ts->subcmd == IBP_INCR) || (ts->subcmd == IBP_DECR))) {
+                snprintf(relbuf, sizeof(relbuf), "read refs=" LU " write refs=%u", ts->reliability, ts->expiration);
+                rel = relbuf;
+                no_rel_exp = 1;
+            } else if (no_rel_exp == 1) {
+                rel = "-";
+            }
+
             apr_ctime(print_time, t);
             t2 = ibp2apr_time(ts->expiration);
             apr_ctime(print_time2, t2);
             address2ipdecstr(hostip, ts->ts.host.ip, ts->ts.host.atype);
-            if ((ts->cmd == IBP_ALIAS_ALLOCATE) || (ts->cmd == IBP_ALIAS_MANAGE)) {
+            if (no_rel_exp == 1) {
+                tbx_append_printf(buffer, used, nbytes,
+                                  "   " TT " * %s  * %s * " LU " * %s * %s * %s * " LU " * - * -\n",
+                                  t, print_time, hostip, ts->id, cmd, subcmd, rel, ts->size);
+            } else if ((ts->cmd == IBP_ALIAS_ALLOCATE) || (ts->cmd == IBP_ALIAS_MANAGE)) {
                 tbx_append_printf(buffer, used, nbytes,
                                   "   " TT " * %s  * %s * " LU " * %s * %s * " LU " * " LU " * " TT
                                   " * %s\n", t, print_time, hostip, ts->id, cmd, subcmd,
@@ -181,14 +204,14 @@ void print_allocation(char *buffer, int *used, int nbytes, Allocation_t *a,
 
     address2ipdecstr(hostip, a->creation_cert.ca_host.ip, a->creation_cert.ca_host.atype);
     tbx_append_printf(buffer, used, nbytes,
-                      "Certifed by %s with CA id: " LU ":" LU ":" LU ":" LU " (", hostip,
+                      "Certified by %s with CA id: " LU ":" LU ":" LU ":" LU " (", hostip,
                       a->creation_cert.u.id[0], a->creation_cert.u.id[1], a->creation_cert.u.id[2],
                       a->creation_cert.u.id[3]);
     for (i = 0; i < 32 - 1; i++) {
         n = (unsigned char) (a->creation_cert.u.cid[i]);
         tbx_append_printf(buffer, used, nbytes, "%d.", n);
     };
-    n = (unsigned char) (a->creation_cert.u.cid[15]);
+    n = (unsigned char) (a->creation_cert.u.cid[31]);
     tbx_append_printf(buffer, used, nbytes, "%d)\n", n);
 
     t = ibp2apr_time(a->expiration);

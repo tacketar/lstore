@@ -14,7 +14,6 @@
    limitations under the License.
 */
 
-#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -27,6 +26,7 @@
 #include <tbx/apr_pool_wrapper.h>
 #include <tbx/string_token.h>
 #include <tbx/type_malloc.h>
+#include <tbx/fmttypes.h>
 
 typedef struct {
     Transfer_stat_t *table;     //** This is where we store everything
@@ -38,7 +38,7 @@ typedef struct {
     uint64_t read_bytes, write_bytes, copy_bytes;       //** total amount of data R/W
 } Stats_t;
 
-Stats_t stats;                  //** Global container
+static Stats_t stats;           //** Global container
 
 //****************************************************************
 //  init_stats - Inits the stats data structures
@@ -53,7 +53,9 @@ void init_stats(int n)
     tbx_apr_pool_create(&(stats.pool), NULL);
     apr_thread_mutex_create(&(stats.lock), APR_THREAD_MUTEX_DEFAULT, stats.pool);
 
-    stats.host = tbx_stk_strdup(global_config->server.iface[0].hostname);
+    //** The depot's name is its 1st interface, or this host's name when that's the 0.0.0.0 wildcard
+    stats.host = (strcmp(global_config->server.iface[0].hostname, "0.0.0.0") == 0) ? global_config->server.hostname : global_config->server.iface[0].hostname;
+    stats.host = tbx_stk_strdup(stats.host);
     stats.pos = 0;
     stats.size = n;
     stats.read_bytes = 0;
@@ -73,6 +75,7 @@ void init_stats(int n)
 void free_stats()
 {
     tbx_free(stats.table);
+    tbx_free(stats.host);
     apr_thread_mutex_destroy(stats.lock);
     tbx_apr_pool_destroy(stats.pool);
 }
@@ -121,7 +124,7 @@ void add_stat(Transfer_stat_t *s)
     entry = &(stats.table[stats.pos]);
     *entry = *s;
     entry->end = ibp_time_now();
-    log_printf(15, "add_stat: i=%d host=%s start=%d end=%d nbytes=%d dir=%d\n",
+    log_printf(15, "add_stat: i=%d host=%s start=%d end=%d nbytes=" I64T " dir=%d\n",
                stats.pos, entry->address, entry->start, entry->end, entry->nbytes, entry->dir);
     stats.pos = (stats.pos + 1) % stats.size;
     clear_stat(s);
@@ -129,100 +132,60 @@ void add_stat(Transfer_stat_t *s)
 }
 
 //****************************************************************
-// send_stats - Sends the stats to the selected ns
+// send_stats - Sends the depot's time and then the completed transfers newer than
+//    start_time, newest first, ending with a blank line.  The transfers are copied
+//    while the stats lock is held and sent after it's released, so a slow client
+//    doesn't hold up add_stat().  Returns 0 if the whole reply was sent by end_time
+//    and -1 otherwise.
 //****************************************************************
 
-int send_stats(tbx_ns_t *ns, ibp_time_t start_time, tbx_ns_timeout_t dt)
+int send_stats(tbx_ns_t *ns, ibp_time_t start_time, apr_time_t end_time)
 {
     int bufsize = 1024 * 1024;
-    int nmax = bufsize - 1024;
-    char buffer[bufsize];
-    char *sptr;
-    int i, j, n, nchar, nw, currtime;
-    Transfer_stat_t *s;
-    Transfer_stat_t ts;
+    int line_max, i, j, n, used, currtime, err;
+    char *buffer;
+    Transfer_stat_t *snap;
 
+    //** Copy the transfers to send, newest first, starting just before stats.pos
     apr_thread_mutex_lock(stats.lock);
-
-    //** Send all the ops currently in play
-    sptr = buffer;
-    nchar = 0;
-    currtime = ibp_time_now();
-    n = tbx_append_printf(sptr, &nchar, bufsize, "%d\n", currtime);
-
-    for (i = 0; i < global_config->server.max_threads; i++) {
-        ts = global_task[i].stat;
-        if (ts.start > 0) {
-            if (ts.dir == DIR_IN) {
-                tbx_append_printf(sptr, &nchar, bufsize,"%s %s %d %d %d %d 0\n", ts.address,
-                                  stats.host, ts.start, currtime, ts.nbytes, ts.id);
-            } else {
-                tbx_append_printf(sptr, &nchar, bufsize, "%s %s %d %d %d %d 0\n", stats.host,
-                             ts.address, ts.start, currtime, ts.nbytes, ts.id);
-            }
-        }
-    }
-
-    //** Now iterate through the history
-    i = stats.pos - 1;
-    j = 0;
-    s = stats.table;
-
-    log_printf(15, "send_stats: ns=%d start=%lu s[i].start=%d\n", tbx_ns_getid(ns), start_time,
-               s[i].start);
-    while ((s[i].start > start_time) && (j != stats.size)) {
-        if (ts.dir == DIR_IN) {
-            tbx_append_printf(sptr, &nchar, bufsize, "%s %s %d %d %d %d 1\n", s[i].address,
-                         stats.host, s[i].start, s[i].end, s[i].nbytes, s[i].id);
-        } else {
-            tbx_append_printf(sptr, &nchar, bufsize, "%s %s %d %d %d %d 1\n", stats.host,
-                         s[i].address, s[i].start, s[i].end, s[i].nbytes, s[i].id);
-        }
-
-        if (nchar > nmax) {
-//log_printf(15, "send_stats: internal ns=%d sending: %s\n", tbx_ns_getid(ns), buffer);
-            n = 0;
-            do {
-                nw = server_ns_write(ns, &(buffer[n]), nchar, dt);
-                if (nw > 0) {
-                    nchar -= nw;
-                    n = n + nw;
-                }
-            } while ((nw > 0) && (nchar > 0));
-
-            if (nw < 0) {       //** dead connection
-                apr_thread_mutex_unlock(stats.lock);
-                return (-1);
-            }
-
-            sptr = buffer;
-        }
-
-        i--;
-        if (i < 0)
-            i = stats.size;
-        j++;
-    }
-
-    tbx_append_printf(sptr, &nchar, bufsize, "\n");
-
-    log_printf(15, "send_stats: ns=%d nchar=%d strlen=" ST " sending: %s\n", tbx_ns_getid(ns),
-               nchar, strlen(buffer), buffer);
-
+    tbx_type_malloc(snap, Transfer_stat_t, stats.size);
     n = 0;
-    do {
-        nw = server_ns_write(ns, &(buffer[n]), nchar, dt);
-        if (nw > 0) {
-            nchar -= nw;
-            n = n + nw;
-        }
-    } while ((nw > 0) && (nchar > 0));
-
+    i = (stats.pos + stats.size - 1) % stats.size;
+    for (j = 0; (j < stats.size) && (stats.table[i].start > start_time); j++) {
+        snap[n++] = stats.table[i];
+        i = (i == 0) ? stats.size - 1 : i - 1;
+    }
+    currtime = ibp_time_now();
     apr_thread_mutex_unlock(stats.lock);
 
-    if (nw < 0) {
-        return (-1);
-    }                           //** dead connection
+    log_printf(15, "send_stats: ns=%d start=%lu n=%d\n", tbx_ns_getid(ns), start_time, n);
 
-    return (0);
+    //** Format and send them a buffer at a time.  A line is the 2 addresses and 6 numbers.
+    line_max = strlen(stats.host) + IP_LEN + 6 * 22 + 8;
+    tbx_type_malloc(buffer, char, bufsize);
+    used = snprintf(buffer, bufsize, "%d\n", currtime);
+    err = 0;
+    for (i = 0; (i < n) && (err == 0); i++) {
+        if (snap[i].dir == DIR_IN) {
+            used += snprintf(buffer + used, bufsize - used, "%s %s %d %d " I64T " %d 1\n", snap[i].address,
+                             stats.host, snap[i].start, snap[i].end, snap[i].nbytes, snap[i].id);
+        } else {
+            used += snprintf(buffer + used, bufsize - used, "%s %s %d %d " I64T " %d 1\n", stats.host,
+                             snap[i].address, snap[i].start, snap[i].end, snap[i].nbytes, snap[i].id);
+        }
+        if (used > bufsize - line_max) {
+            if (server_ns_write_block(ns, end_time, buffer, used) != NS_OK) err = -1;
+            used = 0;
+        }
+    }
+
+    if (err == 0) {
+        used += snprintf(buffer + used, bufsize - used, "\n");
+        if (server_ns_write_block(ns, end_time, buffer, used) != NS_OK) err = -1;
+    }
+    if (err != 0) log_printf(5, "send_stats: ns=%d Failed sending the stats\n", tbx_ns_getid(ns));
+
+    tbx_free(buffer);
+    tbx_free(snap);
+    return (err);
 }

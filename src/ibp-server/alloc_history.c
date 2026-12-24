@@ -287,7 +287,7 @@ void osd_update_write_history(Resource_t *r, osd_id_t id, int is_alias, Allocati
 //****************************************************************************
 
 void osd_update_manage_history(Resource_t *r, osd_id_t id, int is_alias, Allocation_address_t *add,
-                           int cmd, int subcmd, int reliability, uint32_t expiration,
+                           int cmd, int subcmd, uint64_t reliability, uint32_t expiration,
                            uint64_t size, osd_id_t pid)
 {
     Allocation_history_t h;
@@ -461,7 +461,7 @@ void lru_history_populate_core(Resource_t *r, osd_id_t id, lru_history_t *lh, tb
 {
     db_history_key_t *key, *kd;
     size_t nbytes;
-    int mode;
+    int mode, k;
     tbx_stack_t *stack = *rm_stack;  //** This is used for anything we need to delete
 
     memset(lh, 0, r->lru_history_bytes); //** Clear the structure
@@ -481,17 +481,19 @@ void lru_history_populate_core(Resource_t *r, osd_id_t id, lru_history_t *lh, tb
             goto next;
         }
 
-        //** See if we need to delete an older entry before overwriting it
+        //** The records come oldest first.  Once there are more than n_history the older record in the
+        //** slot being reused is deleted so only the newest n_history are kept
         mode = (unsigned char)key->type;
-        if (lh->slot[mode] > r->n_history) {
+        k = (lh->slot[mode] % r->n_history) + mode * r->n_history;
+        if (lh->slot[mode] >= r->n_history) {
             if (!stack) stack = tbx_stack_new();
             tbx_type_malloc(kd, db_history_key_t, 1);
-            memcpy(kd, key, sizeof(db_history_key_t));
+            db_fill_history_key(kd, id, mode, lh->ts[k]);
             tbx_stack_push(stack, kd);
         }
 
         //** Store it
-        lh->ts[(lh->slot[mode] % r->n_history) + mode * r->n_history] = key->date;
+        lh->ts[k] = key->date;
         lh->slot[mode]++;  //** and increment the counter
 next:
         rocksdb_iter_next(it);
@@ -631,6 +633,10 @@ void db_delete_history(Resource_t *r, osd_id_t id)
             log_printf(0, "Error getting history for res=%s id=" LU " err=%d\n", r->name, id, err);
             osd_close(r->dev, fd);
             fd = NULL;
+        } else {   //** The slots come from the allocation's header so make sure they're in range
+            h.read_slot = ((h.read_slot % ALLOC_HISTORY) + ALLOC_HISTORY) % ALLOC_HISTORY;
+            h.write_slot = ((h.write_slot % ALLOC_HISTORY) + ALLOC_HISTORY) % ALLOC_HISTORY;
+            h.manage_slot = ((h.manage_slot % ALLOC_HISTORY) + ALLOC_HISTORY) % ALLOC_HISTORY;
         }
     }
 
@@ -764,7 +770,7 @@ void db_update_write_history(Resource_t *r, osd_id_t id, int is_alias, Allocatio
 //****************************************************************************
 
 void db_update_manage_history(Resource_t *r, osd_id_t id, int is_alias, Allocation_address_t *add,
-                           int cmd, int subcmd, int reliability, uint32_t expiration,
+                           int cmd, int subcmd, uint64_t reliability, uint32_t expiration,
                            uint64_t size, osd_id_t pid)
 {
     db_history_key_t key;
@@ -832,7 +838,7 @@ void update_write_history(Resource_t *r, osd_id_t id, int is_alias, Allocation_a
 //****************************************************************************
 
 void update_manage_history(Resource_t *r, osd_id_t id, int is_alias, Allocation_address_t *add,
-                           int cmd, int subcmd, int reliability, uint32_t expiration,
+                           int cmd, int subcmd, uint64_t reliability, uint32_t expiration,
                            uint64_t size, osd_id_t pid)
 {
     if (r->enable_manage_history == 0) return;

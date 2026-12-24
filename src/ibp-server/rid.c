@@ -14,16 +14,13 @@
    limitations under the License.
 */
 
-#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <assert.h>
 #include "rid.h"
-#include <tbx/log.h>
 
 //*****************************************************************
 
-char *ibp_rid2str(rid_t rid, char *buffer)
+char *ibps_rid2str(rid_t rid, char *buffer)
 {
     strncpy(buffer, rid.name, RID_LEN);
 
@@ -31,24 +28,28 @@ char *ibp_rid2str(rid_t rid, char *buffer)
 }
 
 //*****************************************************************
+// ibps_str2rid - Stores rid_str as the RID's name.  Returns 0, or 1 if
+//    rid_str doesn't fit in RID_LEN-1 characters.  The name is then
+//    rid_str cut to RID_LEN-1 characters.
+//*****************************************************************
 
-int ibp_str2rid(char *rid_str, rid_t *rid)
+int ibps_str2rid(char *rid_str, rid_t *rid)
 {
     strncpy(rid->name, rid_str, RID_LEN-1);
     rid->name[RID_LEN-1] = 0;
-    return (0);
+    return ((strlen(rid_str) > RID_LEN-1) ? 1 : 0);
 }
 
 //*****************************************************************
 
-void ibp_empty_rid(rid_t *rid)
+void ibps_empty_rid(rid_t *rid)
 {
     sprintf(rid->name, "0");
 }
 
 //*****************************************************************
 
-int ibp_rid_is_empty(rid_t rid)
+int ibps_rid_is_empty(rid_t rid)
 {
     if (strcmp(rid.name, "0") == 0) {
         return (1);
@@ -59,7 +60,7 @@ int ibp_rid_is_empty(rid_t rid)
 
 //*****************************************************************
 
-int ibp_compare_rid(rid_t rid1, rid_t rid2)
+int ibps_compare_rid(rid_t rid1, rid_t rid2)
 {
     return (strncmp(rid1.name, rid2.name, RID_LEN));
 }

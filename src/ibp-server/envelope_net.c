@@ -16,33 +16,14 @@
 
 
 #include "envelope.h"
+#include "envelope_net.h"
 #include <tbx/network.h>
 #include <tbx/log.h>
 #include "ibp_server.h"
 
 //*********************************************************************
-// envelope_send - Sends an envelope
-//*********************************************************************
-
-int envelope_send(tbx_ns_t *ns, envelope_t *env)
-{
-    char buffer[ENVELOPE_SIZE];
-    int err;
-
-    envelope_encode(env, (unsigned char *) buffer);
-    apr_time_t to = apr_time_now() + apr_time_make(30, 0);
-    err = server_ns_write_block(ns, to, buffer, ENVELOPE_SIZE);
-    if (err != NS_OK) {
-        log_printf(0,
-                   "envelope_send: server_ns_write_block failed sending envelope header! err=%d ns=%d\n",
-                   err, tbx_ns_getid(ns));
-    }
-
-    return (err);
-}
-
-//*********************************************************************
-// envelope_recv - Receives an envelope over the wire
+// envelope_recv - Receives an envelope over the wire.  Returns NS_OK (0)
+//    with env filled in, or the read's error with env cleared.
 //*********************************************************************
 
 int envelope_recv(tbx_ns_t *ns, envelope_t *env)
@@ -56,28 +37,18 @@ int envelope_recv(tbx_ns_t *ns, envelope_t *env)
         log_printf(0,
                    "envelope_recv: server_ns_read_block failed reading envelope header! err=%d ns=%d\n",
                    err, tbx_ns_getid(ns));
+        envelope_clear(env);
+        return (err);
     }
 
     return (envelope_parse(env, (unsigned char *) buffer));
 }
 
 //*********************************************************************
-// envelope_simple_send - Sends a envelope with size 0 with only the cmd set
-//*********************************************************************
-
-int envelope_simple_send(tbx_ns_t *ns, uint32_t cmd)
-{
-    envelope_t env;
-    env_command_t ecmd;
-
-    set_env_command_uint32(&ecmd, cmd);
-    envelope_set(&env, ecmd, 0);
-
-    return (envelope_send(ns, &env));
-}
-
-//*********************************************************************
-// envelope_simple_recv - Receives an empty envelope and reports the cmd
+// envelope_simple_recv - Receives a reply envelope.  Returns 0 with the
+//    reply's command in cmd if its size is 0.  Otherwise returns the read's
+//    error or the reply's nonzero size, leaving cmd alone and the reply's
+//    body unread.
 //*********************************************************************
 
 int envelope_simple_recv(tbx_ns_t *ns, uint32_t *cmd)

@@ -19,12 +19,13 @@
 #define _LOCK_ALLOC_H
 
 #include "visibility.h"
+#include "osd_abstract.h"
 
 IBPS_API void lock_osd_id(osd_id_t id);
 IBPS_API void unlock_osd_id(osd_id_t id);
 IBPS_API void lock_osd_id_pair(osd_id_t id1, osd_id_t id2);
 IBPS_API void unlock_osd_id_pair(osd_id_t id1, osd_id_t id2);
-IBPS_API void lock_alloc_init();
+IBPS_API void lock_alloc_init(int n_locks);
 IBPS_API void lock_alloc_destroy();
 
 #endif

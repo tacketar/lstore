@@ -101,7 +101,6 @@ int disk_to_disk_copy_user(Resource_t *src_res, osd_id_t src_id, ibp_off_t src_o
                            Resource_t *dest_res, osd_id_t dest_id, ibp_off_t dest_offset,
                            ibp_off_t len, apr_time_t end_time)
 {
-    int i;
     osd_fd_t *sfd, *dfd;
     ibp_off_t nleft, soff, doff, nbytes, err;
 
@@ -130,13 +129,13 @@ int disk_to_disk_copy_user(Resource_t *src_res, osd_id_t src_id, ibp_off_t src_o
         log_printf(0,
                    "disk_to_disk_copy_user: Error with dest open_allocation(-res-, " LU ", " I64T
                    ", " I64T ", buffer) = " I64T "\n", dest_id, doff, len, err);
-        close_allocation(dest_res, dfd);
+        close_allocation(src_res, sfd);
         return (IBP_E_FILE_WRITE);
     }
 
-    for (i = 0; i < len; i = i + bufsize) {
+    while (nleft > 0) {
         nbytes = (nleft > bufsize) ? bufsize : nleft;
-        nleft = nleft - bufsize;
+        nleft = nleft - nbytes;
         err = read_allocation(src_res, sfd, soff, nbytes, buffer);
         if (err != 0) {
             log_printf(0,
@@ -170,7 +169,7 @@ int disk_to_disk_copy_user(Resource_t *src_res, osd_id_t src_id, ibp_off_t src_o
 //************************************************************************************
 //  read_from_disk_user - Reads data from the disk buffer and transfers it using
 //     "user space" bufers.  Return values are
-//    -1 -- Dead connection
+//    -1 -- Dead connection, or the disk read failed so the connection has to be closed
 //     0 -- Transfered as much as data as possible
 //     1 -- Completed provided task
 //************************************************************************************
@@ -225,14 +224,14 @@ int read_from_disk_user(ibp_task_t *task, Allocation_t *a, ibp_off_t *left, Reso
         do {
             cleft = (bleft > ileft) ? ileft : bleft;
             err = read_allocation(res, fd, ioff, cleft, &(buffer[bpos]));
-            if (err != 0) {
+            if (err != 0) {   //** Nothing read is sent.  Closing the connection is the only way to report it since the status went out before the data
                 char tmp[128];
                 log_printf(0,
                            "read_disk: Error with read_allocation(%s, " LU ", " I64T ", " I64T
-                           ", buffer) = " I64T "\n", ibp_rid2str(res->rid, tmp), a->id, ioff,
-                           cleft, err);
-                shortwrite = 100;
-                nwrite = err;
+                           ", buffer) = " I64T ".  Closing the connection ns=%d\n", ibps_rid2str(res->rid, tmp), a->id, ioff,
+                           cleft, err, tbx_ns_getid(task->ns));
+                close_allocation(res, fd);
+                return (-1);
             }
 
             bleft -= cleft;
@@ -403,7 +402,7 @@ int write_to_disk_user(ibp_task_t *task, Allocation_t *a, ibp_off_t *left, Resou
                     log_printf(0,
                                "write_to_disk_user: Error with write_allocation(%s, " LU ", " I64T
                                ", " I64T ", buffer) = " I64T "  tid=" LU "\n",
-                               ibp_rid2str(res->rid, tmp), a->id, ioff, cleft, err, task->tid);
+                               ibps_rid2str(res->rid, tmp), a->id, ioff, cleft, err, task->tid);
                     shortread = 100;
                     nread = err;
                 }
@@ -472,7 +471,7 @@ int write_to_disk_user(ibp_task_t *task, Allocation_t *a, ibp_off_t *left, Resou
 //************************************************************************************
 //  read_from_disk - Reads data from the disk buffer and transfers it.
 //    Return values are
-//    -1 -- Dead connection
+//    -1 -- Dead connection, or the disk read failed so the connection has to be closed
 //     0 -- Transfered as much as data as possible
 //     1 -- Completed provided task
 //************************************************************************************

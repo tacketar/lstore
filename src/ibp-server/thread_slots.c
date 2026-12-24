@@ -18,9 +18,9 @@
 //******************************************************************
 
 #include "ibp_server.h"
-#include "pigeon_hole.h"
+#include <tbx/pigeon_hole.h>
 
-tbx_ph_t *_ph;
+static tbx_ph_t *_ph;
 
 void release_thread_slot(int slot)
 {

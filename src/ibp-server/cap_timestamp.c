@@ -35,7 +35,7 @@ void set_alloc_timestamp(Allocation_timestamp_t *ts, Allocation_address_t *add)
 }
 
 //*************************************************************************
-// set_alloc_timestamp - Stores a timestamp
+// set_rw_ts - Stores a read or write timestamp in the next history slot
 //*************************************************************************
 
 void set_rw_ts(Allocation_rw_ts_t *tsarray, int *slot, Allocation_address_t *add,
@@ -58,11 +58,12 @@ void set_rw_ts(Allocation_rw_ts_t *tsarray, int *slot, Allocation_address_t *add
 }
 
 //*************************************************************************
-// set_manage_ts - Stores a timestamp
+// set_manage_ts - Stores a manage timestamp in the next history slot.  For IBP_ALIAS_ALLOCATE and
+//    IBP_ALIAS_MANAGE records reliability holds the alias offset and size the alias size
 //*************************************************************************
 
 void set_manage_ts(Allocation_manage_ts_t *tsarray, int *slot, Allocation_address_t *add,
-                   int cmd, int subcmd, int reliability, uint32_t expiration, uint64_t size,
+                   int cmd, int subcmd, uint64_t reliability, uint32_t expiration, uint64_t size,
                    osd_id_t pid)
 {
     Allocation_manage_ts_t *ts;

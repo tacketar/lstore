@@ -40,6 +40,28 @@
 //      and stores it i nt he cmd data structure
 //*****************************************************************
 
+//*****************************************************************
+// _bad_range - Returns 1 if the offset/length can't be used: the length must
+//     fit in an ibp_off_t and offset+length can't overflow.  An offset < 0
+//     (append) is checked by the caller.
+//*****************************************************************
+
+static int _bad_range(int64_t off, unsigned long long len)
+{
+    if (len > (unsigned long long)INT64_MAX) return(1);
+    if ((off > 0) && (off > INT64_MAX - (int64_t)len)) return(1);
+    return(0);
+}
+
+//*****************************************************************
+// _bad_total - Returns 1 if adding len to the iovec total would overflow
+//*****************************************************************
+
+static int _bad_total(int64_t total, unsigned long long len)
+{
+    return(((unsigned long long)INT64_MAX - total) < len);
+}
+
 int get_command_timeout(ibp_task_t *task, char **bstate)
 {
     apr_time_t t;
@@ -47,6 +69,8 @@ int get_command_timeout(ibp_task_t *task, char **bstate)
 
     t = 0;
     sscanf(tbx_stk_string_token(NULL, " ", bstate, &fin), TT, &t);
+    if (t < 0) t = 0;   //** Treated as missing below
+    if (t > 365*24*3600) t = 365*24*3600;  //** Keeps apr_time_make() from overflowing
     task->cmd_timeout = apr_time_now() + apr_time_make(t, 0);
     if (t == 0) {
         log_printf(1,
@@ -73,7 +97,7 @@ int parse_key(char **bstate, Cap_t *cap, rid_t *rid, char *crid, int ncrid)
     }
     //** Check the validity of the RID
     if (rid) {
-        if (ibp_str2rid(tmp, rid) != 0) {
+        if (ibps_str2rid(tmp, rid) != 0) {
             log_printf(5, "parse_key: Bad RID: %s\n", tmp);
             return (-1);
         }
@@ -82,7 +106,6 @@ int parse_key(char **bstate, Cap_t *cap, rid_t *rid, char *crid, int ncrid)
     //** Lastly Get the key
     cap->v[sizeof(Cap_t) - 1] = '\0';
     strncpy(cap->v, tbx_stk_string_token(NULL, " ", bstate, &finished), sizeof(Cap_t) - 1);
-    log_printf(10, "parse_key: cap=%s\n", cap->v);
     log_printf(10, "parse_key: RID=%s\n", tmp);
 
     return (0);
@@ -220,7 +243,7 @@ int read_allocate(ibp_task_t *task, char **bstate)
         if ((cmd->command != IBP_SPLIT_ALLOCATE) && (cmd->command != IBP_SPLIT_ALLOCATE_CHKSUM)) {
             char *tmp = tbx_stk_string_token(NULL, " ", bstate, &fin);
             log_printf(15, "read_allocate:  cmd(rid)=%s\n", tmp);
-            if (ibp_str2rid(tmp, rid) != 0) {
+            if (ibps_str2rid(tmp, rid) != 0) {
                 log_printf(10, "read_allocate: Bad RID: %s\n", tmp);
                 send_cmd_result(task, IBP_E_INVALID_RID);
                 tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Invalid RID: %s", cmd->name, tmp);
@@ -237,11 +260,11 @@ int read_allocate(ibp_task_t *task, char **bstate)
             }
         }
     } else {
-        ibp_empty_rid(rid);     //** Don't care which resource we use
+        ibps_empty_rid(rid);     //** Don't care which resource we use
     }
 
     char dummy[RID_LEN];
-    log_printf(15, "read_allocate:  rid=%s\n", ibp_rid2str(*rid, dummy));
+    log_printf(15, "read_allocate:  rid=%s\n", ibps_rid2str(*rid, dummy));
 
     //***Reliability: IBP_HARD | IBP_SOFT ***
     d = -1;
@@ -285,7 +308,7 @@ int read_allocate(ibp_task_t *task, char **bstate)
     d = 0;
     sscanf(tbx_stk_string_token(NULL, " ", bstate, &fin), "%d", &d);
     a->expiration = ibp_time_now() + d;
-    if (d == 0) {
+    if ((d == 0) || (d < -1)) {     //** -1 is infinite.  Anything else negative would already be expired
         log_printf(1, "read_allocate: Bad duration: %d\n", d);
         send_cmd_result(task, IBP_E_INVALID_PARAMETER);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad duration=%d", cmd->name, d);
@@ -300,10 +323,10 @@ int read_allocate(ibp_task_t *task, char **bstate)
     sscanf(tbx_stk_string_token(NULL, " ", bstate, &fin), I64T, &len);
     log_printf(1, "read_allocate: size : " I64T "\n", len);
     a->max_size = len;
-    if (len == 0) {
+    if (len <= 0) {   //** A negative size would wrap max_size and shrink the RID's used space
         log_printf(1, "read_allocate: Bad size : " I64T "\n", len);
         send_cmd_result(task, IBP_E_INVALID_PARAMETER);
-        tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad size=I64T", cmd->name, len);
+        tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad size=" I64T, cmd->name, len);
         tbx_monitor_obj_destroy(&(task->mo));
         return (-1);
     }
@@ -320,7 +343,7 @@ int read_allocate(ibp_task_t *task, char **bstate)
 
     get_command_timeout(task, bstate);
 
-    tbx_monitor_obj_create(&(task->mo), "[%s] RID=%s reliability=%d duration=%d size=" I64T, cmd->name, ibp_rid2str(*rid, dummy), a->reliability, d, a->max_size);
+    tbx_monitor_obj_create(&(task->mo), "[%s] RID=%s reliability=%d duration=%d size=" I64T, cmd->name, ibps_rid2str(*rid, dummy), a->reliability, d, a->max_size);
 
     debug_printf(1, "read_allocate: Successfully parsed allocate command\n");
     return (0);
@@ -363,7 +386,7 @@ int read_merge_allocate(ibp_task_t *task, char **bstate)
     }
 
     //** Now compare the rid's to make sure they are the same
-    if (ibp_compare_rid(op->rid, child_rid) != 0) {
+    if (ibps_compare_rid(op->rid, child_rid) != 0) {
         log_printf(10, "read_merge_allocate: Child/Master RID!\n");
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad child master RID", cmd->name);
@@ -404,11 +427,13 @@ int read_ping(ibp_task_t *task, char **bstate)
 //      %d       %d     %llu      %d            %31s       %d      %llu     %llu      %d
 //   version IBP_STATUS  IBP_ST_RES  TIMEOUT \n
 //      %d       %d         %d         %d
-//   version IBP_STATUS  IBP_ST_STATS  start_time   TIMEOUT \n
-//      %d       %d         %d            %d           %d
+//   version IBP_STATUS RID   IBP_ST_STATS  start_time   TIMEOUT \n
+//      %d       %d     %s        %d            %d           %d
 //   version IBP_STATUS  IBP_ST_VERSION TIMEOUT \n
 //      %d       %d           %d           %d
 //
+//   The layout is picked by the number of arguments: with fewer than 3 after IBP_STATUS the 1st is the
+//   sub command, otherwise it's the RID.  IBP_ST_STATS ignores the RID, and its start_time must not be 0.
 //*****************************************************************
 
 int read_status(ibp_task_t *task, char **bstate)
@@ -447,7 +472,7 @@ int read_status(ibp_task_t *task, char **bstate)
             sscanf(tmp, "%d", &(status->subcmd));
 //         log_printf(10, "read_status: ns=%d subcmd = %d\n", tbx_ns_getid(task->ns), status->subcmd);
         } else {
-            if (ibp_str2rid(tmp, &(status->rid)) != 0) {
+            if (ibps_str2rid(tmp, &(status->rid)) != 0) {
                 log_printf(1, "read_status: Bad RID: %s\n", tmp);
                 send_cmd_result(task, IBP_E_INVALID_RID);
                 tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, tmp);
@@ -455,12 +480,12 @@ int read_status(ibp_task_t *task, char **bstate)
                 return (-1);
             }
 
-            if (ibp_rid_is_empty(status->rid) == 1) {   //** Pick one at random
+            if (ibps_rid_is_empty(status->rid) == 1) {   //** Pick one at random
                 resource_pick(global_config->rl, &(status->rid));
                 log_printf(6, "read_status: Read rid=0 so picking one at random\n");
             }
 
-            ibp_rid2str(status->rid, status->crid);
+            ibps_rid2str(status->rid, status->crid);
 
             //*** Get the sub command ***
             sscanf(tbx_stk_string_token(NULL, " ", bstate, &finished), "%d", &(status->subcmd));
@@ -468,7 +493,7 @@ int read_status(ibp_task_t *task, char **bstate)
     } else {
         //** Pick a random resource to use
         resource_pick(global_config->rl, &(status->rid));
-        ibp_rid2str(status->rid, status->crid);
+        ibps_rid2str(status->rid, status->crid);
         log_printf(6, "read_status: IBP_v031 doesn't support RID.  Picked one at random rid=%s\n",
                    status->crid);
 
@@ -481,7 +506,7 @@ int read_status(ibp_task_t *task, char **bstate)
     //*** Process the subcommand ***
     switch (status->subcmd) {
     case IBP_ST_RES:
-        ibp_empty_rid(&(status->rid));
+        ibps_empty_rid(&(status->rid));
         status->password[PASSLEN - 1] = '\0';
         strncpy(status->password, global_config->server.password, sizeof(status->password) - 1);
         tbx_monitor_obj_create(&(task->mo), "[%s] IBP_ST_RES", cmd->name);
@@ -492,7 +517,7 @@ int read_status(ibp_task_t *task, char **bstate)
         get_command_timeout(task, bstate);      //** Get the timeout
         break;
     case IBP_ST_STATS:         //** Stats command not standard IBP
-        ibp_empty_rid(&(status->rid));
+        ibps_empty_rid(&(status->rid));
         status->password[PASSLEN - 1] = '\0';
         strncpy(status->password, global_config->server.password, sizeof(status->password) - 1);
         d = -1;
@@ -661,7 +686,7 @@ int read_manage(ibp_task_t *task, char **bstate)
                 return (global_config->soft_fail);
             }
 
-            log_printf(10, "read_manage: master cap=%s " LU "\n", manage->cap.cap.v, manage->cap.id);
+            log_printf(10, "read_manage: master id=" LU "\n", manage->master_cap.id);
         }
 
         get_command_timeout(task, bstate);
@@ -834,7 +859,7 @@ int read_alias_allocate(ibp_task_t *task, char **bstate)
         return (global_config->soft_fail);
     }
 
-    log_printf(10, "read_alias_allocate: cap=%s " LU "\n", cmd->cap.cap.v, cmd->cap.id);
+    log_printf(10, "read_alias_allocate: id=" LU "\n", cmd->cap.id);
     log_printf(10, "read_alias_allocate: RID=%s\n", cmd->crid);
 
     cmd->offset = cmd->len = cmd->expiration == 0;
@@ -863,6 +888,14 @@ int read_alias_allocate(ibp_task_t *task, char **bstate)
         tbx_monitor_obj_destroy(&(task->mo));
         return (-1);
     }
+    if ((cmd->offset < 0) || (cmd->len < 0) || (cmd->offset > INT64_MAX - cmd->len)) {
+        log_printf(5, "read_alias_allocate: Bad range offset=" I64T " len=" I64T "\n", cmd->offset, cmd->len);
+        send_cmd_result(task, IBP_E_INVALID_PARAMETER);
+        tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad range", task->cmd.name);
+        tbx_monitor_obj_destroy(&(task->mo));
+        return (-1);
+    }
+
     cmd->expiration = 0;
     if (lu != 0) cmd->expiration = lu + ibp_time_now();
 
@@ -1027,7 +1060,7 @@ int read_write(ibp_task_t *task, char **bstate)
         llu = 0;
         sscanf(tbx_stk_string_token(NULL, " ", bstate, &finished), "%llu", &llu);
         iovec->vec[i].len = llu;
-        if (llu < 1) {
+        if ((llu < 1) || _bad_range(iovec->vec[i].off, llu) || _bad_total(iovec->total_len, llu)) {
             log_printf(10, "read_write:  Invalid vec length[%d] (%llu)!\n", i, llu);
             send_cmd_result(task, IBP_E_INV_PAR_SIZE);
             tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Invalid IOVEC len[%d]=%llu", cmd->name, i, llu);
@@ -1236,7 +1269,7 @@ int read_read(ibp_task_t *task, char **bstate)
             llu = 0;
             sscanf(tbx_stk_string_token(NULL, " ", bstate, &finished), "%llu", &llu);
             iovec->vec[i].len = llu;
-            if (llu < 1) {
+            if ((llu < 1) || _bad_range(iovec->vec[i].off, llu) || _bad_total(iovec->total_len, llu)) {
                 log_printf(10, "read_read:  Invalid length[%d] (%llu)!\n", i, llu);
                 send_cmd_result(task, IBP_E_INV_PAR_SIZE);
                 tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Invalid IOVEC len[%d]=%llu", cmd->name, i, ll);
@@ -1256,12 +1289,18 @@ int read_read(ibp_task_t *task, char **bstate)
         ll = 0;
         sscanf(tbx_stk_string_token(NULL, " ", bstate, &finished), "%lld", &ll);
         r->iovec.vec[0].off = ll;
-        if (cmd->command == IBP_PULL) {
+        if ((cmd->command == IBP_PULL) || (cmd->command == IBP_PULL_CHKSUM)) {
             if (ll > -1) {      //** PULL allows the 1st cap to be append
                 r->write_mode = 0;
             } else {
                 r->iovec.vec[0].off = 0;
             }
+        } else if (ll < 0) {    //** Everything else reads from the local allocation
+            log_printf(10, "read_read:  Invalid offset (%lld)!\n", ll);
+            send_cmd_result(task, IBP_E_INV_PAR_SIZE);
+            tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Invalid offset=%lld", cmd->name, ll);
+            tbx_monitor_obj_destroy(&(task->mo));
+            return (-1);
         }
         //** Get the remote offset if needed
         if ((cmd->command == IBP_PUSH) || (cmd->command == IBP_PULL) ||
@@ -1282,7 +1321,9 @@ int read_read(ibp_task_t *task, char **bstate)
         llu = 0;
         sscanf(tbx_stk_string_token(NULL, " ", bstate, &finished), "%llu", &llu);
         r->iovec.vec[0].len = llu;
-        if (llu < 1) {
+        if ((llu < 1) || _bad_range(r->iovec.vec[0].off, llu) ||
+            (((cmd->command == IBP_PUSH) || (cmd->command == IBP_PULL) ||
+              (cmd->command == IBP_PUSH_CHKSUM) || (cmd->command == IBP_PULL_CHKSUM)) && _bad_range(r->remote_offset, llu))) {
             log_printf(10, "read_read:  Invalid length (%llu)!\n", llu);
             send_cmd_result(task, IBP_E_INV_PAR_SIZE);
             return (-1);
@@ -1361,7 +1402,7 @@ int read_rid_bulk_warm(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &finished), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1397,7 +1438,7 @@ int read_rid_bulk_warm(ibp_task_t *task, char **bstate)
     tbx_type_malloc_clear(caps, cap_id_t, arg->n_caps);
     for (i=0; i<arg->n_caps; i++) {
         d = parse_key2(bstate, &caps[i], &rid, crid, sizeof(crid));
-        if ((ibp_compare_rid(arg->rid, rid) != 0) || (d != 0)) {
+        if ((ibps_compare_rid(arg->rid, rid) != 0) || (d != 0)) {
             tbx_free(caps);
             log_printf(10, "Bad RID/master_cap!\n");
             send_cmd_result(task, IBP_E_INVALID_RID);
@@ -1437,7 +1478,7 @@ int read_internal_get_corrupt(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &finished), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "read_internal_get_corrupt: Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1479,7 +1520,7 @@ int read_internal_get_alloc(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &finished), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "read_internal_get_alloc: Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1498,16 +1539,19 @@ int read_internal_get_alloc(ibp_task_t *task, char **bstate)
 
     //** Determine if we print the block information
     str = tbx_stk_string_token(NULL, " ", bstate, &finished);
+    arg->print_blocks = 0;
     sscanf(str, "%d", &(arg->print_blocks));
 
     //** Get the offset **
     str = tbx_stk_string_token(NULL, " ", bstate, &finished);
+    i = -1;
     sscanf(str, "%d", &i);
     arg->offset = i;
     if (i != -1)
         sscanf(str, LU, &(arg->offset));
 
     //** and the length
+    arg->len = 0;
     sscanf(tbx_stk_string_token(NULL, " ", bstate, &finished), LU, &(arg->len));
 
     tbx_monitor_obj_create(&(task->mo), "[%s] RID=%s id=" LU " offset=" LU " len=" LU, cmd->name, arg->crid,arg->id, arg->offset, arg->len);
@@ -1557,7 +1601,7 @@ int read_internal_date_free(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &fin), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "read_internal_date_free: Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1606,7 +1650,7 @@ int read_internal_expire_list(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &fin), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "read_internal_expire_list: Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1680,7 +1724,7 @@ int read_internal_undelete(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &fin), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "read_internal_expire_list: Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1703,6 +1747,7 @@ int read_internal_undelete(ibp_task_t *task, char **bstate)
     arg->trash_id[sizeof(arg->trash_id) - 1] = '\0';
 
     //*** Get the duration ***
+    duration = 0;
     sscanf(tbx_stk_string_token(NULL, " ", bstate, &fin), LU, &duration);
     arg->duration = duration;
     if (duration == 0) {
@@ -1743,7 +1788,7 @@ int read_internal_rescan(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &fin), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "read_internal_expire_list: Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1779,7 +1824,7 @@ int read_internal_set_mode(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &fin), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "read_internal_set_mode: Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1787,7 +1832,7 @@ int read_internal_set_mode(ibp_task_t *task, char **bstate)
         return (-1);
     }
     //** Make sure it's not RID 0
-    if (ibp_rid_is_empty(arg->rid) == 1) {
+    if (ibps_rid_is_empty(arg->rid) == 1) {
         log_printf(1, "read_internal_set_mode: Can't use RID 0!\n");
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s. Can't use 0!", cmd->name, arg->crid);
@@ -1800,13 +1845,13 @@ int read_internal_set_mode(ibp_task_t *task, char **bstate)
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s. RID is unmounted!", cmd->name, arg->crid);
         tbx_monitor_obj_destroy(&(task->mo));
-        return (0);
+        return (-1);
     }
     //** Get the new_mode
     opt = -1;
     sscanf(tbx_stk_string_token(NULL, " ", bstate, &fin), "%d", &opt);
-    if ((opt < 0) && (opt > 2)) {
-        log_printf(1, "read_internal_set_mode: Invalid force_rebuild=%d\n", opt);
+    if ((opt < 0) || (opt > (RES_MODE_WRITE|RES_MODE_READ|RES_MODE_MANAGE))) {
+        log_printf(1, "read_internal_set_mode: Invalid mode=%d\n", opt);
         send_cmd_result(task, IBP_E_INVALID_PARAMETER);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad force_rebuild=%d RID=%s", cmd->name, opt, arg->crid);
         tbx_monitor_obj_destroy(&(task->mo));
@@ -1843,7 +1888,7 @@ int read_internal_mount(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &fin), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "read_internal_mount: Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1851,7 +1896,7 @@ int read_internal_mount(ibp_task_t *task, char **bstate)
         return (-1);
     }
     //** Make sure it's not RID 0
-    if (ibp_rid_is_empty(arg->rid) == 1) {
+    if (ibps_rid_is_empty(arg->rid) == 1) {
         log_printf(1, "read_internal_mount: Can't use RID 0!\n");
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s. Can't use 0!", cmd->name, arg->crid);
@@ -1863,7 +1908,7 @@ int read_internal_mount(ibp_task_t *task, char **bstate)
     //** Get the force_rebuild flag
     opt = -1;
     sscanf(tbx_stk_string_token(NULL, " ", bstate, &fin), "%d", &opt);
-    if ((opt < 0) && (opt > 2)) {
+    if ((opt < 0) || (opt > 2)) {
         log_printf(1, "read_internal_mount: Invalid force_rebuild=%d\n", opt);
         send_cmd_result(task, IBP_E_INVALID_PARAMETER);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad force_rebuild=%d RID=%s", cmd->name, opt, arg->crid);
@@ -1919,7 +1964,7 @@ int read_internal_umount(ibp_task_t *task, char **bstate)
     //** Get the RID
     arg->crid[sizeof(arg->crid) - 1] = '\0';
     strncpy(arg->crid, tbx_stk_string_token(NULL, " ", bstate, &fin), sizeof(arg->crid) - 1);
-    if (ibp_str2rid(arg->crid, &(arg->rid)) != 0) {
+    if (ibps_str2rid(arg->crid, &(arg->rid)) != 0) {
         log_printf(1, "Bad RID: %s\n", arg->crid);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s", cmd->name, arg->crid);
@@ -1927,7 +1972,7 @@ int read_internal_umount(ibp_task_t *task, char **bstate)
         return (-1);
     }
     //** Make sure it's not RID 0
-    if (ibp_rid_is_empty(arg->rid) == 1) {
+    if (ibps_rid_is_empty(arg->rid) == 1) {
         log_printf(1, "Can't use RID 0!\n");
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_create(&(task->mo), "[%s] PARSE_ERROR: Bad RID=%s. Can't use 0!", cmd->name, arg->crid);

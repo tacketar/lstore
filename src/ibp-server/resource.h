@@ -35,6 +35,7 @@
 #include <tbx/lru.h>
 
 #define _RESOURCE_VERSION 100000
+#define RES_SNAP_KEEP 10   //** Default number of DB snaps kept at startup
 #define RES_CHECK_ID 1   //** Special ID for checking resource health
 
 //**** Mode states
@@ -100,6 +101,7 @@ typedef struct {                //Resource structure
     int n_cache;                //Number of cache entries
     int rwm_mode;               //Read/Write/Manage mode
     int n_partitions;           //Number of data partitions in the underlying OSD
+    int snap_keep;              //** DB snaps kept at startup, newest first (0 keeps them all)
     ibp_time_t start_time;      //Time the resource ws added.  USed to keep expired allocations from bering removed at start.
     tbx_atomic_int_t counter;   //Activity counter
     apr_time_t cache_expire;    //Time before cache expires
@@ -119,6 +121,7 @@ typedef struct {                //Resource structure
     int db_merge_valid;         //db_merge is valid to use
     osd_t *dev;                 //Actual Device information
     int rl_index;               //** Index in global resource array
+    int rl_refs;                //** References held by lookups and iterators.  Protected by the resource list lock
     int n_lru;                  //** Max size of the ID LRU
     int n_history;              //** Number of history records to keep per type
     int lru_history_bytes;      //Number of bytes needed for a static lru_history_t structure
@@ -133,12 +136,10 @@ typedef struct {                //Resource structure
     apr_pool_t *pool;
 } Resource_t;
 
-typedef struct {
+typedef struct {   //** Walks the expire index which holds every allocation
     int reset;
     Allocation_t hard_a;
-    Allocation_t soft_a;
     DB_iterator_t *hard;
-    DB_iterator_t *soft;
     Resource_t *r;
 } walk_expire_iterator_t;
 
@@ -163,8 +164,7 @@ IBPS_API int get_allocation_state(Resource_t *r, osd_fd_t *fd);
 IBPS_API osd_fd_t *open_allocation(Resource_t *r, osd_id_t id, int mode);
 IBPS_API int close_allocation(Resource_t *r, osd_fd_t *fd);
 IBPS_API int remove_allocation_resource(Resource_t *r, int rmode, Allocation_t *alloc);
-IBPS_API void free_expired_allocations(Resource_t *r);
-IBPS_API uint64_t resource_allocable(Resource_t *r, int free_space);
+IBPS_API uint64_t resource_allocable(Resource_t *r);
 IBPS_API int create_allocation_resource(Resource_t *r, Allocation_t *a, ibp_off_t size, int type,
                                         int reliability, ibp_time_t length, int is_alias,
                                         int preallocate_space, int cs_type, ibp_off_t blocksize);
@@ -198,6 +198,7 @@ IBPS_API int calc_expired_space(Resource_t *r, time_t timestamp, ibp_off_t *nbyt
 IBPS_API walk_expire_iterator_t *walk_expire_iterator_begin(Resource_t *r);
 IBPS_API void walk_expire_iterator_end(walk_expire_iterator_t *wei);
 IBPS_API int set_walk_expire_iterator(walk_expire_iterator_t *wei, time_t t);
+IBPS_API int set_walk_expire_iterator_after(walk_expire_iterator_t *wei, ibp_time_t t, osd_id_t id);
 IBPS_API int get_next_walk_expire_iterator(walk_expire_iterator_t *wei, int direction,
                                            Allocation_t *a);
 IBPS_API void resource_rescan(Resource_t *r);
@@ -219,7 +220,7 @@ IBPS_API void update_write_history(Resource_t *r, osd_id_t id, int is_alias,
                                    osd_id_t pid);
 IBPS_API void update_manage_history(Resource_t *r, osd_id_t id, int is_alias,
                                     Allocation_address_t *add, int cmd, int subcmd,
-                                    int reliability, uint32_t expiration, uint64_t size,
+                                    uint64_t reliability, uint32_t expiration, uint64_t size,
                                     osd_id_t pid);
 IBPS_API const char *db_fill_history_key(db_history_key_t *key, osd_id_t id, int type, apr_time_t date);
 IBPS_API void db_delete_history(Resource_t *r, osd_id_t id);

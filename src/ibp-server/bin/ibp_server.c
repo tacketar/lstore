@@ -32,6 +32,7 @@
 #include <tbx/apr_pool_wrapper.h>
 #include <tbx/assert_result.h>
 #include <tbx/dns_cache.h>
+#include <tbx/fmttypes.h>
 #include <tbx/fork_helper.h>
 #include <tbx/random.h>
 #include <tbx/siginfo.h>
@@ -211,12 +212,14 @@ void *resource_health_check(apr_thread_t *th, void *data)
     tbx_stack_t *eject, *eject_pids;
     FILE *fd;
     char *rname, *rid_name, *data_dir, *data_device;
+    tbx_stack_t *failed;
     int i, j;
     pid_t pid, *pp;
     int err;
 
     eject = tbx_stack_new();
     eject_pids = tbx_stack_new();
+    failed = tbx_stack_new();
 
     memset(&task, 0, sizeof(task));
     cmd = &(task.cmd.cargs.mount);
@@ -237,24 +240,31 @@ void *resource_health_check(apr_thread_t *th, void *data)
                 if (err == 0) {
                     r->last_good_check = apr_time_now();        //** this should be done in resource.c But I'm the only one that ever touches the routine
                 } else if (apr_time_now() > (r->last_good_check + dt)) {
-                    strncpy(cmd->crid, global_config->rl->res[r->rl_index].crid, sizeof(cmd->crid)-1);
-                    cmd->crid[sizeof(cmd->crid)-1] = '\0';
-                    strncpy(cmd->msg, "Health check failed. Ejecting drive.", sizeof(cmd->msg)-1);
-                    cmd->msg[sizeof(cmd->msg)-1] = '\0';
-
-                    //** Push the failed drive on the ejected stack
+                    //** Push the failed drive on the ejected stack.  It's unmounted after the walk since the
+                    //** iterator holds a reference to it, and unmounting waits until there are none
                     j++;
+                    rid_name = global_config->rl->res[r->rl_index].crid;
                     tbx_stack_push(eject, tbx_stk_strdup(r->data_pdev));
                     tbx_stack_push(eject, tbx_stk_strdup(r->device));
-                    tbx_stack_push(eject, tbx_stk_strdup(cmd->crid));
-
-                    apr_thread_mutex_unlock(shutdown_lock);
-                    cmd->delay = 10;
-                    handle_internal_umount(&task);
-                    apr_thread_mutex_lock(shutdown_lock);
+                    tbx_stack_push(eject, tbx_stk_strdup(rid_name));
+                    tbx_stack_push(failed, tbx_stk_strdup(rid_name));
                 }
             }
             resource_list_iterator_destroy(global_config->rl, &it);
+
+            //** Now unmount the failed RIDs
+            while ((rid_name = tbx_stack_pop(failed)) != NULL) {
+                strncpy(cmd->crid, rid_name, sizeof(cmd->crid)-1);
+                cmd->crid[sizeof(cmd->crid)-1] = '\0';
+                strncpy(cmd->msg, "Health check failed. Ejecting drive.", sizeof(cmd->msg)-1);
+                cmd->msg[sizeof(cmd->msg)-1] = '\0';
+                cmd->delay = 10;
+                tbx_free(rid_name);
+
+                apr_thread_mutex_unlock(shutdown_lock);
+                handle_internal_umount(&task);
+                apr_thread_mutex_lock(shutdown_lock);
+            }
 
             log_printf(5, "Finished RID check tbx_stack_count(eject)=%d\n", tbx_stack_count(eject));
 
@@ -322,6 +332,7 @@ bail:
     reap_eject_scripts(eject_pids);  //** Any still running are reaped by init once we exit
     tbx_stack_free(eject_pids, 1);
     tbx_stack_free(eject, 1);
+    tbx_stack_free(failed, 1);
 
     //apr_thread_exit(th, 0);   //** Calling this causes ASAN to throw an error
     return (NULL);
@@ -362,7 +373,7 @@ void log_preamble(Config_t *cfg)
 int parse_config_prefork(tbx_inip_file_t *keyfile, Config_t *cfg, int force_rebuild)
 {
     Server_t *server;
-    int i, j, k, n, error;
+    int n, error;
     char *str;
 
     server = &(cfg->server);
@@ -385,6 +396,12 @@ int parse_config_prefork(tbx_inip_file_t *keyfile, Config_t *cfg, int force_rebu
     //** Determine the max number of threads
     server->max_threads = 64;
     server->max_threads = tbx_inip_get_integer(keyfile, "server", "threads", server->max_threads);
+    if (server->max_threads < 1) {
+        fprintf(stderr, "parse_config: [server] threads=%d.  It must be at least 1.\n", server->max_threads);
+        log_printf(0, "parse_config: [server] threads=%d.  It must be at least 1.\n", server->max_threads);
+        tbx_log_flush();
+        abort();
+    }
 
     //** See if we adjust the man server_loop priority
     server->server_loop_priority = tbx_inip_get_integer(keyfile, "server", "server_loop_priority", 0);
@@ -398,25 +415,26 @@ int parse_config_prefork(tbx_inip_file_t *keyfile, Config_t *cfg, int force_rebu
         igrp = tbx_inip_group_next(igrp);
     }
 
-    //** Make sure we have enough fd's
-    i = sysconf(_SC_OPEN_MAX);
-    j = 3 * server->max_threads + 2 * n + 64;
-    if (i < j) {
-        k = (i - 2 * n - 64) / 3;
+    //** Make sure we have enough fd's.  It's done in 64 bits so a huge thread count can't wrap the sum
+    int64_t fd_max, fd_need, fd_threads;
+    fd_max = sysconf(_SC_OPEN_MAX);
+    fd_need = 3 * (int64_t)server->max_threads + 2 * (int64_t)n + 64;
+    if (fd_max < fd_need) {
+        fd_threads = (fd_max - 2 * (int64_t)n - 64) / 3;
         log_printf(0,
-                   "ibp_server: ERROR Too many threads!  Current threads=%d, n_resources=%d, and max fd=%d.\n",
-                   server->max_threads, n, i);
+                   "ibp_server: ERROR Too many threads!  Current threads=%d, n_resources=%d, and max fd=" I64T ".\n",
+                   server->max_threads, n, fd_max);
         log_printf(0,
-                   "ibp_server: Either make threads < %d or increase the max fd > %d (ulimit -n %d)\n",
-                   k, j, j);
+                   "ibp_server: Either make threads < " I64T " or increase the max fd > " I64T " (ulimit -n " I64T ")\n",
+                   fd_threads, fd_need, fd_need);
         tbx_log_flush();
 
         fprintf(stderr,
-                   "ibp_server: ERROR Too many threads!  Current threads=%d, n_resources=%d, and max fd=%d.\n",
-                   server->max_threads, n, i);
+                   "ibp_server: ERROR Too many threads!  Current threads=%d, n_resources=%d, and max fd=" I64T ".\n",
+                   server->max_threads, n, fd_max);
         fprintf(stderr,
-                   "ibp_server: Either make threads < %d or increase the max fd > %d (ulimit -n %d)\n",
-                   k, j, j);
+                   "ibp_server: Either make threads < " I64T " or increase the max fd > " I64T " (ulimit -n " I64T ")\n",
+                   fd_threads, fd_need, fd_need);
         fflush(stderr);
         error = 1;
     }
@@ -433,7 +451,7 @@ int parse_config_postfork(tbx_inip_file_t *keyfile, Config_t *cfg, int force_reb
 {
     Server_t *server;
     char *str, *bstate, *start_snap_prefix;
-    int val, k, i, timeout_ms;
+    int val, k, i, n, timeout_ms;
     char iface_default[1024];
     apr_time_t t;
     pMount_t *pm, *pmarray;
@@ -443,6 +461,7 @@ int parse_config_postfork(tbx_inip_file_t *keyfile, Config_t *cfg, int force_reb
     server->max_pending = 16;
     server->min_idle = apr_time_make(60, 0);
     server->stats_size = 5000;
+    server->alloc_locks = 1024;
     timeout_ms = 1 * 1000;      //** Wait 1 sec
 //  tbx_ns_timeout_set(&(server->timeout), 1, 0);  //**Wait 1sec
     server->timeout_secs = timeout_ms / 1000;
@@ -478,31 +497,40 @@ int parse_config_postfork(tbx_inip_file_t *keyfile, Config_t *cfg, int force_reb
 
     //** Make the default interface
     gethostname(iface_default, sizeof(iface_default));
+    iface_default[sizeof(iface_default)-1] = '\0';
+    server->hostname = tbx_stk_strdup(iface_default);
     i = strlen(iface_default);
     tbx_append_printf(iface_default, &i, sizeof(iface_default), ":%d", server->port);
 
     char *iface_str = tbx_inip_get_string(keyfile, "server", "interfaces", iface_default);
 
-    //** Determine the number of interfaces
-    char *list[100];
-    i = 0;
-    list[i] = tbx_stk_string_token(iface_str, ";", &bstate, &k);
-    while (strcmp(list[i], "") != 0) {
-        i++;
-        list[i] = tbx_stk_string_token(NULL, ";", &bstate, &k);
+    //** Size the table from the number of ";" separators.  Each entry is host[:port]
+    n = 1;
+    for (i = 0; iface_str[i] != '\0'; i++) {
+        if (iface_str[i] == ';') n++;
     }
+    tbx_type_malloc_clear(server->iface, interface_t, n);
 
-    server->n_iface = i;
-
-    //** Now parse and store them
-    tbx_type_malloc(server->iface, interface_t, server->n_iface);
+    //** Now parse and store them.  Each hostname is its own copy
     interface_t *iface;
-    for (i = 0; i < server->n_iface; i++) {
-        iface = &(server->iface[i]);
-        iface->hostname = tbx_stk_string_token(list[i], ":", &bstate, &k);
-        if (sscanf(tbx_stk_string_token(NULL, " ", &bstate, &k), "%d", &(iface->port)) != 1) {
+    char *entry, *estate, *host;
+    server->n_iface = 0;
+    for (entry = strtok_r(iface_str, ";", &bstate); entry != NULL; entry = strtok_r(NULL, ";", &bstate)) {
+        host = tbx_stk_string_token(entry, ":", &estate, &k);
+        if (host[0] == '\0') continue;
+        iface = &(server->iface[server->n_iface]);
+        iface->hostname = tbx_stk_strdup(host);
+        if (sscanf(tbx_stk_string_token(NULL, " ", &estate, &k), "%d", &(iface->port)) != 1) {
             iface->port = server->port;
         }
+        server->n_iface++;
+    }
+    tbx_free(iface_str);
+
+    if (server->n_iface == 0) {
+        fprintf(stderr, "parse_config: No interfaces in [server] interfaces\n");
+        log_printf(0, "parse_config: No interfaces in [server] interfaces\n");
+        abort();
     }
 
     server->max_pending =
@@ -521,6 +549,19 @@ int parse_config_postfork(tbx_inip_file_t *keyfile, Config_t *cfg, int force_reb
     tbx_ns_timeout_set(&(server->timeout), sec, us);    //**Convert it from ms->us
 
     server->stats_size = tbx_inip_get_integer(keyfile, "server", "stats_size", server->stats_size);
+    if (server->stats_size < 1) {
+        fprintf(stderr, "parse_config: [server] stats_size=%d.  It must be at least 1.\n", server->stats_size);
+        log_printf(0, "parse_config: [server] stats_size=%d.  It must be at least 1.\n", server->stats_size);
+        tbx_log_flush();
+        abort();
+    }
+    server->alloc_locks = tbx_inip_get_integer(keyfile, "server", "alloc_locks", server->alloc_locks);
+    if (server->alloc_locks < 1) {
+        fprintf(stderr, "parse_config: [server] alloc_locks=%d.  It must be at least 1.\n", server->alloc_locks);
+        log_printf(0, "parse_config: [server] alloc_locks=%d.  It must be at least 1.\n", server->alloc_locks);
+        tbx_log_flush();
+        abort();
+    }
     server->password = tbx_inip_get_string(keyfile, "server", "password", server->password);
     server->max_warm =
         tbx_inip_get_integer(keyfile, "server", "max_warm", server->max_warm);
@@ -542,7 +583,7 @@ int parse_config_postfork(tbx_inip_file_t *keyfile, Config_t *cfg, int force_reb
 
     server->alog_name = tbx_inip_get_string(keyfile, "server", "activity_file", server->alog_name);
     server->alog_max_size =
-        tbx_inip_get_integer(keyfile, "server", "activity_maxsize",
+        (int64_t)tbx_inip_get_integer(keyfile, "server", "activity_maxsize",
                              server->alog_max_size) * 1024 * 1024;
     server->alog_max_history =
         tbx_inip_get_integer(keyfile, "server", "activity_max_history", server->alog_max_history);
@@ -657,6 +698,7 @@ void cleanup_config(Config_t *cfg)
         tbx_free(server->iface[i].hostname);
     }
     tbx_free(server->iface);
+    tbx_free(server->hostname);
 }
 
 //*****************************************************************************
@@ -695,18 +737,24 @@ int ibp_shutdown(Config_t *cfg)
     int err;
     Resource_t *r;
     resource_list_iterator_t it;
+    char crid[RID_LEN];
 
-    //** Close all the resources **
-    it = resource_list_iterator(cfg->rl);
-    while ((r = resource_list_iterator_next(cfg->rl, &it)) != NULL) {
+    //** Close all the resources one at a time.  Each is taken off the list, and the iterator's
+    //** reference dropped, before it's freed.  The workers are already gone so nothing else holds one.
+    for (;;) {
+        it = resource_list_iterator(cfg->rl);
+        r = resource_list_iterator_next(cfg->rl, &it);
+        resource_list_iterator_destroy(cfg->rl, &it);
+        if (r == NULL) break;
+
+        ibps_rid2str(r->rid, crid);
+        resource_list_delete(cfg->rl, r);
         if ((err = umount_resource(r)) != 0) {
-            char tmp[RID_LEN];
-            log_printf(0, "ibp_server: Error closing Resource %s!  Err=%d\n",
-                       ibp_rid2str(r->rid, tmp), err);
+            log_printf(0, "ibp_server: Error closing Resource %s!  Err=%d\n", crid, err);
         }
         tbx_free(r);
+        resource_list_detach_done(cfg->rl, crid);
     }
-    resource_list_iterator_destroy(cfg->rl, &it);
 
     tbx_monitor_destroy();
 
@@ -828,7 +876,7 @@ void snap_all_rids(char *prefix, int add_time, FILE *fd)
 
 void snap_all_rids_handler(void *arg, FILE *fd)
 {
-    snap_all_rids("snap", 0, fd);
+    snap_all_rids("snap", 1, fd);   //** Timestamped like the startup snaps so each one is new and can be merged and pruned
 }
 
 
@@ -864,7 +912,7 @@ int main(int argc, const char **argv)
 {
     Config_t config;
     char *config_file, *merge_snap;
-    int i, err;
+    int i, err, loop_err;
     apr_thread_t *rid_check_thread;
     apr_status_t dummy;
 
@@ -954,10 +1002,13 @@ int main(int argc, const char **argv)
 
     init_thread_slots(2 * config.server.max_threads);   //** Make pigeon holes
     tbx_dnsc_startup_sized(1000);
-    init_subnet_list(config.server.iface[0].hostname);
+    for (i = 0; i < config.server.n_iface; i++) {    //** Each interface's address is the depot's own for the "local" ACLs
+        init_subnet_list(config.server.iface[i].hostname);
+    }
 
     //*** Install the commands: loads Vectable info and parses config options only ****
     install_commands(keyfile);
+    check_command_acl_keys(keyfile);
     tbx_inip_destroy(keyfile);  //Free the keyfile context
 
     log_preamble(&config);
@@ -969,7 +1020,7 @@ int main(int argc, const char **argv)
     configure_signals();        //** Setup the signal handlers
 
     init_stats(config.server.stats_size);
-    lock_alloc_init();
+    lock_alloc_init(config.server.alloc_locks);
 
     //*** Initialize all command data structures.  This is mainly 3rd party commands ***
     initialize_commands();
@@ -1000,7 +1051,7 @@ int main(int argc, const char **argv)
         }
     }
 
-    server_loop(&config);       //***** Main processing loop ******
+    loop_err = server_loop(&config);       //***** Main processing loop ******
 
     //** Done with shutdown requests.  This waits for signal_shutdown() if it's running
     tbx_siginfo_signal_remove(SIGQUIT, signal_shutdown, NULL);
@@ -1015,16 +1066,18 @@ int main(int argc, const char **argv)
     //*** Destroy all the 3rd party structures ***
     destroy_commands();
 
-    lock_alloc_destroy();
-
     destroy_thread_slots();
 
     ibp_shutdown(&config);
+
+    //** Only after ibp_shutdown(): unmounting the RIDs joins their cleanup threads, which take allocation locks
+    lock_alloc_destroy();
 
     free_resource_list(config.rl);
 
     free_stats();
     cleanup_config(&config);
+    destroy_subnet_local();
     log_printf(0, "main: Completed shutdown. Exiting\n");  tbx_log_flush();
 
     tbx_apr_pool_destroy(global_pool);
@@ -1034,5 +1087,5 @@ int main(int argc, const char **argv)
     tbx_siginfo_shutdown();
     apr_terminate();
 
-    return (0);
+    return ((loop_err == 0) ? 0 : 1);   //** A depot that couldn't listen on its interfaces didn't run
 }

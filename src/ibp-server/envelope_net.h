@@ -14,10 +14,13 @@
    limitations under the License.
 */
 
+#ifndef __ENVELOPE_NET_H_
+#define __ENVELOPE_NET_H_
+
 #include "envelope.h"
 #include <tbx/network.h>
 
-int envelope_send(tbx_ns_t *ns, envelope_t *env);
 int envelope_recv(tbx_ns_t *ns, envelope_t *env);
-int envelope_simple_send(tbx_ns_t *ns, uint32_t cmd);
 int envelope_simple_recv(tbx_ns_t *ns, uint32_t *cmd);
+
+#endif

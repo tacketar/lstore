@@ -30,6 +30,7 @@
 #include <assert.h>
 #include <apr_time.h>
 #include "resource.h"
+#include "lock_alloc.h"
 #include <tbx/log.h>
 #include "debug.h"
 #include <tbx/fmttypes.h>
@@ -70,6 +71,10 @@ typedef struct {                //** Internal resource iterator
     Allocation_t a;
 } res_iterator_t;
 
+
+#define MS_TYPE      0   //** make_space() need slots
+#define MS_AGGREGATE 1
+#define MS_MINFREE   2
 
 void *resource_cleanup_thread(apr_thread_t *th, void *data);
 int _remove_allocation_for_make_free(Resource_t *r, int rmode, Allocation_t *alloc,
@@ -156,6 +161,7 @@ char *fname2dev(char *fname)
 
     apath = realpath(fname, rpath);
     dev = NULL;
+    if (apath == NULL) return (NULL);  //** Missing device.  mount_resource reports it
 
     fd = setmntent("/etc/mtab", "r");
     assert_result_not_null(fd);
@@ -238,11 +244,11 @@ int mkfs_resource(rid_t rid, char *dev_type, char *device_name, char *db_locatio
         abort();
     }
     //*** Fill in defaults for everything ***
-    snprintf(kgroup, sizeof(kgroup), "resource %s", ibp_rid2str(rid, rname));
+    snprintf(kgroup, sizeof(kgroup), "resource %s", ibps_rid2str(rid, rname));
     res.keygroup = kgroup;
 //    res.keygroup = tbx_stk_strdup(kgroup);
 //WORKS
-    res.name = ibp_rid2str(rid, name);
+    res.name = ibps_rid2str(rid, name);
 //return(0);
 //BROKEN
     memcpy(&(res.rid), &rid, sizeof(rid_t));
@@ -269,6 +275,7 @@ int mkfs_resource(rid_t rid, char *dev_type, char *device_name, char *db_locatio
     res.restart_grace_period = 2 * 24 * 3600;
     res.n_partitions = n_partitions;
     res.n_history = 32;
+    res.snap_keep = RES_SNAP_KEEP;
     res.n_lru = 100000;
     res.lru_history_bytes = sizeof(lru_history_t) + 3*res.n_history*sizeof(apr_time_t);
     res.rescan_interval = 24 * 3600;
@@ -285,7 +292,7 @@ int mkfs_resource(rid_t rid, char *dev_type, char *device_name, char *db_locatio
     closedir(dir);
 
     //**Create the DB
-    snprintf(fname, sizeof(fname), "db %s", ibp_rid2str(rid, rname));
+    snprintf(fname, sizeof(fname), "db %s", ibps_rid2str(rid, rname));
     assert_result(mkfs_db(&(res.db), dname, fname, NULL, res.n_partitions), 0);
 
     //**Create the device
@@ -479,7 +486,10 @@ void rebuild_populate_partition_lut_with_history(Resource_t *r, int partition, a
            break;
         }
 
-        if (id == RES_CHECK_ID) continue;   //** Skip the check allocation
+        if (id == RES_CHECK_ID) {   //** Skip the check allocation
+            rocksdb_iter_next(it);
+            continue;
+        }
 
         lru_history_populate_core(r, id, lh, &stack, it);  //** This uses the iterator and hence overwrites the iterator key
 
@@ -710,7 +720,11 @@ int parse_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group)
         printf("parse_resource: (%s) Missing resource ID\n", group);
         abort();
     }
-    ibp_str2rid(res->name, &(res->rid));
+    if (ibps_str2rid(res->name, &(res->rid)) != 0) {
+        fprintf(stderr, "parse_resource: (%s) Resource ID is longer than %d characters: %s\n", group, RID_LEN-1, res->name);
+        log_printf(0, "parse_resource: (%s) Resource ID is longer than %d characters: %s\n", group, RID_LEN-1, res->name);
+        abort();
+    }
 
     res->preallocate = tbx_inip_get_integer(keyfile, group, "preallocate", 0);
     res->update_alloc = tbx_inip_get_integer(keyfile, group, "update_alloc", 1);
@@ -735,7 +749,20 @@ int parse_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group)
         tbx_inip_get_integer(keyfile, group, "restart_grace_period", 2 * 24 * 3600);
 
     res->n_partitions = tbx_inip_get_integer(keyfile, group, "n_partitions", 256);
+    if (res->n_partitions < 1) {
+        fprintf(stderr, "parse_resource: (%s) n_partitions=%d must be at least 1\n", group, res->n_partitions);
+        abort();
+    }
     res->n_history = tbx_inip_get_integer(keyfile, group, "n_history", 16);
+    if (res->n_history < 1) {
+        fprintf(stderr, "parse_resource: (%s) n_history=%d must be at least 1\n", group, res->n_history);
+        abort();
+    }
+    res->snap_keep = tbx_inip_get_integer(keyfile, group, "snap_keep", RES_SNAP_KEEP);
+    if (res->snap_keep < 0) {
+        fprintf(stderr, "parse_resource: (%s) snap_keep=%d can't be negative.  Use 0 to keep every snap\n", group, res->snap_keep);
+        abort();
+    }
     res->lru_history_bytes = sizeof(lru_history_t) + 3*res->n_history*sizeof(apr_time_t);
 
     res->max_duration = tbx_inip_get_integer(keyfile, group, "max_duration", 0);
@@ -745,6 +772,10 @@ int parse_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group)
     }
 
     res->device_type = tbx_inip_get_string(keyfile, group, "resource_type", NULL);
+    if (res->device_type == NULL) {
+        fprintf(stderr, "parse_resource: (%s) Missing resource_type\n", group);
+        abort();
+    }
     if (strcmp(res->device_type, DEVICE_DIR) != 0) {
         res->res_type = RES_TYPE_DIR;
         printf("parse_resource: (%s) Invalid device type: %s\n", group, res->device_type);
@@ -795,9 +826,11 @@ int parse_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group)
 
     res->enable_chksum = tbx_inip_get_integer(keyfile, group, "enable_chksum", 0);
     res->chksum_blocksize = tbx_inip_get_integer(keyfile, group, "chksum_blocksize_kb", 64);
-    if (res->chksum_blocksize > 32768) {
-        log_printf(0, "parse_resource(%s): chksumblocksize_kb > 32768.  Got " I64T "\n", group,
+    if ((res->chksum_blocksize > 32768) || (res->chksum_blocksize <= 0)) {
+        log_printf(0, "parse_resource(%s): chksum_blocksize_kb must be 1..32768.  Got " I64T "\n", group,
                    res->chksum_blocksize);
+        fprintf(stderr, "parse_resource: (%s) chksum_blocksize_kb must be 1..32768.  Got " I64T "\n", group,
+               res->chksum_blocksize);
         abort();
     }
     res->chksum_blocksize *= 1024;      //** Convert it to bytes
@@ -849,7 +882,34 @@ int parse_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group)
 }
 
 //***************************************************************************
-// mount_resource - Mounts a resource for use
+// _mount_unwind - Undoes a partial mount_resource().  dev_mounted and
+//    db_mounted say how far it got.
+//***************************************************************************
+
+static void _mount_unwind(Resource_t *res, int dev_mounted, int db_mounted)
+{
+    if (db_mounted) umount_db(&(res->db));
+    if ((dev_mounted) && (res->dev)) osd_umount(res->dev);
+    if (res->pool) {
+        apr_thread_mutex_destroy(res->cleanup_lock);
+        apr_thread_mutex_destroy(res->mutex);
+        apr_thread_cond_destroy(res->cleanup_cond);
+        tbx_apr_pool_destroy(res->pool);
+    }
+    if (res->id_lru) tbx_lru_destroy(res->id_lru);
+    if (res->history_lru) tbx_lru_destroy(res->history_lru);
+    if (res->name) tbx_free(res->name);
+    if (res->keygroup) tbx_free(res->keygroup);
+    if (res->device) tbx_free(res->device);
+    if (res->data_pdev) tbx_free(res->data_pdev);
+    if (res->device_type) tbx_free(res->device_type);
+    memset(res, 0, sizeof(Resource_t));
+}
+
+//***************************************************************************
+// mount_resource - Mounts a resource for use.  Returns 0 on success.  On a
+//    failure everything is undone and an error is returned.  The depot
+//    exits if that happens at startup but a failed attach only fails the RID.
 //***************************************************************************
 
 int mount_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group,
@@ -869,6 +929,12 @@ int mount_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group,
 
     wipe_expired = (res->preexpire_grace_period == 0) ? 1 : 0;  //** Only wipe the expired allocs on rebuild if no grace period
 
+    if (access(res->device, R_OK|W_OK|X_OK) != 0) {
+        fprintf(stderr, "mount_resource: (%s) Can't use the device directory %s errno=%d\n", group, res->device, errno);
+        log_printf(0, "mount_resource: (%s) Can't use the device directory %s errno=%d\n", group, res->device, errno);
+        _mount_unwind(res, 0, 0);
+        return(1);
+    }
     res->data_pdev = fname2dev(res->device);
     res->pending = 0;
 
@@ -879,13 +945,23 @@ int mount_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group,
 
     //*** Now mount the device ***
     if (strcmp(DEVICE_DIR, res->device_type) == 0) {
-        DIR *dir = NULL;
-        assert_result_not_null(dir = opendir(res->device));
+        DIR *dir = opendir(res->device);
+        if (dir == NULL) {
+            fprintf(stderr, "mount_resource: (%s) Can't open the device directory %s errno=%d\n", group, res->device, errno);
+            log_printf(0, "mount_resource: (%s) Can't open the device directory %s errno=%d\n", group, res->device, errno);
+            _mount_unwind(res, 0, 0);
+            return(1);
+        }
         closedir(dir);
 
         res->res_type = RES_TYPE_DIR;
-        assert_result_not_null(res->dev =
-                                   osd_mount_fs(res->device, res->n_cache, res->n_partitions, res->cache_expire));
+        res->dev = osd_mount_fs(res->device, res->n_cache, res->n_partitions, res->cache_expire);
+        if (res->dev == NULL) {
+            fprintf(stderr, "mount_resource: (%s) Can't mount the device %s\n", group, res->device);
+            log_printf(0, "mount_resource: (%s) Can't mount the device %s\n", group, res->device);
+            _mount_unwind(res, 0, 0);
+            return(1);
+        }
     }
     //** Init the lock **
     tbx_apr_pool_create(&(res->pool), NULL);
@@ -901,6 +977,8 @@ int mount_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group,
     err = mount_db_generic(keyfile, db_group, &(res->db), force_rebuild, res->n_partitions, NULL);
     if (err != 0) {
         log_printf(0, "mount_resource:  Error mounting DB force_rebuild=%d! res=%s err=%d\n", force_rebuild, res->name, err);
+        fprintf(stderr, "mount_resource:  Error mounting DB force_rebuild=%d! res=%s err=%d\n", force_rebuild, res->name, err);
+        _mount_unwind(res, 1, 0);
         return (err);
     }
 
@@ -908,7 +986,17 @@ int mount_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group,
     snap_resource(res, start_snap_prefix, stderr);
 
     //** Now figure out which snap to use for the merge
-    db_snap_merge = (merge_snap) ? tbx_stk_strdup(merge_snap) : snap_merge_pick(&res->db);
+    if (merge_snap) {   //** Given by the user so it can be named anything but has to hold the DBs
+        if (snap_valid(&res->db, merge_snap)) {
+            db_snap_merge = tbx_stk_strdup(merge_snap);
+        } else {
+            log_printf(0, "mount_resource: (rid=%s) merge snap %s/%s isn't a valid snap.  Skipping the merge\n", res->name, res->db.loc, merge_snap);
+            fprintf(stderr, "mount_resource: (rid=%s) merge snap %s/%s isn't a valid snap.  Skipping the merge\n", res->name, res->db.loc, merge_snap);
+            db_snap_merge = NULL;
+        }
+    } else {
+        db_snap_merge = snap_merge_pick(&res->db, start_snap_prefix);
+    }
 
     //** Mount the snap if needed
     err = (db_snap_merge) ? mount_db_generic(keyfile, db_group, &(res->db_merge), 0, res->n_partitions, db_snap_merge) : 1;
@@ -924,16 +1012,24 @@ int mount_resource(Resource_t *res, tbx_inip_file_t *keyfile, char *group,
     if (res->db_merge_valid) umount_db(&(res->db_merge));
     if (db_snap_merge) tbx_free(db_snap_merge);
 
+    //** The merge is done so the older snaps can go
+    if (res->snap_keep > 0) snap_prune(&(res->db), res->snap_keep);
+
     log_printf(15, "mount_resource: err=%d  res=%s cleanup_shutdown=%d\n", err,
                res->name, res->cleanup_shutdown);
     tbx_log_flush();
 
-    if (err != 0) return (err);
+    if (err != 0) {
+        log_printf(0, "mount_resource:  Error rebuilding! res=%s err=%d\n", res->name, err);
+        _mount_unwind(res, 1, 1);
+        return (err);
+    }
 
     err = mount_history_table(res);
     if (err != 0) {
         log_printf(0, "mount_resource:  Error mounting history table! res=%s err=%d\n", res->name,
                    err);
+        _mount_unwind(res, 1, 1);
         return (err);
     }
 
@@ -1036,6 +1132,7 @@ int print_resource(char *buffer, int *used, int nbytes, Resource_t *res)
     tbx_append_printf(buffer, used, nbytes, "%s\n", string);
 
     tbx_append_printf(buffer, used, nbytes, "n_history = %d\n", res->n_history);
+    tbx_append_printf(buffer, used, nbytes, "snap_keep = %d\n", res->snap_keep);
     tbx_append_printf(buffer, used, nbytes, "enable_history_update_on_delete = %d\n", res->enable_history_update_on_delete);
     tbx_append_printf(buffer, used, nbytes, "enable_read_history = %d\n", res->enable_read_history);
     tbx_append_printf(buffer, used, nbytes, "enable_write_history = %d\n",
@@ -1262,7 +1359,8 @@ int remove_allocation_resource(Resource_t *r, int rmode, Allocation_t *alloc)
 //***************************************************************************
 // merge_allocation_resource - Merges the space for the child allocation, a,
 //    into the master(ma).  THe child allocations data is NOT merged and is lost.
-//    The child allocation is also deleted.
+//    The child allocation is also deleted.  The two have to be different real
+//    (non-alias) allocations with the same reliability, otherwise 1 is returned.
 //***************************************************************************
 
 int merge_allocation_resource(Resource_t *r, Allocation_t *ma, Allocation_t *a)
@@ -1270,6 +1368,12 @@ int merge_allocation_resource(Resource_t *r, Allocation_t *ma, Allocation_t *a)
     int err;
 
     tbx_atomic_inc(r->counter);
+
+    if ((ma->id == a->id) || (ma->is_alias != 0) || (a->is_alias != 0) || (ma->reliability != a->reliability)) {
+        log_printf(1, "merge_allocation_resource: Refusing the merge.  rid=%s mid=" LU " cid=" LU " alias=%d/%d reliability=%d/%d\n",
+                   r->name, ma->id, a->id, ma->is_alias, a->is_alias, ma->reliability, a->reliability);
+        return (1);
+    }
 
     apr_thread_mutex_lock(r->mutex);
     err = _remove_allocation(r, OSD_DELETE_ID, a, 0);
@@ -1308,6 +1412,9 @@ int _remove_allocation_for_make_free(Resource_t *r, int rmode, Allocation_t *all
     }
 
     log_printf(10, "_remove_allocation_for_make_free:  Removed db entry\n");
+
+    db_delete_history(r, alloc->id); //** Remove the history
+    alru_remove(r, alloc->id); //** and the LRU copy so its caps don't find it
 
     _trash_adjust(r, rmode, alloc->id);
 
@@ -1379,57 +1486,61 @@ int blank_space(Resource_t *r, osd_id_t id, ibp_off_t off, ibp_off_t size)
 
 //***************************************************************************
 // make_free_space_iterator - Frees space up using the given iterator and
-//    time stamp
+//    time stamp.  Allocations expiring before the timestamp are removed, or
+//    any allocation if the timestamp is 0.  need[] holds what's still needed
+//    for the type quota, the aggregate quota, and the minfree reserve.  A
+//    removal only counts toward the type quota if it has the same reliability
+//    as atype.  It stops once the needs it can help with are met.  keep_id,
+//    if not 0, is the allocation the space is for and is never removed.  The
+//    soft pass (timestamp 0) only removes soft allocations.  With dry_run nothing is removed, only need[] is updated.  A dry run of the
+//    soft pass (timestamp 0) skips the expired allocations the expired pass
+//    already counted.
 //***************************************************************************
 
-int make_free_space_iterator(Resource_t *r, DB_iterator_t *dbi, ibp_off_t *nbytesleft,
-                             ibp_time_t timestamp)
+int make_free_space_iterator(Resource_t *r, DB_iterator_t *dbi, ibp_off_t *need, int atype,
+                             ibp_time_t timestamp, int helps_type, osd_id_t keep_id, int dry_run, ibp_time_t now)
 {
     int err;
     Allocation_t a;
-    int finished;
-    ibp_off_t nleft;
 
-    log_printf(10, "make_free_space_iterator: Attempting to free " LU " bytes\n", *nbytesleft);
-    nleft = *nbytesleft;
-    finished = 0;
-    do {
-        if ((err = db_iterator_next(dbi, DBR_NEXT, &a)) == 0) {
-            if (a.expiration < timestamp) {
-                if (nleft < (ibp_off_t) a.max_size) {   //** for alias allocations max_size == 0
-                    nleft = 0;  //
-                } else {
-                    nleft -= a.max_size;        //** Free to delete it
-                }
+    log_printf(10, "make_free_space_iterator: Need type=" I64T " aggregate=" I64T " minfree=" I64T "\n",
+               need[MS_TYPE], need[MS_AGGREGATE], need[MS_MINFREE]);
 
-                err = _remove_allocation_for_make_free(r, OSD_PHYSICAL_ID, &a, dbi);
-            } else {
-                finished = 1;   //** Nothing else has expired:(
-            }
+    err = 0;
+    while ((need[MS_AGGREGATE] > 0) || (need[MS_MINFREE] > 0) || ((helps_type) && (need[MS_TYPE] > 0))) {
+        if (db_iterator_next(dbi, DBR_NEXT, &a) != 0) break;   //** Nothing left
+        if ((timestamp != 0) && (a.expiration >= timestamp)) break;  //** Nothing else has expired
+        if ((keep_id != 0) && (a.id == keep_id)) continue;   //** Don't remove what the space is for
+        if ((timestamp == 0) && (a.reliability != ALLOC_SOFT)) {   //** The soft pass only ever removes soft allocations
+            log_printf(1, "make_free_space_iterator: Skipping non-soft id " LU " in the soft index rel=%d\n", a.id, a.reliability);
+            continue;
+        }
+
+        if (dry_run) {
+            if ((timestamp == 0) && (a.expiration < now)) continue;  //** Already counted by the expired pass
         } else {
-            finished = 1;
+            err = _remove_allocation_for_make_free(r, OSD_PHYSICAL_ID, &a, dbi);
+            if (err != 0) break;
         }
 
-        if (err == 0) {
-            log_printf(10, "make_free_space_iterator: checked id " LU "\n", a.id);
+        if (a.is_alias == 0) {   //** Alias allocations don't use any space
+            need[MS_AGGREGATE] -= a.max_size;
+            need[MS_MINFREE] -= a.max_size;
+            if (a.reliability == atype) need[MS_TYPE] -= a.max_size;
         }
-    } while ((nleft > 0) && (err == 0) && (!finished));
+        log_printf(10, "make_free_space_iterator: removed id " LU " rel=%d max_size=" LU "\n", a.id, a.reliability, a.max_size);
+    }
 
-    *nbytesleft = nleft;
-
-    log_printf(10,
-               "make_free_space_iterator: Completed with err=%d and " LU " bytes left to free\n",
-               err, *nbytesleft);
-
-    if (nleft <= 0)
-        err = 0;
+    log_printf(10, "make_free_space_iterator: Completed with err=%d.  Left type=" I64T " aggregate=" I64T " minfree=" I64T "\n",
+               err, need[MS_TYPE], need[MS_AGGREGATE], need[MS_MINFREE]);
 
     return (err);
 }
 
 //***************************************************************************
-// _trash_free_space - Attempts to free up trash space
-//    NOTE: No locking is performed
+// _trash_free_space - Attempts to free up trash space.  The trash counts are
+//    lowered by what's removed.
+//    NOTE: No locking is performed.  The caller holds r->mutex
 //***************************************************************************
 
 int _trash_free_space(Resource_t *r, int tmode, ibp_off_t *nleft)
@@ -1437,16 +1548,19 @@ int _trash_free_space(Resource_t *r, int tmode, ibp_off_t *nleft)
     osd_iter_t *iter;
     osd_id_t id;
     ibp_time_t move_time;
-    int64_t bleft;
+    int64_t bleft, fsize;
     char trash_id[1024];
 
     int rmode = (tmode == RES_DELETE_INDEX) ? OSD_DELETE_ID : OSD_EXPIRE_ID;
 
     bleft = *nleft;
     iter = osd_new_trash_iterator(r->dev, rmode);
-    while ((osd_trash_iterator_next(iter, &id, &move_time, trash_id) == 0) && (bleft > 0)) {
-        bleft = bleft - osd_trash_size(r->dev, rmode, trash_id);
-        osd_trash_physical_remove(r->dev, rmode, trash_id);
+    while ((bleft > 0) && (osd_trash_iterator_next(iter, &id, &move_time, trash_id) == 0)) {
+        fsize = osd_trash_size(r->dev, rmode, trash_id);
+        if (osd_trash_physical_remove(r->dev, rmode, trash_id) != 0) continue;  //** Still there so nothing was freed
+        bleft = bleft - fsize;
+        r->trash_size[tmode] = (r->trash_size[tmode] > fsize) ? r->trash_size[tmode] - fsize : 0;
+        if (r->n_trash[tmode] > 0) r->n_trash[tmode]--;
     }
     osd_destroy_iterator(iter);
 
@@ -1456,16 +1570,52 @@ int _trash_free_space(Resource_t *r, int tmode, ibp_off_t *nleft)
 }
 
 //***************************************************************************
-// make_space - Creates enough free space on the device for a subsequent
-//      allocation
+// _make_space_passes - Frees space from the expired allocations and then the
+//    soft ones, updating need[].  Removing soft allocations only helps a hard
+//    request's aggregate and minfree needs so they're skipped if its own quota
+//    can't be met.  With dry_run nothing is removed.
 //***************************************************************************
 
-int make_space(Resource_t *r, ibp_off_t size, int atype)
+static int _make_space_passes(Resource_t *r, ibp_off_t *need, int atype, osd_id_t keep_id, ibp_time_t now, int dry_run)
+{
+    DB_iterator_t *dbi;
+    int err;
+
+    //*** The expired allocations ***
+    dbr_lock(&(r->db));
+    dbi = expire_iterator(&(r->db));
+    err = make_free_space_iterator(r, dbi, need, atype, now, 1, keep_id, dry_run, now);
+    db_iterator_end(dbi);
+    dbr_unlock(&(r->db));
+
+    //*** Then the soft allocations if needed ***
+    if ((err == 0) && ((atype == ALLOC_SOFT) || (need[MS_TYPE] <= 0)) &&
+        ((need[MS_TYPE] > 0) || (need[MS_AGGREGATE] > 0) || (need[MS_MINFREE] > 0))) {
+        dbr_lock(&(r->db));
+        dbi = soft_iterator(&(r->db));
+        err = make_free_space_iterator(r, dbi, need, atype, 0, (atype == ALLOC_SOFT) ? 1 : 0, keep_id, dry_run, now);
+        db_iterator_end(dbi);
+        dbr_unlock(&(r->db));
+    }
+
+    return (err);
+}
+
+//***************************************************************************
+// make_space - Creates enough free space on the device for a subsequent
+//      allocation.  Trash only counts toward the minfree reserve, and removed
+//      allocations only count toward the type quota if they have its reliability.
+//      keep_id, if not 0, is an existing allocation the space is for (a resize or
+//      split master) and it is never removed.  Nothing is removed unless a dry
+//      run shows the request can be met.
+//***************************************************************************
+
+int make_space(Resource_t *r, ibp_off_t size, int atype, osd_id_t keep_id)
 {
     struct statfs stat;
     ibp_off_t free_bytes, trash_bytes;
     ibp_off_t nleft, type_over, aggregate_over, minfree_over, over, num;
-    DB_iterator_t *dbi;
+    ibp_off_t need[3], dry[3];
     int err;
 
     //** Get baseline values
@@ -1508,45 +1658,41 @@ int make_space(Resource_t *r, ibp_off_t size, int atype)
     if (over < minfree_over)
         over = minfree_over;
 
-    nleft = over;
-
-    //** Check if we need to free trash space **
-//  if (needed > free_bytes) {
-//     nleft = needed - free_bytes;
-//     log_printf(10, "make_space: Need to remove from trash. nleft =" LU "\n", nleft);
-//  }
-
-    if (nleft == 0)
+    if (over == 0)
         return (0);             //** Plenty of space so return
 
-    //*** Start by freeing all the expired allocations ***
+    need[MS_TYPE] = type_over;
+    need[MS_AGGREGATE] = aggregate_over;
+    need[MS_MINFREE] = minfree_over;
+
+    //** Make sure the request can be met before removing anything.  The trash
+    //** counts are used for what the trash can give back.
     ibp_time_t now = ibp_time_now();    //Get the current time so I know when to stop
-
-    //** 1st free space from the trash bins
-    err = _trash_free_space(r, RES_DELETE_INDEX, &nleft);
-    if (nleft > 0)
-        err = _trash_free_space(r, RES_EXPIRE_INDEX, &nleft);
-
-    dbr_lock(&(r->db));
-    dbi = expire_iterator(&(r->db));
-
-    err = make_free_space_iterator(r, dbi, &nleft, now);
-
-    db_iterator_end(dbi);
-    dbr_unlock(&(r->db));
-
-    //*** Now free up any soft allocations if needed ***
-    if ((nleft > 0) && (err == 0)) {
-        now = 0;                //** We can delete everything here if needed
-        dbr_lock(&(r->db));
-        dbi = soft_iterator(&(r->db));
-        err = make_free_space_iterator(r, dbi, &nleft, now);
-        db_iterator_end(dbi);
-        dbr_unlock(&(r->db));
-
+    dry[MS_TYPE] = need[MS_TYPE];
+    dry[MS_AGGREGATE] = need[MS_AGGREGATE];
+    dry[MS_MINFREE] = need[MS_MINFREE] - trash_bytes;
+    err = _make_space_passes(r, dry, atype, keep_id, now, 1);
+    if ((dry[MS_TYPE] > 0) || (dry[MS_AGGREGATE] > 0) || (dry[MS_MINFREE] > 0) || (err != 0)) {
+        log_printf(10, "make_space: Can't be met so nothing is removed.  Short type=" I64T " aggregate=" I64T " minfree=" I64T "\n",
+                   dry[MS_TYPE], dry[MS_AGGREGATE], dry[MS_MINFREE]);
+        return (1);
     }
 
-    if ((nleft > 0) || (err != 0)) {
+    //** 1st free space from the trash bins.  Trash isn't part of the quotas so it only helps minfree
+    if (need[MS_MINFREE] > 0) {
+        nleft = need[MS_MINFREE];
+        _trash_free_space(r, RES_DELETE_INDEX, &nleft);
+        if (nleft > 0)
+            _trash_free_space(r, RES_EXPIRE_INDEX, &nleft);
+        need[MS_MINFREE] = nleft;
+    }
+
+    //** Then the allocations
+    err = _make_space_passes(r, need, atype, keep_id, now, 0);
+
+    if ((need[MS_TYPE] > 0) || (need[MS_AGGREGATE] > 0) || (need[MS_MINFREE] > 0) || (err != 0)) {
+        log_printf(10, "make_space: Not enough space.  Left type=" I64T " aggregate=" I64T " minfree=" I64T " err=%d\n",
+                   need[MS_TYPE], need[MS_AGGREGATE], need[MS_MINFREE], err);
         return (1);             //*** Didn't have enough space **
     } else {
         return (0);
@@ -1554,36 +1700,15 @@ int make_space(Resource_t *r, ibp_off_t size, int atype)
 }
 
 //***************************************************************************
-//  free_expired_allocations - Frees all expired allocations on the resource
-//***************************************************************************
-
-void free_expired_allocations(Resource_t *r)
-{
-    ibp_off_t size;
-
-    tbx_atomic_inc(r->counter);
-
-    apr_thread_mutex_lock(r->mutex);
-    size = r->max_size[ALLOC_HARD];
-    make_space(r, size, ALLOC_HARD);
-    apr_thread_mutex_unlock(r->mutex);
-
-    tbx_atomic_inc(r->counter);
-}
-
-//***************************************************************************
 // resource_allocable - Returns the max amount of space that can be allocated
 //    for the resource.
 //***************************************************************************
 
-uint64_t resource_allocable(Resource_t *r, int free_space)
+uint64_t resource_allocable(Resource_t *r)
 {
     int64_t diff, fsdiff;
     uint64_t allocable;
     struct statfs stat;
-
-    if (free_space == 1)
-        free_expired_allocations(r);
 
     apr_thread_mutex_lock(r->mutex);
 
@@ -1611,15 +1736,22 @@ uint64_t resource_allocable(Resource_t *r, int free_space)
 // _new_allocation_resource - Creates and returns a uniqe allocation
 //        for the resource.
 //
+//        keep_id, if not 0, is passed to make_space() so it's never removed.
+//
 //  **NOTE: NO LOCKING IS DONE.  THE ALLOCATION IS NOT BLANKED!  *****
 //***************************************************************************
 
 int _new_allocation_resource(Resource_t *r, Allocation_t *a, ibp_off_t size, int type,
                              int reliability, ibp_time_t length, int is_alias, int cs_type,
-                             ibp_off_t blocksize)
+                             ibp_off_t blocksize, osd_id_t keep_id)
 {
     int err = 0;
     ibp_off_t total_size = ALLOC_HEADER + size;
+
+    if ((size < 0) || ((size == 0) && (is_alias == 0))) {   //** Only aliases have no space
+        log_printf(0, "_new_allocation_resource: Bad size! rid=%s size=" I64T " is_alias=%d\n", r->name, size, is_alias);
+        return (1);
+    }
 
     a->max_size = size;
     a->size = 0;
@@ -1632,16 +1764,6 @@ int _new_allocation_resource(Resource_t *r, Allocation_t *a, ibp_off_t size, int
     a->w_pos = 0;
     a->is_alias = is_alias;
 
-    //**Make sure we have enough space if this is a real allocation and record it
-    if (a->is_alias == 0) {
-        err = make_space(r, total_size, reliability);
-        if (r->preallocate)
-            r->pending += size;
-    }
-
-    if (err != 0)
-        return (err);           //** Exit if not enough space
-
     //** Munge the disk chksum type and blocksize
     if (cs_type == -1) {
         if (r->enable_chksum == 0) {
@@ -1653,15 +1775,26 @@ int _new_allocation_resource(Resource_t *r, Allocation_t *a, ibp_off_t size, int
         }
     }
 
-    if (blocksize > (int64_t) 2147483648) {
+    if (blocksize > (int64_t) 2147483648) {   //** Checked before any space is freed for it
         log_printf(0, "blocksize too large!  bs=" I64T "\n", blocksize);
         return (1);
     }
 
+    //**Make sure we have enough space if this is a real allocation and record it
+    if (a->is_alias == 0) {
+        err = make_space(r, total_size, reliability, keep_id);
+        if ((err == 0) && (r->preallocate))
+            r->pending += size;    //** Removed once the space has been reserved
+    }
+
+    if (err != 0)
+        return (err);           //** Exit if not enough space
+
     a->id = osd_create_id(r->dev, cs_type, ALLOC_HEADER, blocksize, 0);
     if (a->id == 0) {           //** Got an error creating the allocation
-        log_printf(1, "ERROR creating allocation!\n");
-        return (1);;
+        log_printf(1, "ERROR creating allocation! rid=%s\n", r->name);
+        if ((a->is_alias == 0) && (r->preallocate)) r->pending -= size;  //** The callers only release it on success
+        return (1);
     }
 
     alru_put(r, a); //** Add it to the LRU copy
@@ -1709,7 +1842,7 @@ int create_allocation_resource(Resource_t *r, Allocation_t *a, ibp_off_t size, i
     apr_thread_mutex_lock(r->mutex);
     err =
         _new_allocation_resource(r, a, size, type, reliability, length, is_alias, cs_type,
-                                 blocksize);
+                                 blocksize, 0);
     apr_thread_mutex_unlock(r->mutex);
 
     if (err == 0) {
@@ -1720,14 +1853,28 @@ int create_allocation_resource(Resource_t *r, Allocation_t *a, ibp_off_t size, i
             if ((preallocate_space & RES_RESERVE_BLANK) > 0)
                 blank_space(r, a->id, 0, total_size);
 
-            apr_thread_mutex_lock(r->mutex);
-            r->pending -= size;
-            apr_thread_mutex_unlock(r->mutex);
+            if (r->preallocate) {   //** Only added if preallocating
+                apr_thread_mutex_lock(r->mutex);
+                r->pending -= size;
+                apr_thread_mutex_unlock(r->mutex);
+            }
         }
 
     }
 
     return (err);
+}
+
+//***************************************************************************
+//  _undelete_putback - Returns a failed undelete to the trash it came from
+//***************************************************************************
+
+static void _undelete_putback(Resource_t *r, int rmode, osd_id_t id)
+{
+    apr_thread_mutex_lock(r->mutex);
+    _trash_adjust(r, rmode, id);  //** The counts were dropped for the undelete
+    apr_thread_mutex_unlock(r->mutex);
+    osd_remove(r->dev, rmode, id);
 }
 
 //***************************************************************************
@@ -1756,9 +1903,10 @@ int resource_undelete(Resource_t *r, int trash_type, const char *trash_id, ibp_t
         return (-1);
     }
     //** Adjust the trash size/count
+    nbytes = osd_size(r->dev, id);
     apr_thread_mutex_lock(r->mutex);
-    r->n_trash[trash_type]--;
-    r->trash_size[trash_type] = r->trash_size[trash_type] - osd_size(r->dev, id);
+    if (r->n_trash[trash_type] > 0) r->n_trash[trash_type]--;   //** The counts can be low until the next rescan
+    if (nbytes > 0) r->trash_size[trash_type] = (r->trash_size[trash_type] > nbytes) ? r->trash_size[trash_type] - nbytes : 0;
     apr_thread_mutex_unlock(r->mutex);
 
     //** Read the undeleted allocation
@@ -1767,21 +1915,21 @@ int resource_undelete(Resource_t *r, int trash_type, const char *trash_id, ibp_t
         log_printf(10,
                    "resource_undelete: Error reading recovered allocation.  RID=%s trash_type=%d trash_id=%s id="
                    LU " err=%d\n", r->name, trash_type, trash_id, id, err);
-        osd_remove(r->dev, rmode, id);  //** re-delete it putting it back where it came from
+        _undelete_putback(r, rmode, id);  //** re-delete it putting it back where it came from
         return (-2);
     }
     //** Verify I have the space
     apr_thread_mutex_lock(r->mutex);
     if (a.is_alias == 0) {
         nbytes = a.max_size - a.size;
-        err = make_space(r, nbytes, a.reliability);
+        err = make_space(r, nbytes, a.reliability, 0);
         if (err != 0) {
             apr_thread_mutex_unlock(r->mutex);
             log_printf(10,
                        "resource_undelete: Not enough free space! RID=%s trash_type=%d trash_id=%s id="
                        LU " needed nbytes=" I64T " err=%d\n", r->name, trash_type, trash_id, id,
                        nbytes, err);
-            osd_remove(r->dev, rmode, id);      //** re-delete it putting it back where it came from
+            _undelete_putback(r, rmode, id);      //** re-delete it putting it back where it came from
             return (-2);
         }
     }
@@ -1794,7 +1942,7 @@ int resource_undelete(Resource_t *r, int trash_type, const char *trash_id, ibp_t
         log_printf(10,
                    "resource_undelete: Error writing recovered allocation.  RID=%s trash_type=%d trash_id=%s id="
                    LU " err=%d\n", r->name, trash_type, trash_id, id, err);
-        osd_remove(r->dev, rmode, id);  //** re-delete it putting it back where it came from
+        _undelete_putback(r, rmode, id);  //** re-delete it putting it back where it came from
         return (-2);
     }
     //** Add it to the DB
@@ -1831,6 +1979,11 @@ int split_allocation_resource(Resource_t *r, Allocation_t *ma, Allocation_t *a, 
     int err;
     ibp_off_t total_size;
 
+    if (size <= 0) {
+        log_printf(1, "split_allocation_resource: Bad size! rid=%s mid=" LU " size=" I64T "\n", r->name, ma->id, size);
+        return (1);
+    }
+
     if ((ibp_off_t) ma->max_size < size) {
         log_printf(15,
                    "split_allocation_resource: Not enough space left on master id! mid=" LU
@@ -1848,7 +2001,7 @@ int split_allocation_resource(Resource_t *r, Allocation_t *ma, Allocation_t *a, 
     ma->max_size = ma->max_size - size;
     err =
         _new_allocation_resource(r, a, size, type, reliability, length, is_alias, cs_type,
-                                 cs_blocksize);
+                                 cs_blocksize, ma->id);   //** The master is still indexed so keep it
     if (err == 0) {
         if (osd_size(r->dev, ma->id) > (ibp_off_t) ma->max_size)
             osd_truncate(r->dev, ma->id, ma->max_size + ALLOC_HEADER);
@@ -1872,6 +2025,12 @@ int split_allocation_resource(Resource_t *r, Allocation_t *ma, Allocation_t *a, 
                 osd_reserve(r->dev, a->id, total_size);
             if ((preallocate_space & RES_RESERVE_BLANK) > 0)
                 blank_space(r, a->id, 0, total_size);
+
+            if (r->preallocate) {   //** _new_allocation_resource() added it
+                apr_thread_mutex_lock(r->mutex);
+                r->pending -= size;
+                apr_thread_mutex_unlock(r->mutex);
+            }
         }
     }
 
@@ -1975,7 +2134,7 @@ int modify_allocation_resource(Resource_t *r, osd_id_t id, Allocation_t *a, int 
             if (old_a.max_size < a->max_size) { //** Growing so need to add space
                 size = a->max_size - old_a.max_size;
 
-                if ((err = make_space(r, a->max_size, a->reliability)) == 0) {  //**Make sure we have enough space and record it
+                if ((err = make_space(r, a->max_size, a->reliability, a->id)) == 0) {  //** a is still indexed so keep it  //**Make sure we have enough space and record it
                     if (r->preallocate)
                         r->pending += size;
                 } else {
@@ -2008,11 +2167,11 @@ int modify_allocation_resource(Resource_t *r, osd_id_t id, Allocation_t *a, int 
                 }
             }
 
-            if ((r->preallocate > 0) && (size > 0)) {    //** Actually fill the extra space they requested
+            if ((r->preallocate > 0) && (size > 0)) {    //** Actually fill the extra space they requested.  Offsets include the header
                 if ((r->preallocate & RES_RESERVE_FALLOCATE) > 0)
-                    osd_reserve(r->dev, a->id, size);
+                    osd_reserve(r->dev, a->id, ALLOC_HEADER + a->max_size);
                 if ((r->preallocate & RES_RESERVE_BLANK) > 0)
-                    blank_space(r, a->id, old_a.max_size, size);
+                    blank_space(r, a->id, ALLOC_HEADER + old_a.max_size, size);
 
                 apr_thread_mutex_lock(r->mutex);
                 r->pending -= size;
@@ -2096,10 +2255,10 @@ ibp_off_t write_allocation(Resource_t *r, osd_fd_t *fd, ibp_off_t offset, ibp_of
         n = 1;
         i = 0;
         nbytes = offset + len + ALLOC_HEADER - osd_fd_size(r->dev, fd) + 1;
-        while ((resource_allocable(r, 0) > 0) && (n != 0) && (i < 3)) {
+        while ((resource_allocable(r) > 0) && (n != 0) && (i < 3)) {
             i++;
             apr_thread_mutex_lock(r->mutex);
-            make_space(r, nbytes, ALLOC_HARD);
+            make_space(r, nbytes, ALLOC_HARD, 0);
             apr_thread_mutex_unlock(r->mutex);
 
             n = osd_write(r->dev, fd, offset + ALLOC_HEADER, len, buffer);
@@ -2156,7 +2315,7 @@ int read_allocation_header(Resource_t *r, osd_id_t id, Allocation_t *a)
     fd = osd_open(r->dev, id, OSD_READ_MODE);
     if (fd == NULL) {
         log_printf(0, "read_allocation_header: Error with open_allocation(-res-, " LU ") = %d\n",
-                   a->id, errno);
+                   id, errno);
         return (IBP_E_FILE_READ);
     }
 
@@ -2211,7 +2370,7 @@ int print_allocation_resource(Resource_t *r, FILE *fd, Allocation_t *a)
     now = apr_time_now();
     diff = a->expiration - apr_time_sec(now);
     now = a->expiration;
-    fprintf(fd, "expiration = " TT " (expires in " LU " sec) \n", now, diff);
+    fprintf(fd, "expiration = " TT " (expires in " I64T " sec) \n", now, diff);
     fprintf(fd, "read_refcount = %d\n", a->read_refcount);
     fprintf(fd, "write_refcount = %d\n", a->write_refcount);
     fprintf(fd, "max_size = " LU "\n", a->max_size);
@@ -2220,8 +2379,10 @@ int print_allocation_resource(Resource_t *r, FILE *fd, Allocation_t *a)
 }
 
 //*****************************************************************
-// walk_expire_iterator_begin - Creates an interator to walk through both
-//     the hard and soft expire iterators
+// walk_expire_iterator_begin - Creates an interator to walk through the
+//     allocations by expiration.  The expire index holds every allocation,
+//     hard and soft, so it's the only one walked.  NULL is returned on
+//     failure and the other walk routines accept it.
 //*****************************************************************
 
 walk_expire_iterator_t *walk_expire_iterator_begin(Resource_t *r)
@@ -2237,14 +2398,10 @@ walk_expire_iterator_t *walk_expire_iterator_begin(Resource_t *r)
     dbr_lock(&(r->db));
 
     wei->hard = expire_iterator(&(r->db));
-    if (wei->hard == NULL) {
-        log_printf(10, "walk_expire_hard_iterator: wei->hard = NULL! r=%s\n", r->name);
-        return (NULL);
-    }
-
-    wei->soft = soft_iterator(&(r->db));
-    if (wei->hard == NULL) {
-        log_printf(10, "walk_expire_hard_iterator: wei->soft = NULL! r=%s\n", r->name);
+    if (wei->hard == NULL) {  //** Clean up and release the DB
+        log_printf(0, "walk_expire_iterator_begin: Can't create the iterator! r=%s\n", r->name);
+        dbr_unlock(&(r->db));
+        tbx_free(wei);
         return (NULL);
     }
 
@@ -2258,10 +2415,11 @@ walk_expire_iterator_t *walk_expire_iterator_begin(Resource_t *r)
 
 void walk_expire_iterator_end(walk_expire_iterator_t *wei)
 {
+    if (wei == NULL) return;
+
     tbx_atomic_inc(wei->r->counter);
 
     db_iterator_end(wei->hard);
-    db_iterator_end(wei->soft);
 
     dbr_unlock(&(wei->r->db));
 
@@ -2269,121 +2427,83 @@ void walk_expire_iterator_end(walk_expire_iterator_t *wei)
 }
 
 //*****************************************************************
-// set_walk_expire_iterator - Sets the time for the  walk through iterator
+// set_walk_expire_iterator - Positions the walk at the 1st allocation
+//     expiring at or after time t
 //*****************************************************************
 
 int set_walk_expire_iterator(walk_expire_iterator_t *wei, ibp_time_t t)
 {
-    int i;
+    Allocation_t start;
 
-    wei->reset = 0;             //** rest the times to trigger a reload on get next
+    if (wei == NULL) return (1);
 
     tbx_atomic_inc(wei->r->counter);
 
-    i = set_expire_iterator(wei->hard, t, &(wei->hard_a));
-    if (i != 0) {
-        log_printf(10, "set_walk_expire_iterator: Error with set_soft: %d, time=" TT "\n", i,
-                   ibp2apr_time(t));
-        wei->hard_a.expiration = 0;
-    }
+    memset(&start, 0, sizeof(start));   //** Start with the lowest id at that time
+    set_expire_iterator(wei->hard, t, &start);
+    wei->reset = 1;             //** The next get loads the record from the new position
 
-    i = set_expire_iterator(wei->soft, t, &(wei->soft_a));
-    if (i != 0) {
-        log_printf(10, "set_walk_expire_iterator: Error with set_hard: %d time=" TT "\n", i,
-                   ibp2apr_time(t));
-        wei->soft_a.expiration = 0;
+    return (0);
+}
+
+//*****************************************************************
+// set_walk_expire_iterator_after - Positions the walk just after the
+//     allocation (t, id), so a walk can resume where an earlier one stopped
+//*****************************************************************
+
+int set_walk_expire_iterator_after(walk_expire_iterator_t *wei, ibp_time_t t, osd_id_t id)
+{
+    Allocation_t start;
+
+    if (wei == NULL) return (1);
+
+    tbx_atomic_inc(wei->r->counter);
+
+    memset(&start, 0, sizeof(start));
+    start.id = id;
+    set_expire_iterator(wei->hard, t, &start);
+    wei->reset = 0;   //** Load the record here so the resume point itself can be skipped
+    if (db_iterator_next(wei->hard, DBR_NEXT, &(wei->hard_a)) != 0) {
+        wei->hard_a.expiration = 0;
+    } else if ((wei->hard_a.id == id) && (wei->hard_a.expiration == t)) {
+        if (db_iterator_next(wei->hard, DBR_NEXT, &(wei->hard_a)) != 0) wei->hard_a.expiration = 0;
     }
 
     return (0);
 }
 
 //*****************************************************************
-// get_next_walk_expire_iterator - Gets the next record for the walk through iterator
+// get_next_walk_expire_iterator - Gets the next record for the walk through iterator.
+//     Returns 0 on success and 1 at the end.
 //*****************************************************************
 
 int get_next_walk_expire_iterator(walk_expire_iterator_t *wei, int direction, Allocation_t *a)
 {
-    int err, dir;
-    int64_t dt;
+    int err;
+
+    if (wei == NULL) return (1);
 
     tbx_atomic_inc(wei->r->counter);
 
-    if (wei->reset == 1) {      //** Reload starting records
+    if (wei->reset == 1) {      //** Load the starting record
         wei->reset = 0;
         err = db_iterator_next(wei->hard, direction, &(wei->hard_a));
         if (err != 0) {
-            log_printf(10, "get_next_walk_expire_iterator: Error or end with next_hard: %d \n",
-                       err);
-            wei->hard_a.expiration = 0;
-        }
-
-        err = db_iterator_next(wei->soft, direction, &(wei->soft_a));
-        if (err != 0) {
-            log_printf(10, "get_next_walk_expire_iterator: Error or end with next_soft: %d \n",
-                       err);
-            wei->soft_a.expiration = 0;
-        }
-    }
-
-    log_printf(10, "get_next_walk_expire_iterator: hard= %u soft= %u \n", wei->hard_a.expiration,
-               wei->soft_a.expiration);
-
-    //** Do a boundary check ***
-    if (wei->hard_a.expiration == 0) {
-        if (wei->soft_a.expiration == 0) {
-            return (1);
-        } else {
-            *a = wei->soft_a;
-            err = db_iterator_next(wei->soft, direction, &(wei->soft_a));
-            if (err != 0) {
-                log_printf(10, "get_next_walk_expire_iterator: Error or end with next_soft: %d \n",
-                           err);
-                wei->soft_a.expiration = 0;
-            }
-
-            log_printf(15, "get_next_walk_expire_iterator: 1 expire= %u\n", a->expiration);
-            return (0);
-        }
-    } else if (wei->soft_a.expiration == 0) {
-        *a = wei->hard_a;
-        err = db_iterator_next(wei->hard, direction, &(wei->hard_a));
-        if (err != 0) {
-            log_printf(10, "get_next_walk_expire_iterator: Error or end with next_hard: %d \n",
-                       err);
-            wei->hard_a.expiration = 0;
-        }
-
-        log_printf(15, "get_next_walk_expire_iterator: 2 expire= %u\n", a->expiration);
-        return (0);
-    }
-
-    //** If I make it here that means both the hard and soft allocations are valid
-
-    //** Fancy way to unify DBR_PREV/DBR_NEXT into a single set **
-    dir = 1;
-    if (direction == DBR_PREV)
-        dir = -1;
-
-    dt = (int64_t)dir * (int64_t)(wei->hard_a.expiration - wei->soft_a.expiration);
-    if (dt > 0) {               //** hard > soft so return the soft one
-        *a = wei->soft_a;
-        err = db_iterator_next(wei->soft, direction, &(wei->soft_a));
-        if (err != 0) {
-            log_printf(10, "get_next_walk_expire_iterator: Error or end with next_soft: %d \n",
-                       err);
-            wei->soft_a.expiration = 0;
-        }
-    } else {                    //** hard < soft so return the hard a
-        *a = wei->hard_a;
-        err = db_iterator_next(wei->hard, direction, &(wei->hard_a));
-        if (err != 0) {
-            log_printf(10, "get_next_walk_expire_iterator: Error or end with next_hard: %d \n",
-                       err);
+            log_printf(10, "get_next_walk_expire_iterator: Error or end with next: %d \n", err);
             wei->hard_a.expiration = 0;
         }
     }
 
-    log_printf(15, "get_next_walk_expire_iterator: 3 expire= %u\n", a->expiration);
+    if (wei->hard_a.expiration == 0) return (1);   //** Hit the end
+
+    *a = wei->hard_a;
+    err = db_iterator_next(wei->hard, direction, &(wei->hard_a));
+    if (err != 0) {
+        log_printf(10, "get_next_walk_expire_iterator: Error or end with next: %d \n", err);
+        wei->hard_a.expiration = 0;
+    }
+
+    log_printf(15, "get_next_walk_expire_iterator: expire= %u\n", a->expiration);
     return (0);
 }
 
@@ -2556,7 +2676,7 @@ void resource_cleanup(Resource_t *r, ibp_time_t start_grace_time)
         wei = walk_expire_iterator_begin(r);
         if (wei == NULL) {
             n = 0;
-            goto fail;
+            break;
         }
         //** First skip all the stuff that has expired while the depot was shut down
         //** using the preexpire_grace_period
@@ -2586,7 +2706,6 @@ void resource_cleanup(Resource_t *r, ibp_time_t start_grace_time)
             }
         }
 
-fail:
         walk_expire_iterator_end(wei);
 
         log_printf(1, "resource_background_cleanup: rid=%s n=%d\n", r->name, n);
@@ -2595,11 +2714,13 @@ fail:
         for (i = 0; i < n; i++) {
             log_printf(1, "resource_background_cleanup:i=%d.  rid=%s checking/removing:" LU "\n",
                        i, r->name, a[i].id);
+            lock_osd_id(a[i].id);   //** Same lock the handlers use so a concurrent change can't land between the read and the removal
             err = get_alloc_with_id_db(&(r->db), a[i].id, &b);
             if (err == 0) {
                 if (b.expiration < ibp_time_now())
                     _remove_allocation(r, OSD_EXPIRE_ID, &b, 1);
             }
+            unlock_osd_id(a[i].id);
         }
     }
 

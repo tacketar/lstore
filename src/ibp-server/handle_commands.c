@@ -49,6 +49,19 @@
 #include <tbx/fmttypes.h>
 
 //*****************************************************************
+// cap_host - Returns the host to put in caps made through the connection's
+//     interface: the interface's name as configured, or this host's name
+//     when the interface is 0.0.0.0, which other hosts can't connect to
+//*****************************************************************
+
+static char *cap_host(tbx_ns_monitor_t *nm)
+{
+    char *host = tbx_nm_host_get(nm);
+
+    return((strcmp(host, "0.0.0.0") == 0) ? global_config->server.hostname : host);
+}
+
+//*****************************************************************
 // handle_allocate - Processes the allocate command
 //
 // Results:
@@ -72,19 +85,28 @@ int handle_allocate(ibp_task_t *task)
 
     err = 0;
 
-    if (ibp_rid_is_empty(*rid)) {       //** Pick a random resource to use
+    if (ibps_rid_is_empty(*rid)) {       //** Pick a random resource to use
         resource_pick(global_config->rl, rid);
-        log_printf(10, "handle_allocate: Picking random resource %s\n", ibp_rid2str(*rid, token));
+        log_printf(10, "handle_allocate: Picking random resource %s\n", ibps_rid2str(*rid, token));
     }
     //** Check the resource **
-    res = resource_lookup(global_config->rl, ibp_rid2str(*rid, token));
+    res = resource_lookup(global_config->rl, ibps_rid2str(*rid, token));
     if (res == NULL) {          //**Can't find the resource
-        log_printf(1, "handle_allocate: Invalid resource: %s\n", ibp_rid2str(*rid, token));
+        log_printf(1, "handle_allocate: Invalid resource: %s\n", ibps_rid2str(*rid, token));
         alog_append_ibp_allocate(task->myid, -1, alloc->max_size, alloc->type, alloc->reliability,
                                  alloc->expiration);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid RID");
         return (global_config->soft_fail);
+    }
+    //** Resource is not mounted with write access
+    if ((resource_get_mode(res) & RES_MODE_WRITE) == 0) {
+        log_printf(10, "handle_allocate: Write access is disabled RID=%s\n", res->name);
+        alog_append_ibp_allocate(task->myid, -1, alloc->max_size, alloc->type, alloc->reliability,
+                                 alloc->expiration);
+        send_cmd_result(task, IBP_E_FILE_WRITE);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: write access is disabled");
+        return (0);
     }
     //** Check the duration **
     if (alloc->expiration == INT_MAX) {
@@ -100,9 +122,9 @@ int handle_allocate(ibp_task_t *task)
         if ((err =
                  get_allocation_by_cap_id_resource(res, MANAGE_CAP, &(cmd->cargs.allocate.master_cap),
                                                 &ma)) != 0) {
-            log_printf(10, "handle_split_allocate: Invalid master cap: %s " LU " rid=%s\n",
-                       cmd->cargs.allocate.master_cap.cap.v, cmd->cargs.allocate.master_cap.id, res->name);
-            unlock_osd_id(ma.id);
+            log_printf(10, "handle_split_allocate: Invalid master cap for id=" LU " rid=%s\n",
+                       cmd->cargs.allocate.master_cap.id, res->name);
+            unlock_osd_id(cmd->cargs.allocate.master_cap.id);   //** ma isn't filled in if the ID doesn't exist
             send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
             tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid master cap: " LU , cmd->cargs.allocate.master_cap.id);
             return (global_config->soft_fail);
@@ -182,9 +204,9 @@ int handle_allocate(ibp_task_t *task)
              "ibp://%s:%d/%s#%s/" LU "/WRITE "
              "ibp://%s:%d/%s#%s/" LU "/MANAGE \n",
              IBP_OK,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, a.caps[READ_CAP].v, cid,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, a.caps[WRITE_CAP].v, cid,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, a.caps[MANAGE_CAP].v, cid);
+             cap_host(nm), tbx_nm_port_get(nm), res->name, a.caps[READ_CAP].v, cid,
+             cap_host(nm), tbx_nm_port_get(nm), res->name, a.caps[WRITE_CAP].v, cid,
+             cap_host(nm), tbx_nm_port_get(nm), res->name, a.caps[MANAGE_CAP].v, cid);
 
     tbx_ns_timeout_t dt;
     convert_epoch_time2net(&dt, task->cmd_timeout);
@@ -228,6 +250,15 @@ int handle_merge(ibp_task_t *task)
         return (global_config->soft_fail);
     }
 
+    //** Resource is not mounted with manage access
+    if ((resource_get_mode(r) & RES_MODE_MANAGE) == 0) {
+        log_printf(10, "handle_merge: Manage access is disabled RID=%s\n", r->name);
+        alog_append_ibp_merge(task->myid, 0, 0, r->rl_index);
+        send_cmd_result(task, IBP_E_FILE_ACCESS);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Manage access is disabled");
+        return (0);
+    }
+
     alog_append_ibp_merge(task->myid, op->mkey.id, op->ckey.id, r->rl_index);
 
     //** Now do the same thing with locks enabled
@@ -235,18 +266,18 @@ int handle_merge(ibp_task_t *task)
 
     //** Get the master allocation ***
     if ((err = get_allocation_by_cap_id_resource(r, MANAGE_CAP, &(op->mkey), &ma)) != 0) {
-        log_printf(10, "handle_merge: Invalid mcap: %s" LU " rid=%s\n", op->mkey.cap.v, op->mkey.id, r->name);
+        log_printf(10, "handle_merge: Invalid mcap: %s" LU " rid=%s\n", "*", op->mkey.id, r->name);
         alog_append_ibp_merge(task->myid, 0, 0, r->rl_index);
-        unlock_osd_id_pair(ma.id, ca.id);
+        unlock_osd_id_pair(op->mkey.id, op->ckey.id);
         send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Master cap missing");
         return (global_config->soft_fail);
     }
     //** and the child allocation
     if ((err = get_allocation_by_cap_id_resource(r, MANAGE_CAP, &(op->ckey), &ca)) != 0) {
-        log_printf(10, "handle_merge: Invalid childcap: %s " LU "  rid=%s\n", op->ckey.cap.v, op->ckey.id, r->name);
+        log_printf(10, "handle_merge: Invalid childcap: %s " LU "  rid=%s\n", "*", op->ckey.id, r->name);
         alog_append_ibp_merge(task->myid, ma.id, 0, r->rl_index);
-        unlock_osd_id_pair(ma.id, ca.id);
+        unlock_osd_id_pair(op->mkey.id, op->ckey.id);
         send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Child cap missing");
         return (global_config->soft_fail);
@@ -261,7 +292,7 @@ int handle_merge(ibp_task_t *task)
         if ((err = merge_allocation_resource(r, &ma, &ca)) != 0) {
             log_printf(1, "handle_merge: merge_allocation_resource failed on RID %s!  Error=%d\n",
                        r->name, err);
-            unlock_osd_id_pair(ma.id, ca.id);
+            unlock_osd_id_pair(op->mkey.id, op->ckey.id);
             send_cmd_result(task, IBP_E_GENERIC);
             tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: merge_allocation failed! error=%d", err);
             return (global_config->soft_fail);
@@ -269,13 +300,13 @@ int handle_merge(ibp_task_t *task)
     } else {
         log_printf(15, "handle_merge: Bad child refcount! RID=%s  ca.read=%d ca.write=%d\n",
                    r->name, ca.read_refcount, ca.write_refcount);
-        unlock_osd_id_pair(ma.id, ca.id);
+        unlock_osd_id_pair(op->mkey.id, op->ckey.id);
         send_cmd_result(task, IBP_E_GENERIC);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Bad child ref count!");
         return (global_config->soft_fail);
     }
 
-    unlock_osd_id_pair(ma.id, ca.id);
+    unlock_osd_id_pair(op->mkey.id, op->ckey.id);
 
     tbx_monitor_obj_destroy(&(task->mo));
 
@@ -308,13 +339,22 @@ int handle_rename(ibp_task_t *task)
     err = 0;
 
     //** Check the resource **
-    res = resource_lookup(global_config->rl, ibp_rid2str(manage->rid, token));
+    res = resource_lookup(global_config->rl, ibps_rid2str(manage->rid, token));
     if (res == NULL) {          //**Can't find the resource
-        log_printf(1, "handle_allocate: Invalid resource: %s\n", ibp_rid2str(manage->rid, token));
+        log_printf(1, "handle_allocate: Invalid resource: %s\n", ibps_rid2str(manage->rid, token));
         alog_append_ibp_rename(task->myid, -1, 0);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid resource");
         return (global_config->soft_fail);
+    }
+
+    //** Resource is not mounted with manage access
+    if ((resource_get_mode(res) & RES_MODE_MANAGE) == 0) {
+        log_printf(10, "handle_rename: Manage access is disabled RID=%s\n", res->name);
+        alog_append_ibp_rename(task->myid, res->rl_index, 0);
+        send_cmd_result(task, IBP_E_FILE_ACCESS);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Manage access is disabled");
+        return (0);
     }
 
     alog_append_ibp_rename(task->myid, res->rl_index, manage->cap.id);
@@ -323,9 +363,9 @@ int handle_rename(ibp_task_t *task)
 
     //** Get the allocation with the lock enabled ***
     if ((err = get_allocation_by_cap_id_resource(res, MANAGE_CAP, &(manage->cap), &a)) != 0) {
-        log_printf(10, "handle_rename: Invalid cap: %s " LU " rid=%s\n", manage->cap.cap.v, manage->cap.id, res->name);
+        log_printf(10, "handle_rename: Invalid cap: %s " LU " rid=%s\n", "*", manage->cap.id, res->name);
+        unlock_osd_id(manage->cap.id);
         send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
-        unlock_osd_id(a.id);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid cap");
         return (global_config->soft_fail);
     }
@@ -338,13 +378,13 @@ int handle_rename(ibp_task_t *task)
     if ((d = rename_allocation_resource(res, &a)) != 0) {
         log_printf(1, "handle_rename: rename_allocation_resource failed on RID %s!  Error=%d\n",
                    res->name, d);
+        unlock_osd_id(manage->cap.id);
         send_cmd_result(task, IBP_E_GENERIC);
-        unlock_osd_id(a.id);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: rename failed");
         return (global_config->soft_fail);
     }
 
-    unlock_osd_id(a.id);
+    unlock_osd_id(manage->cap.id);
 
     //** Send the result back **
     //** Send the result back **
@@ -353,9 +393,9 @@ int handle_rename(ibp_task_t *task)
              "ibp://%s:%d/%s#%s/" LU "/WRITE "
              "ibp://%s:%d/%s#%s/" LU "/MANAGE \n",
              IBP_OK,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, a.caps[READ_CAP].v, a.id,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, a.caps[WRITE_CAP].v, a.id,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, a.caps[MANAGE_CAP].v, a.id);
+             cap_host(nm), tbx_nm_port_get(nm), res->name, a.caps[READ_CAP].v, a.id,
+             cap_host(nm), tbx_nm_port_get(nm), res->name, a.caps[WRITE_CAP].v, a.id,
+             cap_host(nm), tbx_nm_port_get(nm), res->name, a.caps[MANAGE_CAP].v, a.id);
 
     debug_code(time_t tt = ibp_time_now();)
     debug_printf(1, "handle_rename: before sending result time: %s\n", ctime(&tt));
@@ -397,7 +437,7 @@ int handle_ping(ibp_task_t *task)
     it = resource_list_iterator(global_config->rl);
     while ((r = resource_list_iterator_next(global_config->rl, &it)) != NULL) {
         dt_start = apr_time_now();
-        resource_allocable(r, 0);  //** Dummy call that just uses the RID lock
+        resource_allocable(r);  //** Dummy call that just uses the RID lock
         dt_end = apr_time_now();
         dt = dt_end-dt_start;
         tbx_append_printf(token, &used, sizeof(token), "RID(us):%s start=%lu end=%lu  dt=%lu %lums\n", r->name, dt_start, dt_end, dt, apr_time_as_msec(dt));
@@ -434,8 +474,8 @@ int handle_internal_get_corrupt(ibp_task_t *task)
     int bufsize = 1024 * 4;
     char buffer[bufsize];
     int err;
-    osd_id_t id;
-    osd_off_t n;
+    osd_id_t id, *ids;
+    osd_off_t n, n_max, i;
     osd_iter_t *cit;
     Resource_t *res;
 
@@ -447,31 +487,40 @@ int handle_internal_get_corrupt(ibp_task_t *task)
     err = 0;
 
     //** Check the resource **
-    res = resource_lookup(global_config->rl, ibp_rid2str(arg->rid, buffer));
+    res = resource_lookup(global_config->rl, ibps_rid2str(arg->rid, buffer));
     if (res == NULL) {          //**Can't find the resource
         log_printf(1, "handle_internal_get_corrupt: Invalid resource: %s\n",
-                   ibp_rid2str(arg->rid, buffer));
+                   ibps_rid2str(arg->rid, buffer));
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid resource");
         return (global_config->soft_fail);
     }
 
-    n = osd_get_corrupt_count(res->dev);        //** Get how many are corrupt
+    //** Take the list first so the count sent matches it.  The table can change while it's sent
+    n = 0;
+    n_max = osd_get_corrupt_count(res->dev) + 16;
+    tbx_type_malloc(ids, osd_id_t, n_max);
+    cit = osd_new_corrupt_iterator(res->dev);
+    while (osd_corrupt_iterator_next(cit, &id) == 0) {
+        if (n == n_max) {
+            n_max = 2*n_max;
+            tbx_type_realloc(ids, osd_id_t, n_max);
+        }
+        ids[n] = id;
+        n++;
+    }
+    osd_destroy_corrupt_iterator(cit);
 
     //*** Send back the results ***
     sprintf(buffer, "%d " I64T " \n", IBP_OK, n);
     err = server_ns_write_block(task->ns, task->cmd_timeout, buffer, strlen(buffer));
 
-    //** Now iterate over all the elements
-    if (n > 0) {
-        err = 0;
-        cit = osd_new_corrupt_iterator(res->dev);
-        while ((osd_corrupt_iterator_next(cit, &id) == 0) && (err == 0)) {
-            sprintf(buffer, LU "\n", id);
-            err = server_ns_write_block(task->ns, task->cmd_timeout, buffer, strlen(buffer));
-        }
-        osd_destroy_corrupt_iterator(cit);
+    //** Now send the elements
+    for (i = 0; (i < n) && (err == 0); i++) {
+        sprintf(buffer, LU "\n", ids[i]);
+        err = server_ns_write_block(task->ns, task->cmd_timeout, buffer, strlen(buffer));
     }
+    tbx_free(ids);
 
     debug_printf(1, "handle_internal_get_corrupt: completed\n");
 
@@ -518,10 +567,10 @@ int handle_internal_get_alloc(ibp_task_t *task)
     err = 0;
 
     //** Check the resource **
-    res = resource_lookup(global_config->rl, ibp_rid2str(arg->rid, token));
+    res = resource_lookup(global_config->rl, ibps_rid2str(arg->rid, token));
     if (res == NULL) {          //**Can't find the resource
         log_printf(1, "handle_internal_get_alloc: Invalid resource: %s\n",
-                   ibp_rid2str(arg->rid, token));
+                   ibps_rid2str(arg->rid, token));
         alog_append_internal_get_alloc(task->myid, -1, 0);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid resource");
@@ -552,11 +601,9 @@ int handle_internal_get_alloc(ibp_task_t *task)
 
     nbytes = 0;
     if (arg->offset > -1) {
-        if (arg->len == 0) {
-            nbytes = a.size - arg->offset;
-        } else if (arg->offset > (int64_t) a.size) {
+        if (arg->offset >= (int64_t) a.size) {
             nbytes = 0;
-        } else if ((arg->len + arg->offset) > a.size) {
+        } else if ((arg->len == 0) || (arg->len > (uint64_t)((int64_t)a.size - arg->offset))) {
             nbytes = a.size - arg->offset;
         } else {
             nbytes = arg->len;
@@ -671,24 +718,43 @@ int handle_alias_allocate(ibp_task_t *task)
     err = 0;
 
     //** Check the resource **
-    res = resource_lookup(global_config->rl, ibp_rid2str(pa->rid, token));
+    res = resource_lookup(global_config->rl, ibps_rid2str(pa->rid, token));
     if (res == NULL) {          //**Can't find the resource
-        log_printf(1, "handle_alias_allocate: Invalid resource: %s\n", ibp_rid2str(pa->rid, token));
+        log_printf(1, "handle_alias_allocate: Invalid resource: %s\n", ibps_rid2str(pa->rid, token));
         alog_append_alias_alloc(task->myid, -1, 0, 0, 0, 0);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid resource");
         return (global_config->soft_fail);
     }
 
+    //** Resource is not mounted with manage access
+    if ((resource_get_mode(res) & RES_MODE_MANAGE) == 0) {
+        log_printf(10, "handle_alias_allocate: Manage access is disabled RID=%s\n", res->name);
+        alog_append_alias_alloc(task->myid, -1, 0, 0, 0, 0);
+        send_cmd_result(task, IBP_E_FILE_ACCESS);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Manage access is disabled");
+        return (0);
+    }
+
     lock_osd_id(pa->cap.id);
 
     //** Get the original allocation with the lock ***
     if ((err = get_allocation_by_cap_id_resource(res, MANAGE_CAP, &(pa->cap), &a)) != 0) {
-        log_printf(10, "handle_alias_allocate: Invalid cap: %s " LU " rid=%s\n", pa->cap.cap.v, pa->cap.id, res->name);
+        log_printf(10, "handle_alias_allocate: Invalid cap: %s " LU " rid=%s\n", "*", pa->cap.id, res->name);
         alog_append_alias_alloc(task->myid, -1, 0, 0, 0, 0);
+        unlock_osd_id(pa->cap.id);
         send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
-        unlock_osd_id(a.id);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid cap");
+        return (global_config->soft_fail);
+    }
+
+    //** An alias has no data of its own so it can't be the master of another alias
+    if (a.is_alias) {
+        log_printf(10, "handle_alias_allocate: The cap is an alias: " LU " rid=%s\n", pa->cap.id, res->name);
+        alog_append_alias_alloc(task->myid, -1, 0, 0, 0, 0);
+        unlock_osd_id(pa->cap.id);
+        send_cmd_result(task, IBP_E_INVALID_MANAGE_CAP);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Alias of an alias");
         return (global_config->soft_fail);
     }
 
@@ -703,8 +769,8 @@ int handle_alias_allocate(ibp_task_t *task)
                    "handle_alias_alloc: ALIAS duration > actual allocation! alias= %u alloc = %u\n",
                    pa->expiration, a.expiration);
 
+        unlock_osd_id(pa->cap.id);
         send_cmd_result(task, IBP_E_LONG_DURATION);
-        unlock_osd_id(a.id);
         return (global_config->soft_fail);
     }
 
@@ -713,8 +779,8 @@ int handle_alias_allocate(ibp_task_t *task)
         log_printf(1,
                    "handle_alias_alloc: ALIAS range > actual allocation! alias= " LU " alloc = " LU
                    "\n", epos, a.max_size);
+        unlock_osd_id(pa->cap.id);
         send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
-        unlock_osd_id(a.id);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: ALIAS range > actual allocation");
         return (global_config->soft_fail);
     }
@@ -725,8 +791,8 @@ int handle_alias_allocate(ibp_task_t *task)
         log_printf(1,
                    "handle_alias_alloc: create_allocation_resource failed on RID %s!  Error=%d\n",
                    res->name, d);
+        unlock_osd_id(pa->cap.id);
         send_cmd_result(task, IBP_E_GENERIC);
-        unlock_osd_id(a.id);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: create failed");
         return (global_config->soft_fail);
     }
@@ -743,8 +809,8 @@ int handle_alias_allocate(ibp_task_t *task)
         log_printf(1,
                    "handle_alias_allocate: modify_allocation_resource failed on RID %s!  Error=%d\n",
                    res->name, d);
+        unlock_osd_id(pa->cap.id);
         send_cmd_result(task, IBP_E_GENERIC);
-        unlock_osd_id(a.id);
         return (global_config->soft_fail);
     }
     //** Update the parent timestamp
@@ -752,7 +818,7 @@ int handle_alias_allocate(ibp_task_t *task)
                           alias_alloc.alias_offset, alias_alloc.expiration, alias_alloc.alias_size,
                           alias_alloc.id);
 
-    unlock_osd_id(a.id);
+    unlock_osd_id(pa->cap.id);
 
     //** Send the result back **
     tbx_ns_monitor_t *nm = tbx_ns_monitor_get(task->ns);
@@ -760,9 +826,9 @@ int handle_alias_allocate(ibp_task_t *task)
              "ibp://%s:%d/%s#%s/" LU "/WRITE "
              "ibp://%s:%d/%s#%s/" LU "/MANAGE \n",
              IBP_OK,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, alias_alloc.caps[READ_CAP].v, alias_alloc.id,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, alias_alloc.caps[WRITE_CAP].v, alias_alloc.id,
-             tbx_nm_host_get(nm), tbx_nm_port_get(nm), res->name, alias_alloc.caps[MANAGE_CAP].v, alias_alloc.id);
+             cap_host(nm), tbx_nm_port_get(nm), res->name, alias_alloc.caps[READ_CAP].v, alias_alloc.id,
+             cap_host(nm), tbx_nm_port_get(nm), res->name, alias_alloc.caps[WRITE_CAP].v, alias_alloc.id,
+             cap_host(nm), tbx_nm_port_get(nm), res->name, alias_alloc.caps[MANAGE_CAP].v, alias_alloc.id);
 
     debug_code(time_t tt = ibp_time_now();)
     debug_printf(1, "handle_alias_allocate: before sending result time: %s\n", ctime(&tt));
@@ -816,6 +882,7 @@ int handle_status(ibp_task_t *task)
     uint64_t del_free, exp_free, n_del, n_exp;
     uint64_t bad_count, bad_total_count, ui;
     int base = 1024;
+    int refs, total_refs;
     tbx_ns_timeout_t dt;
     resource_list_iterator_t it;
     Resource_t *r;
@@ -888,6 +955,16 @@ int handle_status(ibp_task_t *task)
                 tbx_stk_strncat(result, buffer, sizeof(result) - 1 - strlen(result), sizeof(result));
             }
         }
+        if (tbx_stack_count(global_config->rl->detaching) > 0) {   //** RIDs still being unmounted
+            snprintf(buffer, sizeof(buffer) - 1, "Detaching RID list: ");
+            tbx_stk_strncat(result, buffer, sizeof(result) - 1 - strlen(result), sizeof(result));
+            tbx_stack_move_to_top(global_config->rl->detaching);
+            while ((prid = (char *) tbx_stack_get_current_data(global_config->rl->detaching)) != NULL) {
+                tbx_stack_move_down(global_config->rl->detaching);
+                snprintf(buffer, sizeof(buffer) - 1, (tbx_stack_get_current_data(global_config->rl->detaching) == NULL) ? "%s\n" : "%s ", prid);
+                tbx_stk_strncat(result, buffer, sizeof(result) - 1 - strlen(result), sizeof(result));
+            }
+        }
         apr_thread_mutex_unlock(global_config->rl->lock);
 
         //** Now do th4e transfer stats
@@ -915,11 +992,11 @@ int handle_status(ibp_task_t *task)
         n_del_total = 0;
         n_exp_total = 0;
         bad_total_count = 0;
-
+        total_refs = 0;
 
         it = resource_list_iterator(global_config->rl);
         while ((r = resource_list_iterator_next(global_config->rl, &it)) != NULL) {
-            r_free = resource_allocable(r, 0);
+            r_free = resource_allocable(r);
             bad_count = resource_get_corrupt_count(r);
             bad_total_count = bad_total_count + bad_count;
 
@@ -951,14 +1028,17 @@ int handle_status(ibp_task_t *task)
             n_exp_total = n_exp_total + n_exp;
 
             ui = resource_get_counter(r);
+            refs = resource_list_refs(global_config->rl, r) - 1;   //** Less the reference this listing holds
+            total_refs += refs;
             snprintf(buffer, sizeof(buffer) - 1,
                      "RID: %s Max: " LU " b (%s) Used: " LU " b (%s) Diff: " LU
                      " b (%s) Free: " LU " b (%s) Allocations: " LU " (" LU
-                     " alias) Corrupt count: " LU " Activity count: " LU " (%s)\n", r->name, r_total,
+                     " alias) Corrupt count: " LU " Activity count: " LU " (%s) References: %d\n", r->name, r_total,
                       tbx_stk_pretty_print_double_with_scale(base, r_total, pp1), r_used,  tbx_stk_pretty_print_double_with_scale(base, r_used, pp2),
                       r_diff,  tbx_stk_pretty_print_double_with_scale(base, r_diff, pp3),
                       r_free,  tbx_stk_pretty_print_double_with_scale(base, r_free, pp4), r_alloc,
-                     r_alias, bad_count, ui,  tbx_stk_pretty_print_double_with_scale(base, (double)ui, pp5));
+                     r_alias, bad_count, ui,  tbx_stk_pretty_print_double_with_scale(base, (double)ui, pp5),
+                     refs);
             tbx_stk_strncat(result, buffer, sizeof(result) - 1 - strlen(result), sizeof(result));
 
             snprintf(buffer, sizeof(buffer) - 1,
@@ -977,12 +1057,12 @@ int handle_status(ibp_task_t *task)
         snprintf(buffer, sizeof(buffer) - 1,
                  "Total resources: %d  Max: " LU " b (%s) Used: " LU " b (%s) Diff: "
                  LU " b (%s) Free: " LU " b (%s) Allocations: " LU " (" LU
-                 " alias)  Corrupt count: " LU "\n", i, total,  tbx_stk_pretty_print_double_with_scale(base, (double)total, pp1),
+                 " alias)  Corrupt count: " LU "  References: %d\n", i, total,  tbx_stk_pretty_print_double_with_scale(base, (double)total, pp1),
                  total_used,  tbx_stk_pretty_print_double_with_scale(base, (double)total_used, pp2),
                  total_diff,  tbx_stk_pretty_print_double_with_scale(base, (double)total_diff, pp3),
                  total_free,  tbx_stk_pretty_print_double_with_scale(base, (double)total_free, pp4),
                  total_alloc, total_alias,
-                 bad_total_count);
+                 bad_total_count, total_refs);
         tbx_stk_strncat(result, buffer, sizeof(result) - 1 - strlen(result), sizeof(result));
 
         snprintf(buffer, sizeof(buffer) - 1,
@@ -1005,7 +1085,7 @@ int handle_status(ibp_task_t *task)
     }
 
     if (strcmp(global_config->server.password, status->password) != 0) {
-        log_printf(10, "handle_status:  Invalid password: %s\n", status->password);
+        log_printf(10, "handle_status:  Invalid password\n");
         send_cmd_result(task, IBP_E_WRONG_PASSWD);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid Password");
         return (global_config->soft_fail);
@@ -1014,33 +1094,38 @@ int handle_status(ibp_task_t *task)
     if (status->subcmd == IBP_ST_RES) {
         alog_append_status_res(task->myid);
 
-        char buffer[2048];
-        char result[2048];
+        char *rlist;
+        int rused, rsize, nlen;
 
-        snprintf(result, sizeof(result), "%d ", IBP_OK);
+        //** The list grows as needed so the line end is always sent
+        rsize = 4096;
+        tbx_type_malloc(rlist, char, rsize);
+        rused = snprintf(rlist, rsize, "%d ", IBP_OK);
         it = resource_list_iterator(global_config->rl);
         while ((r = resource_list_iterator_next(global_config->rl, &it)) != NULL) {
-            snprintf(buffer, sizeof(buffer), "%s ", r->name);
-            tbx_stk_strncat(result, buffer, sizeof(result) - 1 - strlen(result), sizeof(result));
-            result[sizeof(result)-1] = '\0';
+            nlen = strlen(r->name);
+            if ((rused + nlen + 3) > rsize) {   //** Room for the name, a space, the line end and the NUL
+                rsize = 2*rsize + nlen;
+                tbx_type_realloc(rlist, char, rsize);
+            }
+            memcpy(rlist + rused, r->name, nlen);
+            rused += nlen;
+            rlist[rused++] = ' ';
         }
         resource_list_iterator_destroy(global_config->rl, &it);
+        rlist[rused++] = '\n';
+        rlist[rused] = '\0';
 
-        sprintf(buffer, "\n");
-        tbx_stk_strncat(result, buffer, sizeof(result) - 1 - strlen(result), sizeof(result));
-        result[sizeof(result)-1] = '\0';
-
-        log_printf(10, "handle_status: Sending resource list: %s\n", result);
-        server_ns_write_block(task->ns, task->cmd_timeout, result, strlen(result));
+        log_printf(10, "handle_status: Sending resource list: %s\n", rlist);
+        server_ns_write_block(task->ns, task->cmd_timeout, rlist, rused);
+        tbx_free(rlist);
 
         tbx_monitor_obj_destroy(&(task->mo));
         alog_append_cmd_result(task->myid, IBP_OK);
     } else if (status->subcmd == IBP_ST_STATS) {        //** Send the depot stats
         alog_append_status_stats(task->myid, status->start_time);
-        tbx_ns_timeout_t dt;
-        convert_epoch_time2net(&dt, task->cmd_timeout);
         log_printf(10, "handle_status: Sending stats\n");
-        send_stats(task->ns, status->start_time, dt);
+        send_stats(task->ns, status->start_time, task->cmd_timeout);
 
         tbx_monitor_obj_destroy(&(task->mo));
         alog_append_cmd_result(task->myid, IBP_OK);
@@ -1064,7 +1149,7 @@ int handle_status(ibp_task_t *task)
         uint64_t totalused;
         uint64_t soft_alloc, hard_alloc, total_alloc;
 
-        total_alloc = resource_allocable(r, 0);
+        total_alloc = resource_allocable(r);
 
         apr_thread_mutex_lock(r->mutex);
         totalconfigured = r->max_size[ALLOC_TOTAL];
@@ -1073,10 +1158,10 @@ int handle_status(ibp_task_t *task)
             soft_alloc = 0;
             hard_alloc = 0;
         } else {
-            soft_alloc = r->max_size[ALLOC_SOFT] - r->used_space[ALLOC_SOFT];
+            soft_alloc = (r->max_size[ALLOC_SOFT] > r->used_space[ALLOC_SOFT]) ? r->max_size[ALLOC_SOFT] - r->used_space[ALLOC_SOFT] : 0;   //** Nothing left if it's over the limit
             if (soft_alloc > total_alloc)
                 soft_alloc = total_alloc;
-            hard_alloc = r->max_size[ALLOC_HARD] - r->used_space[ALLOC_HARD];
+            hard_alloc = (r->max_size[ALLOC_HARD] > r->used_space[ALLOC_HARD]) ? r->max_size[ALLOC_HARD] - r->used_space[ALLOC_HARD] : 0;
             if (hard_alloc > total_alloc)
                 hard_alloc = total_alloc;
         }
@@ -1193,6 +1278,7 @@ int handle_status(ibp_task_t *task)
 
 int handle_manage(ibp_task_t *task)
 {
+    int reply = IBP_OK, have_reply = 0, send_buf = 0;   //** The reply, sent after the allocation is unlocked
     Cmd_state_t *cmd = &(task->cmd);
     Cmd_manage_t *manage = &(cmd->cargs.manage);
     Allocation_t *a = &(manage->a);
@@ -1223,7 +1309,7 @@ int handle_manage(ibp_task_t *task)
     }
     //** Resource is not mounted with manage access
     if ((resource_get_mode(r) & RES_MODE_MANAGE) == 0) {
-        log_printf(10, "handle_manage: Manage access is disabled cap: %s " LU " RID=%s\n", manage->cap.cap.v,
+        log_printf(10, "handle_manage: Manage access is disabled cap: %s " LU " RID=%s\n", "*",
                    manage->cap.id, r->name);
         alog_append_manage_bad(task->myid, cmd->command, manage->subcmd);
         send_cmd_result(task, IBP_E_FILE_ACCESS);
@@ -1233,7 +1319,7 @@ int handle_manage(ibp_task_t *task)
 
 
     if ((err = get_allocation_by_cap_id_resource(r, MANAGE_CAP, &(manage->cap), a)) != 0) {
-        log_printf(10, "handle_manage: Invalid cap: %s " LU " rid=%s\n", manage->cap.cap.v,
+        log_printf(10, "handle_manage: Invalid cap: %s " LU " rid=%s\n", "*",
                    manage->cap.id, r->name);
         alog_append_manage_bad(task->myid, cmd->command, manage->subcmd);
         send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
@@ -1289,9 +1375,8 @@ int handle_manage(ibp_task_t *task)
 
         if (strcmp(ma.caps[MANAGE_CAP].v, manage->master_cap.cap.v) != 0) {
             log_printf(10,
-                       "handle_manage: Master cap doesn't match with alias read: %s actual: %s  rid=%s ns=%d\n",
-                       manage->master_cap.cap.v, ma.caps[MANAGE_CAP].v, r->name,
-                       tbx_ns_getid(task->ns));
+                       "handle_manage: Master cap doesn't match with alias read for master id=" LU " rid=%s ns=%d\n",
+                       ma.id, r->name, tbx_ns_getid(task->ns));
             alog_append_manage_bad(task->myid, cmd->command, manage->subcmd);
             send_cmd_result(task, IBP_E_INVALID_MANAGE_CAP);
             tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid master cap");
@@ -1307,8 +1392,8 @@ int handle_manage(ibp_task_t *task)
         log_printf(10, "handle_manage: Error reading id after lock_osd_id  id: " LU " rid=%s\n",
                    id, r->name);
         alog_append_manage_bad(task->myid, cmd->command, manage->subcmd);
-        send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         unlock_osd_id(id);
+        send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid cap");
         return (global_config->soft_fail);
     }
@@ -1334,7 +1419,8 @@ int handle_manage(ibp_task_t *task)
                 a->write_refcount = 0;
         } else {
             log_printf(0, "handle_manage: Invalid captype foe IBP_INCR/DECR!\n");
-            err = IBP_E_WRONG_CAP_FORMAT;
+            reply = IBP_E_WRONG_CAP_FORMAT; have_reply = 1;
+            break;
         }
 
         //** Update the manage timestamp
@@ -1349,13 +1435,13 @@ int handle_manage(ibp_task_t *task)
         if ((a->read_refcount == 0) && (a->write_refcount == 0)) {
             remove_allocation_resource(r, OSD_DELETE_ID, a);
         }
-        send_cmd_result(task, err);
-        tbx_monitor_obj_destroy(&(task->mo));
+        reply = err; have_reply = 1;
         break;
     case IBP_TRUNCATE:
         status = IBP_OK;
         if (is_alias == 1) {    //** If this is an IBP_ALIAS_MANAGE call we have different fields
-            if (ma.max_size < (a->alias_offset + manage->new_size - 1)) {
+            if ((manage->new_size < 0) || ((int64_t)a->alias_offset > INT64_MAX - manage->new_size) ||
+                ((int64_t)ma.max_size < ((int64_t)a->alias_offset + manage->new_size))) {
                 status = IBP_E_WOULD_EXCEED_POLICY;
             } else {
                 a->alias_size = manage->new_size;
@@ -1381,12 +1467,16 @@ int handle_manage(ibp_task_t *task)
                                   manage->subcmd, a->reliability, a->expiration, a->max_size, pid);
         }
 
+        if (status != IBP_OK) {     //** Nothing is changed when the request is refused
+            reply = status; have_reply = 1;
+            break;
+        }
         err = modify_allocation_resource(r, a->id, a, 1);
 
         if (err == 0) {
-            send_cmd_result(task, status);
+            reply = status; have_reply = 1;
         } else {
-            send_cmd_result(task, IBP_E_WOULD_EXCEED_POLICY);
+            reply = IBP_E_WOULD_EXCEED_POLICY; have_reply = 1;
         }
         break;
 
@@ -1395,7 +1485,8 @@ int handle_manage(ibp_task_t *task)
         mandatory_change = 0;  //** Default that the change doesn't have to be reflected in the acclocation header
         if (is_alias == 1) {    //** If this is an IBP_ALIAS_MANAGE call we have different fields
             if (manage->new_size > 0) {
-                if ((int64_t) ma.max_size < (manage->offset + manage->new_size - 1)) {
+                if ((manage->offset < 0) || (manage->offset > INT64_MAX - manage->new_size) ||
+                    ((int64_t) ma.max_size < (manage->offset + manage->new_size))) {
                     log_printf(10, "handle_manage: curr_size>new_size! id: " LU " rid=%s\n", id,
                                r->name);
                     status = IBP_E_WOULD_EXCEED_POLICY;
@@ -1466,12 +1557,16 @@ int handle_manage(ibp_task_t *task)
                                   manage->subcmd, a->reliability, a->expiration, a->max_size, pid);
         }
 
+        if (status != IBP_OK) {     //** Nothing is changed when any part of the request is refused
+            reply = status; have_reply = 1;
+            break;
+        }
         err = modify_allocation_resource(r, a->id, a, mandatory_change);
 
         if (err == 0) {
-            send_cmd_result(task, status);
+            reply = status; have_reply = 1;
         } else {
-            send_cmd_result(task, IBP_E_WOULD_EXCEED_POLICY);
+            reply = IBP_E_WOULD_EXCEED_POLICY; have_reply = 1;
         }
 
         break;
@@ -1485,10 +1580,10 @@ int handle_manage(ibp_task_t *task)
                        "handle_manage: poffset=" LU " plen=" LU " a->size=" LU " a->max_size=" LU
                        " ns=%d\n", alias_offset, alias_len, a->size, a->max_size,
                        tbx_ns_getid(task->ns));
-            pmax_size = a->max_size - alias_offset;
+            pmax_size = (a->max_size > alias_offset) ? a->max_size - alias_offset : 0;   //** Nothing if the alias starts past the end
             if (pmax_size > alias_len)
                 pmax_size = alias_len;
-            psize = a->size - alias_offset;
+            psize = (a->size > alias_offset) ? a->size - alias_offset : 0;
             if (psize > alias_len)
                 psize = alias_len;
 
@@ -1502,11 +1597,16 @@ int handle_manage(ibp_task_t *task)
                      a->expiration - ibp_time_now());
         }
 
-        //** Update the manage timestamp
-        update_manage_history(r, a->id, a->is_alias, &(task->ipadd), cmd->command, manage->subcmd,
-                              a->reliability, a->expiration, a->max_size, pid);
+        //** Update the manage timestamp.  IBP_ALIAS_MANAGE records hold the alias offset and size like the other alias records
+        if (cmd->command == IBP_ALIAS_MANAGE) {
+            update_manage_history(r, a->id, a->is_alias, &(task->ipadd), cmd->command, manage->subcmd,
+                                  a->alias_offset, a->expiration, a->alias_size, pid);
+        } else {
+            update_manage_history(r, a->id, a->is_alias, &(task->ipadd), cmd->command, manage->subcmd,
+                                  a->reliability, a->expiration, a->max_size, pid);
+        }
         log_printf(10, "handle_manage: probe results = %s\n", buf);
-        server_ns_write_block(task->ns, task->cmd_timeout, buf, strlen(buf));
+        send_buf = 1;     //** Sent after the unlock
 
         alog_append_cmd_result(task->myid, IBP_OK);
         break;
@@ -1516,6 +1616,13 @@ int handle_manage(ibp_task_t *task)
     log_printf(10, "handle_manage: Sucessfully processed manage command\n");
 
     unlock_osd_id(a->id);
+
+    //** The reply is sent after the unlock so a client that's slow to read it can't hold the allocation lock
+    if (send_buf == 1) {
+        server_ns_write_block(task->ns, task->cmd_timeout, buf, strlen(buf));
+    } else if (have_reply == 1) {
+        send_cmd_result(task, reply);
+    }
 
     tbx_monitor_obj_destroy(&(task->mo));
 
@@ -1564,9 +1671,9 @@ int handle_rid_bulk_warm(ibp_task_t *task)
 
     //** Validate the new duration
     if (args->new_duration > (ibp_time_now() + r->max_duration)) {
-        log_printf(10, "handle_manage: Duration > max_duration rid=%s\n", r->name);
+        log_printf(10, "handle_rid_bulk_warm: Duration > max_duration rid=%s\n", r->name);
         alog_append_manage_bad(task->myid, cmd->command, IBP_CHNG);
-        send_cmd_result(task, IBP_E_FILE_ACCESS);
+        send_cmd_result(task, IBP_E_WOULD_EXCEED_POLICY);
         err = global_config->soft_fail;
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Duration > max_duration");
         goto cleanup;
@@ -1649,17 +1756,25 @@ int handle_validate_chksum(ibp_task_t *task)
     if (w->r == NULL) {
         log_printf(10, "handle_validate_chksum:  Invalid RID :%s  tid=" LU "\n", w->crid,
                    task->tid);
-        alog_append_write(task->myid, cmd->command, w->r->rl_index, pid, id, w->iovec.vec[0].off,
-                          w->iovec.vec[0].len);
         alog_append_validate_get_chksum(task->myid, cmd->command, -1, 0, 0);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid resource");
         return (global_config->soft_fail);
     }
 
+    //** Validating reads the allocation and correcting errors writes it
+    if (((resource_get_mode(w->r) & RES_MODE_READ) == 0) ||
+        ((w->iovec.total_len != 0) && ((resource_get_mode(w->r) & RES_MODE_WRITE) == 0))) {
+        log_printf(10, "handle_validate_chksum: Access is disabled RID=%s correct_errors=" I64T "\n", w->r->name, w->iovec.total_len);
+        alog_append_validate_get_chksum(task->myid, cmd->command, w->r->rl_index, 0, 0);
+        send_cmd_result(task, ((resource_get_mode(w->r) & RES_MODE_READ) == 0) ? IBP_E_FILE_READ : IBP_E_FILE_WRITE);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Access is disabled");
+        return (0);
+    }
+
     if ((err = get_allocation_by_cap_id_resource(w->r, MANAGE_CAP, &(w->cap), a)) != 0) {
         log_printf(10, "handle_validate_chksum: Invalid cap: %s " LU " for resource = %s  tid=" LU "\n",
-                   w->cap.cap.v, w->cap.id, w->r->name, task->tid);
+                   "*", w->cap.id, w->r->name, task->tid);
         alog_append_validate_get_chksum(task->myid, cmd->command, w->r->rl_index, 0, 0);
         send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid cap");
@@ -1698,10 +1813,10 @@ int handle_validate_chksum(ibp_task_t *task)
     alog_append_validate_get_chksum(task->myid, cmd->command, w->r->rl_index, apid, aid);
 
     //** Can only chksum  alias allocation is for the whole allocation
-    if ((alias_offset != 0) && (alias_len != 0)) {
+    if ((alias_offset != 0) || (alias_len < (ibp_off_t)a->max_size)) {
         log_printf(10,
                    "handle_validate_chksum: Attempt to validate an alias allocation without full access! cap: %s " LU " r = %s  tid="
-                   LU "\n", w->cap.cap.v, w->cap.id,  w->r->name, task->tid);
+                   LU "\n", "*", w->cap.id,  w->r->name, task->tid);
         send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Don't have full access on cap");
         return (global_config->soft_fail);
@@ -1763,9 +1878,18 @@ int handle_get_chksum(ibp_task_t *task)
         return (global_config->soft_fail);
     }
 
+    //** Resource is not mounted with read access
+    if ((resource_get_mode(w->r) & RES_MODE_READ) == 0) {
+        log_printf(10, "handle_get_chksum: Read access is disabled RID=%s\n", w->r->name);
+        alog_append_validate_get_chksum(task->myid, cmd->command, w->r->rl_index, 0, 0);
+        send_cmd_result(task, IBP_E_FILE_READ);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Read access is disabled");
+        return (0);
+    }
+
     if ((err = get_allocation_by_cap_id_resource(w->r, MANAGE_CAP, &(w->cap), a)) != 0) {
         log_printf(10, "handle_get_chksum: Invalid cap: %s " LU " for resource = %s  tid=" LU "\n",
-                   w->cap.cap.v, w->cap.id, w->r->name, task->tid);
+                   "*", w->cap.id, w->r->name, task->tid);
         alog_append_validate_get_chksum(task->myid, cmd->command, w->r->rl_index, 0, 0);
         send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid cap");
@@ -1805,10 +1929,10 @@ int handle_get_chksum(ibp_task_t *task)
     alog_append_validate_get_chksum(task->myid, cmd->command, w->r->rl_index, apid, aid);
 
     //** Can only chksum  alias allocation is for the whole allocation
-    if ((alias_offset != 0) && (alias_len != 0)) {
+    if ((alias_offset != 0) || (alias_len < (ibp_off_t)a->max_size)) {
         log_printf(10,
                    "handle_get_chksum: Attempt to validate an alias allocation without full access! cap: %s " LU " r = %s  tid="
-                   LU "\n", w->cap.cap.v, w->cap.id, w->r->name, task->tid);
+                   LU "\n", "*", w->cap.id, w->r->name, task->tid);
         send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Don't have full access on cap");
         return (global_config->soft_fail);
@@ -1816,7 +1940,7 @@ int handle_get_chksum(ibp_task_t *task)
     //** Get the chksum information
     err = get_allocation_chksum_info(w->r, a->id, &cs_type, &nblocks, &blocksize);
     if (err != 0) {             //** No chksum stored
-        log_printf(10, "handle_get_chksum: No chksum info. cap: %s " LU " r = %s tid=" LU "\n", w->cap.cap.v, w->cap.id,
+        log_printf(10, "handle_get_chksum: No chksum info. cap: %s " LU " r = %s tid=" LU "\n", "*", w->cap.id,
                    w->r->name, task->tid);
         send_cmd_result(task, IBP_E_CHKSUM);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR:No chksum info");
@@ -1846,11 +1970,10 @@ int handle_get_chksum(ibp_task_t *task)
     }
     //** Now stream the chksum data back
 //  nblocks++;  //** Add it back in for the loop
-    nbuf = nblocks * cs_size;
-    nbuf = bufsize / nbuf;
+    nbuf = bufsize / cs_size;   //** Chksums that fit in the buffer
     csbytes = nbuf * cs_size;
 
-    for (i = 1; i < nblocks; i = i + nbuf) {
+    for (i = 1; i <= nblocks; i = i + nbuf) {      //** Block 0 is the header so the data blocks are 1..nblocks
         start_block = i;
         end_block = i + nbuf - 1;
         if (end_block > nblocks)
@@ -1893,6 +2016,20 @@ int handle_get_chksum(ibp_task_t *task)
 //
 //*****************************************************************
 
+//*****************************************************************
+// _alias_shift - Moves an offset into the master allocation.  Returns 1 if
+//     the offset is negative or the shifted range would overflow.
+//*****************************************************************
+
+static int _alias_shift(ibp_off_t *off, ibp_off_t len, ibp_off_t alias_offset)
+{
+    if ((*off < 0) || (len < 0) || (alias_offset < 0)) return(1);
+    if (*off > INT64_MAX - alias_offset) return(1);
+    *off += alias_offset;
+    if (*off > INT64_MAX - len) return(1);
+    return(0);
+}
+
 int handle_write(ibp_task_t *task)
 {
     Cmd_state_t *cmd = &(task->cmd);
@@ -1931,7 +2068,7 @@ int handle_write(ibp_task_t *task)
     }
     //** Resource is not mounted with write access
     if ((resource_get_mode(w->r) & RES_MODE_WRITE) == 0) {
-        log_printf(10, "handle_write: Write access is disabled cap: %s " LU " RID=%s\n", w->cap.cap.v,
+        log_printf(10, "handle_write: Write access is disabled cap: %s " LU " RID=%s\n", "*",
                    w->cap.id, w->r->name);
         alog_append_write(task->myid, cmd->command, w->r->rl_index, 0, 0, w->iovec.vec[0].off,
                           w->iovec.vec[0].len);
@@ -1941,7 +2078,7 @@ int handle_write(ibp_task_t *task)
     }
 
     if ((err = get_allocation_by_cap_id_resource(w->r, WRITE_CAP, &(w->cap), a)) != 0) {
-        log_printf(10, "handle_write: Invalid cap: %s " LU " for resource = %s  tid=" LU "\n", w->cap.cap.v,
+        log_printf(10, "handle_write: Invalid cap: %s " LU " for resource = %s  tid=" LU "\n", "*",
                    w->cap.id, w->r->name, task->tid);
         alog_append_write(task->myid, cmd->command, w->r->rl_index, 0, 0, w->iovec.vec[0].off,
                           w->iovec.vec[0].len);
@@ -1994,7 +2131,7 @@ int handle_write(ibp_task_t *task)
     if ((append_mode == 1) && (alias_offset != 0) && (alias_len != 0)) {
         log_printf(10,
                    "handle_write: Attempt to append to an allocation with a alias cap without full access! cap: %s " LU " r = %s tid="
-                   LU "\n", w->cap.cap.v, w->cap.id, w->r->name, task->tid);
+                   LU "\n", "*", w->cap.id, w->r->name, task->tid);
         send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
         return (global_config->soft_fail);
@@ -2002,14 +2139,19 @@ int handle_write(ibp_task_t *task)
     }
     //** Cycle through each off/len combination
     for (i = 0; i < w->iovec.n; i++) {
-        w->iovec.vec[i].off += alias_offset;
+        if (_alias_shift(&(w->iovec.vec[i].off), w->iovec.vec[i].len, alias_offset) != 0) {
+            log_printf(10, "handle_write: Bad range! id=" LU " i=%d off=" I64T " len=" I64T "\n", w->cap.id, i, w->iovec.vec[i].off, w->iovec.vec[i].len);
+            send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
+            tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
+            return (global_config->soft_fail);
+        }
         off = w->iovec.vec[i].off;
         len = w->iovec.vec[i].len;
 
         if (((off + len) > (int64_t) a->max_size) && (a->type == IBP_BYTEARRAY)) {
             log_printf(10,
                        "handle_write: Attempt to write beyond end of allocation! cap: %s " LU " r = %s i=%d off="
-                       LU " len=" LU "  tid=" LU "\n", w->cap.cap.v, w->cap.id, w->r->name, i, off, len,
+                       LU " len=" LU "  tid=" LU "\n", "*", w->cap.id, w->r->name, i, off, len,
                        task->tid);
             send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
             tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
@@ -2020,7 +2162,7 @@ int handle_write(ibp_task_t *task)
         if (((off + len) > alias_end) && (a->type == IBP_BYTEARRAY)) {
             log_printf(10,
                        "handle_write: Attempt to write beyond end of alias range! cap: %s " LU " r = %s  i=%d off="
-                       I64T " len=" I64T " poff = " I64T " plen= " I64T " tid=" LU "\n", w->cap.cap.v,
+                       I64T " len=" I64T " poff = " I64T " plen= " I64T " tid=" LU "\n", "*",
                        w->cap.id, w->r->name, i, off, len, alias_offset, alias_len, task->tid);
             send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
             tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
@@ -2190,7 +2332,7 @@ int handle_read(ibp_task_t *task)
     }
     //** Resource is not mounted with read access
     if ((resource_get_mode(r->r) & RES_MODE_READ) == 0) {
-        log_printf(10, "handle_read: Read access is disabled cap: %s " LU " RID=%s\n", r->cap.cap.v,
+        log_printf(10, "handle_read: Read access is disabled cap: %s " LU " RID=%s\n", "*",
                    r->cap.id, r->r->name);
         alog_append_read(task->myid, r->r->rl_index, 0, 0, r->iovec.vec[0].off,
                          r->iovec.vec[0].len);
@@ -2200,7 +2342,7 @@ int handle_read(ibp_task_t *task)
     }
 
     if ((err = get_allocation_by_cap_id_resource(r->r, READ_CAP, &(r->cap), a)) != 0) {
-        log_printf(10, "handle_read: Invalid cap: %s " LU " for resource = %s\n", r->cap.cap.v,
+        log_printf(10, "handle_read: Invalid cap: %s " LU " for resource = %s\n", "*",
                    r->cap.id, r->r->name);
         alog_append_read(task->myid, r->r->rl_index, 0, 0, r->iovec.vec[0].off,
                          r->iovec.vec[0].len);
@@ -2245,14 +2387,19 @@ int handle_read(ibp_task_t *task)
 
     //** Validate the reading range **
     for (i = 0; i < r->iovec.n; i++) {
-        r->iovec.vec[i].off += alias_offset;
+        if (_alias_shift(&(r->iovec.vec[i].off), r->iovec.vec[i].len, alias_offset) != 0) {
+            log_printf(10, "handle_read: Bad range! id=" LU " i=%d off=" I64T " len=" I64T "\n", r->cap.id, i, r->iovec.vec[i].off, r->iovec.vec[i].len);
+            send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
+            tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
+            return (global_config->soft_fail);
+        }
         off = r->iovec.vec[i].off;
         len = r->iovec.vec[i].len;
 
         if (((off + len) > (int64_t) a->max_size) && (a->type == IBP_BYTEARRAY)) {
             log_printf(10,
                        "handle_read: Attempt to read beyond end of allocation! cap: %s " LU " r = %s i=%d off="
-                       LU " len=" LU "\n", r->cap.cap.v, r->cap.id, r->r->name, i, off, len);
+                       LU " len=" LU "\n", "*", r->cap.id, r->r->name, i, off, len);
             send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
             tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
             return (0);
@@ -2262,7 +2409,7 @@ int handle_read(ibp_task_t *task)
         if (((off + len) > alias_end) && (a->type == IBP_BYTEARRAY)) {
             log_printf(10,
                        "handle_read: Attempt to write beyond end of alias range! cap: %s " LU " r = %s i=%d off="
-                       I64T " len=" I64T " poff = " I64T " plen= " I64T " tid=" LU "\n", r->cap.cap.v,
+                       I64T " len=" I64T " poff = " I64T " plen= " I64T " tid=" LU "\n", "*",
                        r->cap.id, r->r->name, i, off, len, alias_offset, alias_len, task->tid);
             send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
             tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
@@ -2272,7 +2419,7 @@ int handle_read(ibp_task_t *task)
         if (((off + len) > (int64_t) a->size) && (a->type == IBP_BYTEARRAY)) {
             log_printf(10,
                        "handle_read: Not enough data! cap: %s " LU " r = %s i=%d off=" LU " alen=" LU
-                       " curr_size=" LU "\n", r->cap.cap.v, r->cap.id, r->r->name, i, off, len, a->size);
+                       " curr_size=" LU "\n", "*", r->cap.id, r->r->name, i, off, len, a->size);
             send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
             tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
             return (0);
@@ -2370,12 +2517,12 @@ int handle_read(ibp_task_t *task)
 //     if rem_offset < 0 then the data is appended
 //*****************************************************************
 
-int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, int rem_offset, osd_id_t rpid)
+int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, ibp_off_t rem_offset, osd_id_t rpid)
 {
     Cmd_state_t *cmd = &(task->cmd);
     Cmd_read_t *r = &(cmd->cargs.read);
     Allocation_t *a = &(r->a);
-    int alias_end, cmode;
+    int cmode, rem_is_alias, rem_append;
     int err, finished;
     int src_state, dest_state;
     osd_fd_t *src_fd, *dest_fd;
@@ -2383,27 +2530,27 @@ int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, int rem_offse
     Allocation_t rem_a, temp_a;
     Allocation_t *src_a, *dest_a;
     osd_id_t wpid, did;
+    ibp_off_t ralias_offset, ralias_len, len;
     char dcrid[128];
     char *bstate;
     rid_t drid;
     cap_id_t dcap;
 
-    log_printf(10, "same_depot_copy: Starting to process command ns=%d rem_cap=%s\n",
-               tbx_ns_getid(task->ns), rem_cap);
-    alias_end = -1;
+    log_printf(10, "same_depot_copy: Starting to process command ns=%d\n", tbx_ns_getid(task->ns));
+    len = r->iovec.vec[0].len;
 
     //** Get the RID and key...... the format is RID#key
     char *tmp;
     dcrid[sizeof(dcrid) - 1] = '\0';
     tmp = tbx_stk_string_token(rem_cap, "#", &bstate, &finished);
-    if (ibp_str2rid(tmp, &(drid)) != 0) {
+    if (ibps_str2rid(tmp, &(drid)) != 0) {
         log_printf(1, "same_depot_copy: Bad RID: %s\n", tmp);
         send_cmd_result(task, IBP_E_INVALID_RID);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid resource");
         cmd->state = CMD_STATE_FINISHED;
         return (0);
     }
-    ibp_rid2str(drid, dcrid);
+    ibps_rid2str(drid, dcrid);
 
     //** Get the write key
     dcap.cap.v[sizeof(dcap.cap.v) - 1] = '\0';
@@ -2433,8 +2580,16 @@ int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, int rem_offse
     if ((cmd->command == IBP_PULL) || (cmd->command == IBP_PULL_CHKSUM))
         cmode = READ_CAP;
 
+    //** The remote RID has to allow what's done to it: written for a push and read for a pull
+    if ((resource_get_mode(rem_r) & ((cmode == WRITE_CAP) ? RES_MODE_WRITE : RES_MODE_READ)) == 0) {
+        log_printf(10, "same_depot_copy: %s access is disabled on RID=%s\n", (cmode == WRITE_CAP) ? "Write" : "Read", rem_r->name);
+        send_cmd_result(task, (cmode == WRITE_CAP) ? IBP_E_FILE_WRITE : IBP_E_FILE_READ);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: remote RID access is disabled");
+        return (0);
+    }
+
     if ((err = get_allocation_by_cap_id_resource(rem_r, cmode, &(dcap), &rem_a)) != 0) {
-        log_printf(10, "same_depot_copy: Invalid destcap: %s for resource = %s\n", dcap.cap.v,
+        log_printf(10, "same_depot_copy: Invalid destcap: %s for resource = %s\n", "*",
                    rem_r->name);
         send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid cap");
@@ -2444,17 +2599,23 @@ int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, int rem_offse
     wpid = rem_a.id;
     did = rem_a.id;
 
-    //*** ALIAS cap so load the master **
-    if (rem_a.is_alias) {
-        if ((rem_a.alias_offset > 0) && (rem_offset < 0)) {     //** This is an append but the alias can't do it
+    //*** ALIAS cap so keep its range and load the master **
+    rem_is_alias = rem_a.is_alias;
+    ralias_offset = 0;
+    ralias_len = 0;
+    rem_append = (rem_offset < 0) ? 1 : 0;
+    if (rem_is_alias) {
+        if ((rem_a.alias_offset > 0) && (rem_append == 1)) {     //** This is an append but the alias can't do it
             log_printf(10,
                        "same_depot_copy: destcap: %s on resource = %s is a alias with offset=" LU
-                       "\n", dcap.cap.v, rem_r->name, rem_a.alias_offset);
+                       "\n", "*", rem_r->name, rem_a.alias_offset);
             send_cmd_result(task, IBP_E_CAP_ACCESS_DENIED);
+            tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: append to an alias with an offset");
             return (0);
         }
 
-        alias_end = rem_a.alias_offset + rem_a.alias_size;
+        ralias_offset = rem_a.alias_offset;
+        ralias_len = rem_a.alias_size;
         did = rem_a.alias_id;
     }
 
@@ -2462,40 +2623,38 @@ int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, int rem_offse
 
     //*** Now get the true allocation ***
     if ((err = get_allocation_resource(rem_r, did, &rem_a)) != 0) {
-        log_printf(10, "same_depot_copy: Invalid destcap: %s for resource = %s\n", dcap.cap.v,
+        log_printf(10, "same_depot_copy: Invalid destcap: %s for resource = %s\n", "*",
                    rem_r->name);
-        send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         unlock_osd_id(did);
+        send_cmd_result(task, IBP_E_CAP_NOT_FOUND);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Invalid cap");
         return (0);
     }
 
-    if (rem_offset < 0)
-        rem_offset = rem_a.size;        //** This is an append copy
+    if (rem_is_alias && (ralias_len == 0))
+        ralias_len = rem_a.max_size - ralias_offset;     //** The alias goes to the end of the master
 
-    if (rem_a.is_alias) {
-        rem_offset = rem_offset + rem_a.alias_offset;   //** Tweak the offset based on the alias bounds
-
-        //** Validate the alias writing range **
-        if (((rem_offset + r->iovec.vec[0].len) > alias_end) && (rem_a.type == IBP_BYTEARRAY)) {
-            log_printf(10,
-                       "same_depot_copy: Attempt to write beyond end of alias allocation! cap: %s r = %s off=%d len="
-                       LU "\n", dcap.cap.v, rem_r->name, rem_offset, r->iovec.vec[0].len);
-            send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
-            unlock_osd_id(did);
-            tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
-            return (0);
-        }
-
+    //** Move the offset into the master.  An append goes at the master's end
+    err = 0;
+    if (rem_append == 1) {
+        rem_offset = rem_a.size;
+        if ((len < 0) || (rem_offset > INT64_MAX - len)) err = 1;
+    } else {
+        err = _alias_shift(&rem_offset, len, ralias_offset);
     }
-    //** Validate the writing/reading range **
-    if (((rem_offset + r->iovec.vec[0].len) > (int64_t) rem_a.max_size)
-        && (rem_a.type == IBP_BYTEARRAY)) {
+    if ((err == 0) && rem_is_alias && (rem_a.type == IBP_BYTEARRAY)) {    //** Validate the alias range
+        if ((ralias_len < 0) || (rem_offset < ralias_offset) || (rem_offset + len > ralias_offset + ralias_len)) err = 1;   //** An append has to start inside the alias too
+    }
+    if ((err == 0) && (rem_a.type == IBP_BYTEARRAY)) {    //** The master's range, and for a pull there has to be data
+        if ((rem_offset + len) > (int64_t) rem_a.max_size) err = 1;
+        if ((cmode == READ_CAP) && ((rem_offset + len) > (int64_t) rem_a.size)) err = 1;
+    }
+    if (err != 0) {
         log_printf(10,
-                   "same_depot_copy: Attempt to write beyond end of allocation! cap: %s r = %s off=%d len="
-                   LU "\n", dcap.cap.v, rem_r->name, rem_offset, r->iovec.vec[0].len);
-        send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
+                   "same_depot_copy: Attempt to go past the remote allocation or alias! cap: %s r = %s off=" I64T " len="
+                   I64T " alias_offset=" I64T " alias_len=" I64T "\n", "*", rem_r->name, rem_offset, len, ralias_offset, ralias_len);
         unlock_osd_id(did);
+        send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
         return (0);
     }
@@ -2504,7 +2663,7 @@ int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, int rem_offse
 
 //---------------
     //*** Now do the copy ***
-    int soff, doff, src_off, dest_off;
+    ibp_off_t soff, doff, src_off, dest_off;
     osd_id_t spid, dpid;
     if (r->transfer_dir == IBP_PULL) {
         src_a = &rem_a;
@@ -2547,13 +2706,15 @@ int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, int rem_offse
         return (global_config->soft_fail);
     }
 
-    log_printf(15, "same_depot_copy: rem_offset=%d r->offset=" OT " ns=%d\n", rem_offset,
+    log_printf(15, "same_depot_copy: rem_offset=" I64T " r->offset=" OT " ns=%d\n", rem_offset,
                r->iovec.vec[0].off, tbx_ns_getid(task->ns));
 
     err =
         disk_to_disk_copy(src_r, src_a->id, soff, dest_r, dest_a->id, doff, r->iovec.vec[0].len,
                           task->cmd_timeout);
     if (err != IBP_OK) {
+        close_allocation(src_r, src_fd);
+        close_allocation(dest_r, dest_fd);
         send_cmd_result(task, err);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: disk_to_disk_copy error");
         cmd->state = CMD_STATE_FINISHED;
@@ -2586,7 +2747,7 @@ int same_depot_copy(ibp_task_t *task, char *rem_cap, char *rem_id, int rem_offse
                          r->iovec.vec[0].len, dpid);
 
     err = get_allocation_resource(dest_r, dest_a->id, &temp_a);
-    log_printf(15, "same_depot_copy: ns=%d dest->size=" LU " doff=%d\n", tbx_ns_getid(task->ns),
+    log_printf(15, "same_depot_copy: ns=%d dest->size=" LU " doff=" I64T "\n", tbx_ns_getid(task->ns),
                rem_a.size, doff);
     if (err == 0) {
         if (doff > (int64_t) temp_a.size) {
@@ -2684,8 +2845,19 @@ int handle_copy(ibp_task_t *task)
     if ((cmd->command == IBP_PULL) || (cmd->command == IBP_PULL_CHKSUM))
         cmode = WRITE_CAP;
 
+    //** The local RID has to allow what's done to it: read for a send or push and written for a pull
+    if ((resource_get_mode(r->r) & ((cmode == WRITE_CAP) ? RES_MODE_WRITE : RES_MODE_READ)) == 0) {
+        log_printf(10, "handle_copy: %s access is disabled on RID=%s\n", (cmode == WRITE_CAP) ? "Write" : "Read", r->r->name);
+        alog_append_dd_copy(cmd->command, task->myid, r->r->rl_index, 0, 0, r->iovec.vec[0].len, 0,
+                            0, r->write_mode, r->ctype, r->path, 0, AF_INET, addr, r->remote_cap,
+                            "");
+        send_cmd_result(task, (cmode == WRITE_CAP) ? IBP_E_FILE_WRITE : IBP_E_FILE_READ);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: RID access is disabled");
+        return (0);
+    }
+
     if ((err = get_allocation_by_cap_id_resource(r->r, cmode, &(r->cap), a)) != 0) {
-        log_printf(10, "handle_copy: Invalid cap: %s " LU " for resource = %s\n", r->cap.cap.v, r->cap.id, r->r->name);
+        log_printf(10, "handle_copy: Invalid cap: %s " LU " for resource = %s\n", "*", r->cap.id, r->r->name);
         alog_append_dd_copy(cmd->command, task->myid, r->r->rl_index, 0, 0, r->iovec.vec[0].len, 0,
                             0, r->write_mode, r->ctype, r->path, 0, AF_INET, addr, r->remote_cap,
                             "");
@@ -2723,14 +2895,23 @@ int handle_copy(ibp_task_t *task)
     //** Validate the reading or writing range for the local allocation **
     if (((cmd->command == IBP_PULL) || (cmd->command == IBP_PULL_CHKSUM)) && (r->write_mode == 1)) {
         r->iovec.vec[0].off = a->size;  //** PULL with append
-    } else {
-        r->iovec.vec[0].off += alias_offset;
+    } else if (_alias_shift(&(r->iovec.vec[0].off), r->iovec.vec[0].len, alias_offset) != 0) {
+        log_printf(10, "handle_copy: Bad range! id=" LU " off=" I64T " len=" I64T "\n", r->cap.id, r->iovec.vec[0].off, r->iovec.vec[0].len);
+        send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
+        return (global_config->soft_fail);
+    }
+    if (r->iovec.vec[0].off < alias_offset) {   //** An append through an alias has to start inside it
+        log_printf(10, "handle_copy: Append starts before the alias! id=" LU " off=" I64T " alias_offset=" I64T "\n", r->cap.id, r->iovec.vec[0].off, alias_offset);
+        send_cmd_result(task, IBP_E_WOULD_EXCEED_LIMIT);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: IBP_E_WOULD_EXCEED_LIMIT");
+        return (global_config->soft_fail);
     }
     if (((r->iovec.vec[0].off + r->iovec.vec[0].len) > (int64_t) a->max_size)
         && (a->type == IBP_BYTEARRAY)) {
         log_printf(10,
                    "handle_copy: Attempt to read beyond end of allocation! cap: %s " LU " r = %s off=" LU
-                   " len=" LU "\n", r->cap.cap.v, r->cap.id, r->r->name, r->iovec.vec[0].off, r->iovec.vec[0].len);
+                   " len=" LU "\n", "*", r->cap.id, r->r->name, r->iovec.vec[0].off, r->iovec.vec[0].len);
         alog_append_dd_copy(cmd->command, task->myid, r->r->rl_index, apid, aid,
                             r->iovec.vec[0].len, r->iovec.vec[0].off, r->remote_offset,
                             r->write_mode, r->ctype, r->path, 0, AF_INET, addr, r->remote_cap, "");
@@ -2743,7 +2924,7 @@ int handle_copy(ibp_task_t *task)
     if (((r->iovec.vec[0].off + r->iovec.vec[0].len) > alias_end) && (a->type == IBP_BYTEARRAY)) {
         log_printf(10,
                    "handle_copy: Attempt to write beyond end of alias range! cap: %s " LU " r = %s off="
-                   I64T " len=" I64T " poff = " I64T " plen= " I64T " tid=" LU "\n", r->cap.cap.v, r->cap.id,
+                   I64T " len=" I64T " poff = " I64T " plen= " I64T " tid=" LU "\n", "*", r->cap.id,
                    r->r->name, r->iovec.vec[0].off, r->iovec.vec[0].len, alias_offset, alias_len,
                    task->tid);
         alog_append_dd_copy(cmd->command, task->myid, r->r->rl_index, apid, aid,
@@ -2759,7 +2940,7 @@ int handle_copy(ibp_task_t *task)
             && (a->type == IBP_BYTEARRAY)) {
             log_printf(10,
                        "handle_copy: Not enough data! cap: %s " LU " r = %s off=" LU " alen=" LU
-                       " curr_size=" LU "\n", r->cap.cap.v, r->cap.id, r->r->name, r->iovec.vec[0].off,
+                       " curr_size=" LU "\n", "*", r->cap.id, r->r->name, r->iovec.vec[0].off,
                        r->iovec.vec[0].len, a->size);
             alog_append_dd_copy(cmd->command, task->myid, r->r->rl_index, apid, aid,
                                 r->iovec.vec[0].len, r->iovec.vec[0].off, r->remote_offset,
@@ -2774,31 +2955,46 @@ int handle_copy(ibp_task_t *task)
     log_printf(15, "iovec->n=%d off=" OT " len=" OT " cumulative_len=" OT "\n", iov->n,
                iov->vec[0].off, iov->vec[0].len, iov->vec[0].cumulative_len);
 
-    //*** Parse the remote cap for the host/port
+    //*** Parse the remote cap, ibp://host:port/key/typekey/..., for the host/port
     int fin, rport;
     char *bstate;
     char *rhost;
     char *temp = tbx_stk_strdup(r->remote_cap);
-    rhost = tbx_stk_string_token(temp, "/", &bstate, &fin);     //** gets the ibp:/
-    rhost = tbx_stk_string_token(NULL, ":", &bstate, &fin);     //** This should be the host name
-    rhost = &(rhost[1]);        //** Skip the extra "/"
-    sscanf(tbx_stk_string_token(NULL, "/", &bstate, &fin), "%d", &rport);
-    strncpy(key, tbx_stk_string_token(NULL, "/", &bstate, &fin), sizeof(key) - 1);
-    key[sizeof(key) - 1] = '\0';
-    strncpy(typekey, tbx_stk_string_token(NULL, "/", &bstate, &fin), sizeof(typekey) - 1);
-    typekey[sizeof(typekey) - 1] = '\0';
+    rport = -1;
+    key[0] = typekey[0] = '\0';
+    rhost = NULL;
+    if (strncmp(temp, "ibp://", 6) == 0) {
+        rhost = tbx_stk_string_token(temp, "/", &bstate, &fin);     //** gets the ibp:/
+        rhost = tbx_stk_string_token(NULL, ":", &bstate, &fin);     //** This should be the host name
+        rhost = ((rhost[0] == '/') && (rhost[1] != '\0')) ? &(rhost[1]) : NULL;     //** Skip the extra "/"
+        if (sscanf(tbx_stk_string_token(NULL, "/", &bstate, &fin), "%d", &rport) != 1) rport = -1;
+        strncpy(key, tbx_stk_string_token(NULL, "/", &bstate, &fin), sizeof(key) - 1);
+        key[sizeof(key) - 1] = '\0';
+        strncpy(typekey, tbx_stk_string_token(NULL, "/", &bstate, &fin), sizeof(typekey) - 1);
+        typekey[sizeof(typekey) - 1] = '\0';
+    }
+    if ((rhost == NULL) || (rport <= 0) || (rport > 65535) || (key[0] == '\0') || (typekey[0] == '\0')) {
+        log_printf(10, "handle_copy: Bad remote cap\n");
+        alog_append_dd_copy(cmd->command, task->myid, r->r->rl_index, apid, aid,
+                            r->iovec.vec[0].len, r->iovec.vec[0].off, r->remote_offset,
+                            r->write_mode, r->ctype, r->path, 0, AF_INET, addr, "", "");
+        send_cmd_result(task, IBP_E_WRONG_CAP_FORMAT);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Bad remote cap");
+        tbx_free(temp);
+        return (0);
+    }
 
     tbx_dnsc_lookup(rhost, addr, NULL);
     alog_append_dd_copy(cmd->command, task->myid, r->r->rl_index, apid, aid, r->iovec.vec[0].len,
                         r->iovec.vec[0].off, r->remote_offset, r->write_mode, r->ctype, r->path,
                         rport, AF_INET, addr, key, typekey);
 
-    log_printf(15, "handle_copy: rhost=%s rport=%d cap=%s key=%s typekey=%s\n", rhost, rport,
-               r->remote_cap, key, typekey);
+    log_printf(15, "handle_copy: rhost=%s rport=%d\n", rhost, rport);
 
-    //** check if it's a copy to myself
+    //** check if it's a copy to myself.  Caps made through a 0.0.0.0 interface carry this host's name
     for (i = 0; i < global_config->server.n_iface; i++) {
-        if ((strcmp(rhost, global_config->server.iface[i].hostname) == 0)
+        if (((strcmp(rhost, global_config->server.iface[i].hostname) == 0)
+              || ((strcmp(global_config->server.iface[i].hostname, "0.0.0.0") == 0) && (strcmp(rhost, global_config->server.hostname) == 0)))
             && (rport == global_config->server.iface[i].port)) {
             err = same_depot_copy(task, key, typekey, r->remote_offset, rpid);
             tbx_free(temp);
@@ -2914,9 +3110,13 @@ int handle_transfer(ibp_task_t *task, osd_id_t rpid, tbx_ns_t *ns, const char *k
     }
 
     int rto = r->remote_sto;
+    int kind;
     rlen = r->iovec.vec[0].len;
 
-    switch (r->transfer_dir) {
+    //** The remote command: a checksummed copy needs the remote's checksum form of the command
+    kind = r->transfer_dir;
+    if (task->enable_chksum == 1) kind = (kind == IBP_PUSH) ? IBP_PUSH_CHKSUM : IBP_PULL_CHKSUM;
+    switch (kind) {
     case IBP_PUSH:
         if (r->write_mode == 1) {
             snprintf(write_cmd, 1024, "%d %d %s %s " OT " %d \n", IBPv040, IBP_STORE, key, typekey,
@@ -2955,23 +3155,24 @@ int handle_transfer(ibp_task_t *task, osd_id_t rpid, tbx_ns_t *ns, const char *k
     if (err != NS_OK) {
         if (task->cmd_timeout > apr_time_now()) {
             log_printf(10,
-                       "handle_transfer: TIMEOUT Error sending command! server_ns_write_block=%d  cmd=%s\n",
-                       err, write_cmd);
+                       "handle_transfer: TIMEOUT Error sending command! server_ns_write_block=%d\n", err);
             send_cmd_result(task, IBP_E_SERVER_TIMEOUT);
         } else {
             log_printf(10,
-                       "handle_transfer: Error sending command! server_ns_write_block=%d  cmd=%s\n",
-                       err, write_cmd);
+                       "handle_transfer: Error sending command! server_ns_write_block=%d\n", err);
             send_cmd_result(task, IBP_E_CONNECTION);
         }
+        close_allocation(r->r, fd);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Failed sending the command");
         return (0);
     }
 
     log_printf(15, "handle_transfer: ns=%d AAAAAAAAAAAAAAAAAAAA\n", tbx_ns_getid(task->ns));
     tbx_ns_timeout_t dt2;
     tbx_ns_timeout_set(&dt2, rto, 0);
+    write_cmd[0] = '\0';
     err = server_ns_readline(ns, write_cmd, sizeof(write_cmd), dt2);
-    if (err == -1) {            //** Dead connection
+    if ((err != 0) || (write_cmd[0] == '\0')) {   //** Dead connection or no complete reply.  The line end isn't kept
         log_printf(10, "handle_transfer:  Failed receving command response rns=%d\n",
                    tbx_ns_getid(ns));
         close_allocation(r->r, fd);
@@ -2979,7 +3180,7 @@ int handle_transfer(ibp_task_t *task, osd_id_t rpid, tbx_ns_t *ns, const char *k
         send_cmd_result(task, IBP_E_CONNECTION);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Network connection error");
         return (0);
-    } else if (write_cmd[strlen(write_cmd) - 1] == '\n') {      //** Got a complete line
+    } else {      //** Got a complete line
         log_printf(15, "handle_transfer: ns=%d BBBBBBBBBBBBB response=%s\n",
                    tbx_ns_getid(task->ns), write_cmd);
         err = 0;
@@ -2994,6 +3195,7 @@ int handle_transfer(ibp_task_t *task, osd_id_t rpid, tbx_ns_t *ns, const char *k
             return (0);
         }
         if (r->transfer_dir == IBP_PULL) {      //** Check the nbytes
+            ioff = -1;
             sscanf(tbx_stk_string_token(NULL, " ", &bstate, &fin), OT, &ioff);
             if (ioff != rlen) { //** Not enough bytes
                 log_printf(10, "handle_transfer:  Not enough bytes! remote_ns=%d  nbytes=" OT "\n",
@@ -3039,7 +3241,7 @@ int handle_transfer(ibp_task_t *task, osd_id_t rpid, tbx_ns_t *ns, const char *k
         if (r->transfer_dir == IBP_PUSH) {
             err = read_from_disk(task, a, &nleft, r->r);
         } else {
-            iov_off = r->iovec.vec[0].off;      //** Write uses the iov for write command so need to copy the contents over
+            iov_off = r->iovec.vec[0].off + (rlen - nleft);      //** Write uses the iov for write command so it's rebuilt each pass, resuming after the bytes already written
             iovec_single(&(cmd->cargs.write.iovec), iov_off, nleft);
             err = write_to_disk(task, a, &nleft, r->r);
         }
@@ -3062,6 +3264,8 @@ int handle_transfer(ibp_task_t *task, osd_id_t rpid, tbx_ns_t *ns, const char *k
         if (err != 0) {
             log_printf(15, "handle_transfer: ns=%d last block chksum error!\n", tbx_ns_getid(ns));
             err = IBP_E_CHKSUM;
+        } else {
+            err = 1;    //** Finished
         }
     }
 
@@ -3093,14 +3297,19 @@ int handle_transfer(ibp_task_t *task, osd_id_t rpid, tbx_ns_t *ns, const char *k
 
         err = 0;
 
-        //** Handle my return result from IBP_STORE/WRITE
-        result[0] = '\0';
-        server_ns_readline(ns, result, sizeof(result), dt);
-        result[511] = '\0';
-        log_printf(10, "handle_transfer: ns=%d server returned: %s\n", tbx_ns_getid(task->ns),
-                   result);
-
-        sscanf(tbx_stk_string_token(write_cmd, " ", &bstate, &fin), "%d", &err);
+        //** A push gets the remote's result for the IBP_STORE/WRITE.  A pull has nothing more to read
+        if (r->transfer_dir == IBP_PUSH) {
+            result[0] = '\0';
+            tbx_ns_timeout_set(&dt, rto, 0);
+            server_ns_readline(ns, result, sizeof(result), dt);
+            result[511] = '\0';
+            log_printf(10, "handle_transfer: ns=%d server returned: %s\n", tbx_ns_getid(task->ns),
+                       result);
+            err = IBP_E_CONNECTION;     //** No result line
+            sscanf(tbx_stk_string_token(result, " ", &bstate, &fin), "%d", &err);
+        } else {
+            err = IBP_OK;
+        }
         if (err != IBP_OK) {    //** Got an error
             log_printf(10, "handle_transfer:  Response had an error remote_ns=%d  Error=%d\n",
                        tbx_ns_getid(ns), err);
@@ -3214,6 +3423,66 @@ int handle_internal_get_config(ibp_task_t *task)
 
 
 //*****************************************************************
+// _walk_expire_batch - Copies up to n allocations from the expiration walk.
+//    The RID's DB lock is only held while copying so the caller can send the
+//    results to a slow client without stalling the RID.  The 1st call starts at
+//    start (0 is the beginning) and later calls resume after the last entry
+//    returned.  Returns the number copied.
+//*****************************************************************
+
+#define WALK_BATCH 1000
+
+typedef struct {
+    ibp_time_t expiration;
+    osd_id_t id;
+    uint64_t size;
+    uint64_t max_size;
+    int is_alias;
+} walk_entry_t;
+
+typedef struct {
+    int resume;
+    ibp_time_t last_time;
+    osd_id_t last_id;
+} walk_resume_t;
+
+static int _walk_expire_batch(Resource_t *r, ibp_time_t start, walk_resume_t *wr, walk_entry_t *b, int n)
+{
+    walk_expire_iterator_t *wei;
+    Allocation_t a;
+    int i;
+
+    wei = walk_expire_iterator_begin(r);
+    if (wei == NULL) return (0);
+
+    if (wr->resume) {
+        set_walk_expire_iterator_after(wei, wr->last_time, wr->last_id);
+    } else if (start != 0) {
+        set_walk_expire_iterator(wei, start);
+    }
+
+    i = 0;
+    while ((i < n) && (get_next_walk_expire_iterator(wei, DBR_NEXT, &a) == 0)) {
+        b[i].expiration = a.expiration;
+        b[i].id = a.id;
+        b[i].size = a.size;
+        b[i].max_size = a.max_size;
+        b[i].is_alias = a.is_alias;
+        i++;
+    }
+
+    walk_expire_iterator_end(wei);
+
+    if (i > 0) {
+        wr->resume = 1;
+        wr->last_time = b[i-1].expiration;
+        wr->last_id = b[i-1].id;
+    }
+
+    return (i);
+}
+
+//*****************************************************************
 //  handle_internal_date_free  - Handles the internal command for determining
 //      when xxx amount of space becomes free using eith hard or soft allocations
 //
@@ -3223,11 +3492,11 @@ int handle_internal_date_free(ibp_task_t *task)
 {
     Cmd_state_t *cmd = &(task->cmd);
     Cmd_internal_date_free_t *arg = &(cmd->cargs.date_free);
-    int a_count, p_count, err;
+    int a_count, p_count, err, n, k, done;
     uint64_t total_bytes, bytes, bytes_used;
     apr_time_t curr_time;
-    Allocation_t a;
-    walk_expire_iterator_t *wei;
+    walk_entry_t *b, *a;
+    walk_resume_t wr;
     Resource_t *r;
     char text[512];
 
@@ -3248,15 +3517,25 @@ int handle_internal_date_free(ibp_task_t *task)
     //*** Send back the results ***
     send_cmd_result(task, IBP_OK);
 
-    wei = walk_expire_iterator_begin(r);
-
     a_count = p_count = 0;
     bytes = bytes_used = total_bytes = 0;
     curr_time = 0;
+    err = 0;
+    done = 0;
+    memset(&wr, 0, sizeof(wr));
+    tbx_type_malloc(b, walk_entry_t, WALK_BATCH);
 
-    err = get_next_walk_expire_iterator(wei, DBR_NEXT, &a);
-    while ((err == 0) && (arg->size > total_bytes)) {
-        if (a.expiration != curr_time) {        //** time change so print the current stats
+    while ((done == 0) && (err == 0)) {
+      n = _walk_expire_batch(r, 0, &wr, b, WALK_BATCH);   //** The DB lock isn't held while sending
+      if (n < WALK_BATCH) done = 1;
+      for (k=0; (k<n) && (err == 0); k++) {
+        a = &(b[k]);
+        if (arg->size <= total_bytes) {
+            done = 1;
+            break;
+        }
+
+        if (a->expiration != curr_time) {        //** time change so print the current stats
             if (curr_time != 0) {
                 sprintf(text, TT " %d %d " LU " " LU "\n", curr_time, a_count, p_count, bytes_used,
                         bytes);
@@ -3272,28 +3551,28 @@ int handle_internal_date_free(ibp_task_t *task)
                 }
             }
 
-            curr_time = a.expiration;
+            curr_time = a->expiration;
             a_count = p_count = bytes = bytes_used = 0;
         }
 
-        if (a.is_alias) {
+        if (a->is_alias) {
             p_count++;
         } else {
             a_count++;
         }
 
-        bytes_used = bytes_used + a.size;
-        bytes = bytes + a.max_size;
-        total_bytes = total_bytes + a.max_size;
+        bytes_used = bytes_used + a->size;
+        bytes = bytes + a->max_size;
+        total_bytes = total_bytes + a->max_size;
 
         log_printf(15,
                    "handle_internal_date_free: ns=%d time=" TT " a_count=%d p_count=%d bytes=" LU
                    " total=" LU "\n", tbx_ns_getid(task->ns), ibp2apr_time(curr_time), a_count,
                    p_count, bytes, total_bytes);
-
-        if (err == 0)
-            err = get_next_walk_expire_iterator(wei, DBR_NEXT, &a);
+      }
     }
+
+    tbx_free(b);
 
     if (curr_time != 0) {
         sprintf(text, TT " %d %d " LU " " LU "\n", curr_time, a_count, p_count, bytes_used, bytes);
@@ -3305,8 +3584,6 @@ int handle_internal_date_free(ibp_task_t *task)
                        tbx_ns_getid(task->ns), err);
         }
     }
-
-    walk_expire_iterator_end(wei);
 
     //**send the terminator
     err = server_ns_write_block(task->ns, task->cmd_timeout, "END\n", 4);
@@ -3333,10 +3610,9 @@ int handle_internal_expire_list(ibp_task_t *task)
 {
     Cmd_state_t *cmd = &(task->cmd);
     Cmd_internal_expire_log_t *arg = &(cmd->cargs.expire_log);
-    int i, err;
-    ibp_time_t expire_time;
-    Allocation_t a;
-    walk_expire_iterator_t *wei;
+    int i, err, n, k, want;
+    walk_entry_t *b;
+    walk_resume_t wr;
     Resource_t *r;
     char text[512];
 
@@ -3357,31 +3633,30 @@ int handle_internal_expire_list(ibp_task_t *task)
     //*** Send back the results ***
     send_cmd_result(task, IBP_OK);
 
-    wei = walk_expire_iterator_begin(r);
-
-    set_walk_expire_iterator(wei, arg->start_time);
-
-    err = get_next_walk_expire_iterator(wei, DBR_NEXT, &a);
+    memset(&wr, 0, sizeof(wr));
+    tbx_type_malloc(b, walk_entry_t, WALK_BATCH);
+    err = 0;
     i = 0;
     while ((err == 0) && (i < arg->max_rec)) {
-        expire_time = a.expiration;
-        sprintf(text, TT " " LU " " LU "\n", expire_time, a.id, a.max_size);
-        log_printf(10, "handle_internal_expire_list:  ns=%d sending %s", tbx_ns_getid(task->ns),
-                   text);
-        err = server_ns_write_block(task->ns, task->cmd_timeout, text, strlen(text));
-        if (err != (int) strlen(text)) {
-            log_printf(10, "handle_internal_expire_list:  ns=%d error with server_ns_write=%d\n",
-                       tbx_ns_getid(task->ns), err);
-        } else {
-            err = 0;
+        want = arg->max_rec - i;
+        if (want > WALK_BATCH) want = WALK_BATCH;
+        n = _walk_expire_batch(r, arg->start_time, &wr, b, want);   //** The DB lock isn't held while sending
+        for (k=0; (k<n) && (err == 0); k++) {
+            sprintf(text, TT " " LU " " LU "\n", b[k].expiration, b[k].id, b[k].max_size);
+            log_printf(10, "handle_internal_expire_list:  ns=%d sending %s", tbx_ns_getid(task->ns),
+                       text);
+            err = server_ns_write_block(task->ns, task->cmd_timeout, text, strlen(text));
+            if (err != (int) strlen(text)) {
+                log_printf(10, "handle_internal_expire_list:  ns=%d error with server_ns_write=%d\n",
+                           tbx_ns_getid(task->ns), err);
+            } else {
+                err = 0;
+            }
         }
-
-        if (err == 0)
-            err = get_next_walk_expire_iterator(wei, DBR_NEXT, &a);
-        i++;
+        i += n;
+        if (n < want) break;   //** Hit the end
     }
-
-    walk_expire_iterator_end(wei);
+    tbx_free(b);
 
     //**send the terminator
     err = server_ns_write_block(task->ns, task->cmd_timeout, "END\n", 4);
@@ -3424,10 +3699,23 @@ int handle_internal_undelete(ibp_task_t *task)
     }
 //  alog_append_internal_undelete(task->myid, r->rl_index, arg->trash_type, arg->trash_id, arg->duration);
 
+    //** The new expiration is bounded like an allocation's
+    if ((arg->duration < 0) || (arg->duration > r->max_duration)) {
+        log_printf(10, "handle_internal_undelete: Duration %ld past the RID's max %d\n", arg->duration, r->max_duration);
+        send_cmd_result(task, IBP_E_LONG_DURATION);
+        tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Duration too long");
+        return (0);
+    }
+
     expire_time = ibp_time_now() + arg->duration;
     err = resource_undelete(r, arg->trash_type, arg->trash_id, expire_time, NULL);
-    if (err == 0)
+    if (err == 0) {
         err = IBP_OK;
+    } else if (err == -1) {
+        err = IBP_E_CAP_NOT_FOUND;     //** Not in the trash
+    } else {
+        err = IBP_E_INTERNAL;
+    }
 
     //*** Send back the results ***
     send_cmd_result(task, err);
@@ -3459,7 +3747,7 @@ int handle_internal_rescan(ibp_task_t *task)
     log_printf(5, "handle_internal_rescan: Start of routine.  ns=%d RID=%s\n",
                tbx_ns_getid(task->ns), arg->crid);
 
-    if (ibp_rid_is_empty(arg->rid)) {
+    if (ibps_rid_is_empty(arg->rid)) {
         it = resource_list_iterator(global_config->rl);
         while ((r = resource_list_iterator_next(global_config->rl, &it)) != NULL) {
             resource_rescan(r);
@@ -3520,7 +3808,7 @@ void rid_log_append(char *crid, char *mode, char *result, char *msg, apr_time_t 
 //
 //*****************************************************************
 
-int handle_internal_mount(ibp_task_t *task)
+static int _handle_internal_mount(ibp_task_t *task)
 {
     Cmd_state_t *cmd = &(task->cmd);
     Cmd_internal_mount_t *arg = &(cmd->cargs.mount);
@@ -3542,8 +3830,10 @@ int handle_internal_mount(ibp_task_t *task)
     if (keyfile == NULL) {
         log_printf(0, "handle_internal_mount:  Error parsing config file! file=%s\n",
                    global_config->config_file);
+        rid_log_append(arg->crid, "ATTACH", "Can't read the config", arg->msg, start, apr_time_now());
+        send_cmd_result(task, IBP_E_INTERNAL);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Error parsing config");
-        return (IBP_E_INTERNAL);
+        return (0);
     }
 
     //** Find the group
@@ -3582,8 +3872,8 @@ int handle_internal_mount(ibp_task_t *task)
         smode = "Already mounted";
         log_printf(10, "handle_internal_mount: Already mounted RID :%s\n", arg->crid);
     } else {
-        smode = "Pending";
         err = resource_list_pending_insert(global_config->rl, arg->crid);
+        smode = (err == 2) ? "Detach in progress" : "Pending";
     }
     apr_thread_mutex_unlock(shutdown_lock);
     if (err != 0) {
@@ -3611,12 +3901,14 @@ int handle_internal_mount(ibp_task_t *task)
                          global_config->server.lazy_allocate,
                          global_config->truncate_expiration,
                          new_snap_prefix, arg->merge_snap);
+    tbx_free(new_snap_prefix);
 
     tbx_inip_destroy(keyfile);
 
     if (err != 0) {
         log_printf(0, "handle_internal_mount:  Error mounting resource!! Exiting\n");
         rid_log_append(arg->crid, "ATTACH", "ERROR during mount", arg->msg, start, apr_time_now());
+        resource_list_pending_remove(global_config->rl, arg->crid);   //** So it can be tried again
         send_cmd_result(task, IBP_E_INTERNAL);
         tbx_free(r);
         tbx_monitor_obj_destroy_message(&(task->mo), "HANDLE_ERROR: Error during mount");
@@ -3636,6 +3928,23 @@ int handle_internal_mount(ibp_task_t *task)
     tbx_monitor_obj_destroy(&(task->mo));
 
     return (0);
+}
+
+//*****************************************************************
+// handle_internal_mount - Attaches a RID and frees the parsed merge snap name
+//*****************************************************************
+
+int handle_internal_mount(ibp_task_t *task)
+{
+    Cmd_internal_mount_t *arg = &(task->cmd.cargs.mount);
+    int err;
+
+    err = _handle_internal_mount(task);
+    if (arg->merge_snap) {
+        tbx_free(arg->merge_snap);
+        arg->merge_snap = NULL;
+    }
+    return(err);
 }
 
 
@@ -3669,8 +3978,11 @@ int handle_internal_umount(ibp_task_t *task)
 
     if (r == NULL) {
         log_printf(5, "Missing resource!  rid=%s\n", arg->crid);
-        err = 1;
-        goto fail;
+        rid_log_append(arg->crid, "DETACH", "Not mounted", arg->msg, start, apr_time_now());
+        tbx_monitor_obj_message(&(task->mo), "HANDLE_ERROR: RID isn't mounted");
+        send_cmd_result(task, IBP_E_INVALID_RID);
+        tbx_monitor_obj_destroy(&(task->mo));
+        return (0);
     }
     //** Now sleep until the RID has quiesced
     last_count = resource_get_counter(r);
@@ -3690,21 +4002,21 @@ int handle_internal_umount(ibp_task_t *task)
                    last_count);
     }
 
-//JUST FOR TESTING PLEASE REMOVE and UNCOMMENT earlier line
-//resource_list_delete(global_config->rl, r);
+    //** Wait for the commands still using it.  This thread's own lookups are dropped first
+    resource_list_release_held_resource(global_config->rl, r);
+    resource_list_wait_unused(global_config->rl, r);
 
     //** Actually umount the resource
     if ((err = umount_resource(r)) != 0) {
         log_printf(0, "handle_internal_umount: Error closing Resource %s!  Err=%d\n", arg->crid,
                    err);
     }
+    resource_list_detach_done(global_config->rl, arg->crid);   //** It can be attached again
 
     tbx_free(r);                    //** Free the space
 
-fail:
-
     if (err != 0) {
-        log_printf(0, "handle_internal_umount:  Error mounting resource!! Exiting\n");
+        log_printf(0, "handle_internal_umount:  Error detaching resource %s!\n", arg->crid);
         rid_log_append(arg->crid, "DETACH", "ERROR", arg->msg, start, apr_time_now());
         tbx_monitor_obj_message(&(task->mo), "HANDLE_ERROR: Error with detach");
         send_cmd_result(task, IBP_E_INTERNAL);

@@ -81,12 +81,14 @@ typedef struct {                //*** forms the fn table for a depot command
 typedef struct {                // Structure containg the overall server config
     interface_t *iface;         //Interfaces listening on
     int n_iface;                //Number of bound interfaces
+    char *hostname;             //This host's name.  Caps made through a 0.0.0.0 interface use it
     int port;                   //Default Port to listen on
     int server_loop_priority;   //Adjust the main server_loop() priority thread
     int max_threads;            //Max number of threads for pool
     int max_pending;            //Max pending connections
     int timestamp_interval;     //Log timestamp interval in sec
     int stats_size;             //Max size of statistics to keep
+    int alloc_locks;            //Number of allocation locks.  Allocation IDs share them by id % alloc_locks
     tbx_ns_timeout_t timeout;   //Max waiting time on a network connection
     int timeout_secs;           //Same as above just in simple seconds and not a struct
     apr_time_t min_idle;        //Min time of inactivity for a connection before it's *possibly* considered dead
@@ -101,7 +103,7 @@ typedef struct {                // Structure containg the overall server config
     int log_overwrite;          //overwrite log file instead of append(default)
     int debug_level;            //Debug level if compiled with debugging turned on
     char *debugfile;            //Debug output file (default stdout)
-    int alog_max_size;          //Max size for the activity log
+    int64_t alog_max_size;      //Max size for the activity log
     char *alog_name;            //Activity file (default ibp_activity.log)
     char *alog_host;            //** Host to send alog info
     int alog_max_history;       //** How many alog files to keep before dropping them
@@ -146,7 +148,6 @@ extern IBPS_API apr_thread_mutex_t *shutdown_lock;
 extern IBPS_API apr_thread_cond_t *shutdown_cond;
 extern IBPS_API int shutdown_now;
 extern IBPS_API Config_t *global_config;
-extern IBPS_API ibp_task_t *global_task;
 extern IBPS_API tbx_network_t *global_network;
 
 //************** Function definitions *******************
@@ -164,6 +165,7 @@ IBPS_API void add_command(int cmd, const char *cmd_keyword, tbx_inip_file_t *kf,
                           int (*read) (ibp_task_t *task, char **bstate),
                           int (*execute) (ibp_task_t *task));
 IBPS_API int print_command_config(char *buffer, int *used, int nbytes);
+IBPS_API void check_command_acl_keys(tbx_inip_file_t *kf);
 IBPS_API void initialize_commands();
 IBPS_API void destroy_commands();
 
@@ -177,9 +179,7 @@ IBPS_API int print_config(char *buffer, int *used, int nbytes, Config_t *cfg);
 IBPS_API void set_starttime();
 IBPS_API apr_time_t get_starttime();
 IBPS_API void print_uptime(char *str, int n);
-IBPS_API void lock_task(ibp_task_t *task);
-IBPS_API void unlock_task(ibp_task_t *task);
-IBPS_API void server_loop(Config_t *config);
+IBPS_API int server_loop(Config_t *config);
 IBPS_API tbx_ns_timeout_t *convert_epoch_time2net(tbx_ns_timeout_t *tm, apr_time_t epoch_time);
 IBPS_API int send_cmd_result(ibp_task_t *task, int status);
 IBPS_API int get_command_timeout(ibp_task_t *task, char **bstate);
@@ -187,7 +187,6 @@ IBPS_API int read_command(ibp_task_t *task);
 IBPS_API Cmd_state_t *new_command();
 IBPS_API void free_command(Cmd_state_t *cmd);
 IBPS_API void *worker_task(apr_thread_t *ath, void *arg);
-IBPS_API void server_loop(Config_t *config);
 IBPS_API void signal_shutdown(void *arg, int sig);  //** A tbx_siginfo_signal_add() callback
 IBPS_API int to_many_connections();
 IBPS_API void reject_close(tbx_ns_t *ns);
@@ -265,7 +264,7 @@ IBPS_API void free_stats();
 IBPS_API void clear_stat(Transfer_stat_t *s);
 IBPS_API void get_transfer_stats(uint64_t *rbytes, uint64_t *wbytes, uint64_t *copybytes);
 IBPS_API void add_stat(Transfer_stat_t *s);
-IBPS_API int send_stats(tbx_ns_t *ns, ibp_time_t start_time, tbx_ns_timeout_t dt);
+IBPS_API int send_stats(tbx_ns_t *ns, ibp_time_t start_time, apr_time_t end_time);
 
 //*** Functions in test_alloc.c ***
 IBPS_API void test_alloc();

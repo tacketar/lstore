@@ -56,15 +56,33 @@ typedef struct {
 Taskmgr_t taskmgr;              //** Global used by the task rountines
 
 //*****************************************************************
-//  server_ns_readline - Helper for reading text from the network
+//  server_ns_readline - Reads a whole line of text from the network, however many pieces it arrives in,
+//     waiting at most dt for all of it.  The line end is replaced by a NUL.  Returns NS_OK (0) for a whole
+//     line, -1 for a dead connection, or 1 if no whole line came before dt ran out or it doesn't fit in
+//     bsize-1 bytes.  The buffer then holds the part that came, NUL terminated.
 //*****************************************************************
+
+int server_ns_readline_raw(tbx_ns_t *ns, char *buffer, int bsize, tbx_ns_timeout_t dt, int *status);
 
 int server_ns_readline(tbx_ns_t *ns, char *buffer, int bsize, tbx_ns_timeout_t dt)
 {
-    tbx_tbuf_t tbuf;
+    int offset, nbytes, status;
+    apr_time_t end_time, left;
 
-    tbx_tbuf_single(&tbuf, bsize, buffer);
-    return (tbx_ns_readline(ns, &tbuf, 0, bsize, dt));
+    if (bsize < 1) return (-1);
+
+    buffer[0] = '\0';
+    end_time = apr_time_now() + dt;
+    offset = 0;
+    left = dt;
+    do {
+        nbytes = server_ns_readline_raw(ns, &(buffer[offset]), bsize - offset, left, &status);
+        if (status == -1) return (-1);
+        offset += nbytes;
+        left = end_time - apr_time_now();
+    } while ((status == 0) && (offset < (bsize - 1)) && (left > 0));
+
+    return ((status == 1) ? NS_OK : 1);
 }
 
 //*****************************************************************
@@ -128,14 +146,16 @@ int server_ns_read_block(tbx_ns_t *ns, apr_time_t end_time, char *buffer, int bs
 }
 
 //*****************************************************************
-//  convert_epoch_time2net - Des what is says:)
+//  convert_epoch_time2net - Converts the time left until epoch_time to a
+//     network timeout, in whole seconds.  A time that has already passed
+//     still gets 5 s.
 //*****************************************************************
 
 tbx_ns_timeout_t *convert_epoch_time2net(tbx_ns_timeout_t *tm, apr_time_t epoch_time)
 {
     apr_time_t dt = epoch_time - apr_time_now();
     if (apr_time_sec(dt) < 0)
-        dt = 5;                 //** Even if it's timed out give it a little time
+        dt = apr_time_from_sec(5);    //** Even if it's timed out give it a little time
     return (tbx_ns_timeout_set(tm, apr_time_sec(dt), 0));
 }
 
@@ -168,26 +188,6 @@ int send_cmd_result(ibp_task_t *task, int status)
     return (nbytes);
 }
 
-//*****************************************************************
-//  lock_task - Lock the task mutex
-//*****************************************************************
-
-void lock_task(ibp_task_t *task)
-{
-    log_printf(15, "lock_task: ns=%d\n", tbx_ns_getid(task->ns));
-    apr_thread_mutex_lock(task->lock);
-}
-
-//*****************************************************************
-//  unlock_task - Lock the task mutex
-//*****************************************************************
-
-void unlock_task(ibp_task_t *task)
-{
-    log_printf(15, "unlock_task: ns=%d\n", tbx_ns_getid(task->ns));
-    apr_thread_mutex_unlock(task->lock);
-}
-
 
 //*****************************************************************
 // shutdown_request - Returns 1 if a shutdown request has been made
@@ -205,7 +205,7 @@ int shutdown_request()
 }
 
 //*****************************************************************
-// init_starttime - Stores the depot start time
+// set_starttime - Stores the depot start time
 //*****************************************************************
 
 void set_starttime()
@@ -251,8 +251,10 @@ void print_uptime(char *str, int n)
 }
 
 //*****************************************************************************
-//  print_config - Stores the config in the buffer.  Returned is the number of
-//    bytes used or -1 if the buffer is too small.
+//  print_config - Stores the config in the buffer.  Returns -1 if it doesn't
+//    all fit, with *used set to the length of the text that did, otherwise a
+//    value >= 0.  The depot password is printed as <hidden> since the text
+//    goes to logs, dumps and get_config.
 //*****************************************************************************
 
 int print_config(char *buffer, int *used, int nbytes, Config_t *cfg)
@@ -280,8 +282,9 @@ int print_config(char *buffer, int *used, int nbytes, Config_t *cfg)
     tbx_ns_timeout_get(server->timeout, &d, &k);
     d = d * 1000 + k / 1000;
     tbx_append_printf(buffer, used, nbytes, "max_network_wait_ms = %d\n", d);
-    tbx_append_printf(buffer, used, nbytes, "password = %s\n", server->password);
+    tbx_append_printf(buffer, used, nbytes, "password = <hidden>\n");
     tbx_append_printf(buffer, used, nbytes, "stats_size = %d\n", server->stats_size);
+    tbx_append_printf(buffer, used, nbytes, "alloc_locks = %d\n", server->alloc_locks);
     tbx_append_printf(buffer, used, nbytes, "max_warm = %d\n", server->max_warm);
     tbx_append_printf(buffer, used, nbytes, "lazy_allocate = %d\n", server->lazy_allocate);
     tbx_append_printf(buffer, used, nbytes, "big_alloc_enable = %d\n", server->big_alloc_enable);
@@ -313,7 +316,7 @@ int print_config(char *buffer, int *used, int nbytes, Config_t *cfg)
     tbx_append_printf(buffer, used, nbytes, "\n");
     tbx_append_printf(buffer, used, nbytes, "rid_check_interval = %d\n",
                       server->rid_check_interval);
-    tbx_append_printf(buffer, used, nbytes, "eject_timoeut = %d\n", server->eject_timeout);
+    tbx_append_printf(buffer, used, nbytes, "eject_timeout = %d\n", server->eject_timeout);
     tbx_append_printf(buffer, used, nbytes, "rid_log = %s\n", server->rid_log);
     tbx_append_printf(buffer, used, nbytes, "rid_eject_script = %s\n", server->rid_eject_script);
     tbx_append_printf(buffer, used, nbytes, "rid_eject_tmp_path = %s\n",
@@ -334,7 +337,38 @@ int print_config(char *buffer, int *used, int nbytes, Config_t *cfg)
 
     i = print_command_config(buffer, used, nbytes);     //** Print the rest of the command info
 
+    //** If it didn't all fit, *used counts past the end of the buffer, so it's set back to what's there
+    if (*used >= nbytes) {
+        *used = strlen(buffer);
+        log_printf(0, "print_config: ERROR the config doesn't fit in %d bytes!  It's cut off at %d\n", nbytes, *used);
+        return (-1);
+    }
+
     return (i);
+}
+
+//*****************************************************************************
+// _mask_cap_keys - Copies the command into masked, truncating it to fit and
+//    replacing each cap key (the text after a '#' up to the next space) with
+//    '*' so caps never reach the log.
+//*****************************************************************************
+
+static void _mask_cap_keys(char *masked, int size, const char *cmd)
+{
+    int i, in_key = 0;
+
+    for (i=0; (i < size-1) && (cmd[i] != '\0'); i++) {
+        if (cmd[i] == '#') {
+            in_key = 1;
+            masked[i] = cmd[i];
+        } else if ((cmd[i] == ' ') || (cmd[i] == '\n') || (cmd[i] == '\r')) {
+            in_key = 0;
+            masked[i] = cmd[i];
+        } else {
+            masked[i] = (in_key) ? '*' : cmd[i];
+        }
+    }
+    masked[i] = '\0';
 }
 
 //*****************************************************************
@@ -376,7 +410,7 @@ int read_command(ibp_task_t *task)
     do {
         nbytes = server_ns_readline_raw(ns, &(buffer[offset]), count - offset, dt, &status);
         offset = offset + nbytes;
-        if ((request_task_close() == 1) && (offset <= 0))
+        if ((offset <= 0) && (request_task_close() == 1))  //** Only take a close request when no command has started
             close_request = 1;
         log_printf(15,
                    "read_command: ns=%d nbytes=%d offset=%d status=%d sizeof(buffer)=" LU
@@ -386,8 +420,12 @@ int read_command(ibp_task_t *task)
              && (close_request == 0));
     nbytes = offset;
 
-    log_printf(10, "read_command: ns=%d tid=" LU " Command: %s\n", tbx_ns_getid(task->ns),
-               task->tid, buffer);
+    if (tbx_log_level() >= 10) {
+        char masked[1024];
+        _mask_cap_keys(masked, sizeof(masked), buffer);
+        log_printf(10, "read_command: ns=%d tid=" LU " Command: %s\n", tbx_ns_getid(task->ns),
+                   task->tid, masked);
+    }
     log_printf(10, "read_command: ns=%d total_bytes=%d status=%d\n", tbx_ns_getid(ns), nbytes,
                status);
     tbx_log_flush();
@@ -455,9 +493,9 @@ int read_command(ibp_task_t *task)
     } else {
         mycmd = &(global_config->command[cmd->command]);
         cmd->name = mycmd->name;
-        if (mycmd->read != NULL)
-            err = mycmd->read(task, &bstate);
 
+        //** The ACL is checked before the arguments are parsed so a refused command gets just the one reply
+        //** and nothing it asks for is looked at or allocated
         if (task->command_acl[cmd->command] == 0) {     //** Not allowed so err out
             log_printf(10,
                        "read_command:  Can't execute command due to ACL restriction! ns=%d cmd=%d\n",
@@ -467,6 +505,8 @@ int read_command(ibp_task_t *task)
             send_cmd_result(task, IBP_E_UNKNOWN_FUNCTION);
             cmd->state = CMD_STATE_FINISHED;
             err = -1;
+        } else if (mycmd->read != NULL) {
+            err = mycmd->read(task, &bstate);
         }
     }
 
@@ -478,7 +518,7 @@ int read_command(ibp_task_t *task)
 }
 
 //*****************************************************************
-// handle_command - Main worker thread to handle an IBP commands
+// handle_task - Runs the command read_command() parsed
 //*****************************************************************
 
 int handle_task(ibp_task_t *task)
@@ -542,14 +582,19 @@ void *worker_task(apr_thread_t *ath, void *arg)
     //** Try and do the encryption handshake
     err = tbx_ns_encrypt_server_handshake(th->ns);
     if (err) {
-        //** Push myself on the completed task
-        apr_thread_mutex_lock(taskmgr.lock);
-        tbx_stack_push(taskmgr.completed, th);
-
         log_printf(10, "worker_task: ns=%d  ***END*** ENCRYPT handshake failed at " TT "\n",
                    tbx_ns_getid(th->ns), apr_time_now());
+        tbx_ns_close(th->ns);
 
-        apr_thread_mutex_unlock(taskmgr.lock);
+        //** Push myself on the completed task.  A connection that isn't being rejected was counted
+        //** in curr_threads by spawn_new_task(), so release_task() takes it back off
+        if (th->reject_connection > 0) {
+            apr_thread_mutex_lock(taskmgr.lock);
+            tbx_stack_push(taskmgr.completed, th);
+            apr_thread_mutex_unlock(taskmgr.lock);
+        } else {
+            release_task(th);
+        }
 
         //** Lastly exit
         return(NULL);
@@ -600,9 +645,13 @@ void *worker_task(apr_thread_t *ath, void *arg)
 
     myid = reserve_thread_slot();
     task.myid = myid;
-    log_printf(0, "worker_task: open_thread: myid=%d ns=%d\n", myid, tbx_ns_getid(task.ns));
-
-    alog_append_thread_open(myid, tbx_ns_getid(task.ns), task.ipadd.atype, task.ipadd.ip);
+    if (myid < 0) {    //** No free slot so close the connection without running any commands
+        log_printf(0, "worker_task: ERROR No free thread slot!  Closing ns=%d\n", tbx_ns_getid(task.ns));
+        closed = 1;
+    } else {
+        log_printf(0, "worker_task: open_thread: myid=%d ns=%d\n", myid, tbx_ns_getid(task.ns));
+        alog_append_thread_open(myid, tbx_ns_getid(task.ns), task.ipadd.atype, task.ipadd.ip);
+    }
 
     start_read = apr_time_now();
     while ((shutdown_request() == 0) && (closed == 0)) {
@@ -629,6 +678,8 @@ void *worker_task(apr_thread_t *ath, void *arg)
             closed = 1;
         }
 
+        resource_list_release_held(global_config->rl);   //** The command is done with the resources it looked up
+
         if (request_task_close() == 1)
             closed = 1;
         if ((apr_time_now() - start_read) > global_config->server.min_idle) {
@@ -641,8 +692,10 @@ void *worker_task(apr_thread_t *ath, void *arg)
         }
     }
 
-    alog_append_thread_close(myid, ncommands);
-    release_thread_slot(myid);
+    if (myid >= 0) {
+        alog_append_thread_close(myid, ncommands);
+        release_thread_slot(myid);
+    }
 
     //** Notify the client why I'm closing.  IF already closed this just returns
     reject_close(task.ns);
@@ -710,7 +763,9 @@ int to_many_connections()
 }
 
 //*****************************************************************
-// spawn_new_task - Spawns a new task
+// spawn_new_task - Starts a thread to handle the connection.  It owns ns
+//     from here on: if the thread can't be started the connection is
+//     closed and destroyed.
 //*****************************************************************
 
 void spawn_new_task(tbx_ns_t *ns, int reject_connection)
@@ -737,8 +792,19 @@ void spawn_new_task(tbx_ns_t *ns, int reject_connection)
         taskmgr.curr_threads++;
         apr_thread_mutex_unlock(taskmgr.lock);
     }
-    //** then launch the thread
-    apr_thread_create(&(t->thread), t->attr, worker_task, t, t->pool);
+    //** then launch the thread.  If it can't start, undo the count and drop the connection
+    if (apr_thread_create(&(t->thread), t->attr, worker_task, t, t->pool) != APR_SUCCESS) {
+        log_printf(0, "spawn_new_task: ERROR can't start a thread for ns=%d!  Closing the connection\n", tbx_ns_getid(ns));
+        if (reject_connection == 0) {
+            apr_thread_mutex_lock(taskmgr.lock);
+            taskmgr.curr_threads--;
+            apr_thread_mutex_unlock(taskmgr.lock);
+        }
+        tbx_ns_close(ns);
+        tbx_ns_destroy(ns);
+        tbx_apr_pool_destroy(t->pool);
+        tbx_free(t);
+    }
 }
 
 //*****************************************************************
@@ -953,16 +1019,18 @@ void close_tasks()
 }
 
 //*****************************************************************
-// server_loop - Main processing loop
+// server_loop - Main processing loop.  Returns 0 after a normal shutdown,
+//     or -1 if the network couldn't be set up or an interface couldn't be
+//     bound, which shuts the depot down at once.
 //*****************************************************************
 
-void server_loop(Config_t *config)
+int server_loop(Config_t *config)
 {
     tbx_network_t *network;
     tbx_ns_t *ns, *bns;
     apr_time_t tt;
     apr_time_t print_time;
-    int i;
+    int i, bind_err = 0;
     char current_time[128];
 
     print_time = apr_time_now();
@@ -977,7 +1045,7 @@ void server_loop(Config_t *config)
     network = tbx_network_new();
 
     if (network == NULL)
-        return;
+        return (-1);
     global_network = network;
 
     for (i = 0; i < config->server.n_iface; i++) {
@@ -992,7 +1060,11 @@ void server_loop(Config_t *config)
                        config->server.iface[i].hostname, config->server.iface[i].port);
             fprintf(stdout, "ERROR binding iface[%d]=%s:%d so shutting down!\n", i,
                        config->server.iface[i].hostname, config->server.iface[i].port);
+            tbx_ns_destroy(bns);    //** The network only keeps the ones it's listening on
+            bind_err = -1;
+            apr_thread_mutex_lock(shutdown_lock);
             shutdown_now = 1;   //** Trigger a shutdown
+            apr_thread_mutex_unlock(shutdown_lock);
         }
     }
 
@@ -1039,5 +1111,5 @@ void server_loop(Config_t *config)
 
     log_printf(10, "server_loop: Stop.....\n");
 
-    return;
+    return (bind_err);
 }

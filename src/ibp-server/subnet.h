@@ -20,7 +20,7 @@
 #include "visibility.h"
 
 #define SUBNET_OPEN  0          //** Anybody can connect and execute the command
-#define SUBNET_LOCAL 1          //** Command can only be issued from localhost
+#define SUBNET_LOCAL 1          //** Command can only be issued from the depot's own addresses: each interface's address, or every host address and 127.0.0.1 for 0.0.0.0
 #define SUBNET_LIST  2          //** Use the specified subnet list
 
 
@@ -42,5 +42,6 @@ IBPS_API subnet_list_t *new_subnet_list(char *list);
 IBPS_API void destroy_subnet_list(subnet_list_t *sn);
 IBPS_API int subnet_list_validate(subnet_list_t *sl, char *address);
 IBPS_API void init_subnet_list(char *hostname);
+IBPS_API void destroy_subnet_local();
 
 #endif

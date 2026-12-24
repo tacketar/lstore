@@ -15,30 +15,27 @@
 */
 
 //******************************************************************
+// Allocation locks.  An allocation ID maps to one of n_locks mutexes by
+// id % n_locks, so IDs on every RID share them.  n_locks is [server]
+// alloc_locks, given to lock_alloc_init().  The mutexes aren't
+// recursive: hold at most one ID or one pair at a time, and don't send to a
+// client while holding one.
 //******************************************************************
 
-#include <assert.h>
-#include <time.h>
-#include <stdio.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <apr_thread_mutex.h>
 #include <apr_pools.h>
 #include "osd_abstract.h"
-#include <tbx/fmttypes.h>
 #include <tbx/apr_pool_wrapper.h>
-#include <tbx/log.h>
+#include <tbx/type_malloc.h>
 #include "lock_alloc.h"
 
-//******** These are for the directory splitting ****
-#define LOCK_BITS    8
-#define LOCK_BITMASK 0x00FF
-#define LOCK_MAX     256
+//** The allocation lock table and its size.  IDs are random so they spread evenly over any size
+static apr_thread_mutex_t **_lock_table = NULL;
+static int _lock_max = 0;
+static apr_pool_t *_lock_pool;
 
-#define id_slot(id) (id & LOCK_BITMASK)
-
-apr_thread_mutex_t *_lock_table[LOCK_MAX];
-apr_pool_t *_lock_pool;
+#define id_slot(id) ((id) % (osd_id_t)_lock_max)
 
 //******************************************************************
 //  lock_osd_id - Locks the ID.  Blocks until a lock can be acquired
@@ -99,16 +96,19 @@ void unlock_osd_id_pair(osd_id_t id1, osd_id_t id2)
 }
 
 //******************************************************************
-//  lock_alloc_init - Initializes the allocation locking routines
+//  lock_alloc_init - Makes the n_locks allocation locks.  n_locks has to be
+//     at least 1.
 //******************************************************************
 
-void lock_alloc_init()
+void lock_alloc_init(int n_locks)
 {
     int i;
 
+    _lock_max = n_locks;
+    tbx_type_malloc_clear(_lock_table, apr_thread_mutex_t *, _lock_max);
     tbx_apr_pool_create(&_lock_pool, NULL);
 
-    for (i = 0; i < LOCK_MAX; i++) {
+    for (i = 0; i < _lock_max; i++) {
         apr_thread_mutex_create(&(_lock_table[i]), APR_THREAD_MUTEX_DEFAULT, _lock_pool);
     }
 }
@@ -121,9 +121,12 @@ void lock_alloc_destroy()
 {
     int i;
 
-    for (i = 0; i < LOCK_MAX; i++) {
+    for (i = 0; i < _lock_max; i++) {
         apr_thread_mutex_destroy(_lock_table[i]);
     }
 
     tbx_apr_pool_destroy(_lock_pool);
+    tbx_free(_lock_table);
+    _lock_table = NULL;
+    _lock_max = 0;
 }

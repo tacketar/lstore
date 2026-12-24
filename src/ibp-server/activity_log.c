@@ -18,6 +18,8 @@
 #define __STDC_LIMIT_MACROS
 
 #include <glob.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
@@ -74,13 +76,27 @@
       return(1); \
    }
 
+//** Record header writes.  ahdr_ul is for routines holding the alog lock themselves.
+#define ahdr(tid, cmd) \
+   if (_alog->append_header(_alog->fd, tid, cmd) != 0) return(1);
+#define ahdr_ul(tid, cmd) \
+   if (_alog->append_header(_alog->fd, tid, cmd) != 0) { \
+      apr_thread_mutex_unlock(_alog_lock); \
+      return(1); \
+   }
+
+//** Safe lookup in one of the name maps below.  Unknown or unset entries print as BAD
+#define ALOG_MAP(m, i) \
+   ((((unsigned int)(i)) < (sizeof(m) / sizeof((m)[0])) && ((m)[(unsigned int)(i)] != NULL)) ? (m)[(unsigned int)(i)] : "BAD")
+
 //** Macro for checking alog size and forcing data to be sent
 #define alog_checksize() \
-   if ((int)tbx_io_ftell(_alog->fd) > _alog_max_size) { \
+   if ((int64_t)tbx_io_ftell(_alog->fd) > _alog_max_size) { \
       _alog_send_data(); \
    }
 
 void _alog_send_data();
+void _alog_send_thread_reap();
 
 //***** Global variables used by singleton *******
 apr_thread_mutex_t *_alog_lock = NULL;
@@ -97,7 +113,7 @@ tbx_stack_t *_alog_pending_stack = NULL;
 
 const env_command_t ECMD_ALOG_SEND = { {{0, 0, 2, 0}} };
 
-const char *_ibp_error_map[61];
+const char *_ibp_error_map[-IBP_E_OUT_OF_SOCKETS + 1];
 const char *_ibp_subcmd_map[45];
 const char *_ibp_st_map[6];
 const char *_ibp_rel_map[3];
@@ -119,6 +135,17 @@ void alog_init()
     tbx_apr_pool_create(&_alog_mpool, NULL);
     apr_thread_mutex_create(&_alog_lock, APR_THREAD_MUTEX_DEFAULT, _alog_mpool);
     apr_thread_mutex_create(&_alog_send_lock, APR_THREAD_MUTEX_DEFAULT, _alog_mpool);
+}
+
+//***********************************************************************************
+// _alog_rid_name - Returns the RID name for a record's resource index or BAD if
+//     it isn't in the last resource list read
+//***********************************************************************************
+
+static const char *_alog_rid_name(activity_log_t *alog, int ri)
+{
+    if ((alog->rl_map == NULL) || (ri < 0) || (ri >= alog->nres) || (alog->rl_map[ri].name[0] == '\0')) return("BAD");
+    return(alog->rl_map[ri].name);
 }
 
 //***********************************************************************************
@@ -148,7 +175,7 @@ int alog_append_internal_get_config(int tid)
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_INT_GET_CONFIG);
+    ahdr_ul(tid, ALOG_REC_INT_GET_CONFIG);
 
     alog_unlock();
     return (0);
@@ -190,7 +217,7 @@ int alog_append_internal_expire_list(int tid, int ri, apr_time_t start_time, int
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_INT_EXPIRE_LIST);
+    ahdr_ul(tid, ALOG_REC_INT_EXPIRE_LIST);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_int_expire_list: Error with write!\n");
 
     alog_unlock();
@@ -209,15 +236,12 @@ int alog_read_internal_expire_list(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_int_expire_list: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         t = ibp2apr_time(a.time);
         n = a.max_rec;
         apr_ctime(buf, ibp2apr_time(a.time));
-        buf[strlen(buf) - 1] = '\0';    //** chomp the \n from ctime_r
 
         fprintf(outfd, "CMD:INTERNAL_EXPIRE_LIST  RID:%s max_rec: %d  start_time: %s(" TT ")\n",
-                alog->rl_map[a.ri].name, n, buf, t);
+                _alog_rid_name(alog, a.ri), n, buf, t);
     }
 
     return (0);
@@ -246,7 +270,7 @@ int alog_append_internal_date_free(int tid, int ri, uint64_t size)
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_INT_DATE_FREE);
+    ahdr_ul(tid, ALOG_REC_INT_DATE_FREE);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_int_date_free: Error with write!\n");
 
     alog_unlock();
@@ -262,10 +286,8 @@ int alog_read_internal_date_free(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_int_date_free: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         fprintf(outfd, "CMD:INTERNAL_DATE_FREE  RID:%s size:" LU "\n",
-                alog->rl_map[a.ri].name, a.size);
+                _alog_rid_name(alog, a.ri), a.size);
     }
 
     return (0);
@@ -298,7 +320,7 @@ int alog_append_validate_get_chksum(int tid, int command, int ri, osd_id_t pid, 
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_VALIDATE_GET_CHKSUM);
+    ahdr_ul(tid, ALOG_REC_VALIDATE_GET_CHKSUM);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_validate_get_chksum: Error with write!\n");
 
     alog_unlock();
@@ -314,14 +336,12 @@ int alog_read_validate_get_chksum(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_validate_get_chksum: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         if (a.cmd == IBP_VALIDATE_CHKSUM) {
             fprintf(outfd, "CMD:IBP_VALIDATE_CHKSUM  RID:%s PID:" LU " ID:" LU "\n",
-                    alog->rl_map[a.ri].name, a.pid, a.id);
+                    _alog_rid_name(alog, a.ri), a.pid, a.id);
         } else if (a.cmd == IBP_GET_CHKSUM) {
             fprintf(outfd, "CMD:IBP_GET_CHKSUM  RID:%s PID:" LU " ID:" LU "\n",
-                    alog->rl_map[a.ri].name, a.pid, a.id);
+                    _alog_rid_name(alog, a.ri), a.pid, a.id);
         }
     }
 
@@ -385,20 +405,25 @@ int _alog_append_string16(int nbytes, char *string)
 {
     uint16_t n = nbytes;
 
-    awrite_ul(_alog->fd, &n, sizeof(n), "alog_append_string16: Error with write!\n");
-    awrite_ul(_alog->fd, string, nbytes, "alog_append_string16: Error with write!\n");
+    awrite(_alog->fd, &n, sizeof(n), "alog_append_string16: Error with write!\n");
+    awrite(_alog->fd, string, nbytes, "alog_append_string16: Error with write!\n");
 
     return (0);
 }
 
 //------------------------------------------------------------------------
 
-int _alog_read_string16(activity_log_t *alog, int *nbytes, char *string)
+int _alog_read_string16(activity_log_t *alog, int *nbytes, char *string, int max_bytes)
 {
     uint16_t n;
 
     aread(alog->fd, &n, sizeof(n), "alog_append_string16: Error with read!\n");
+    if ((n == 0) || (n > max_bytes)) {
+        log_printf(0, "alog_read_string16: Bad string size %d max=%d\n", n, max_bytes);
+        return (1);
+    }
     aread(alog->fd, string, n, "alog_append_string16: Error with read!\n");
+    string[n-1] = '\0';
 
     *nbytes = n;
 
@@ -407,11 +432,19 @@ int _alog_read_string16(activity_log_t *alog, int *nbytes, char *string)
 
 //------------------------------------------------------------------------
 
+//------------------------------------------------------------------------
+// _alog_append_cap - Stores the remote cap.  Only the RID part of the key,
+//     up to and including the '#', is kept and the type key is left empty so
+//     the log never holds any part of the cap's secrets.
+//------------------------------------------------------------------------
+
 int _alog_append_cap(int port, int family, const char *address, const char *key,
                      const char *typekey)
 {
     _alog_cap_t a;
     int n;
+    const char *hash;
+    char rid_part[255];
 
     alog_mode_check();
 
@@ -422,13 +455,19 @@ int _alog_append_cap(int port, int family, const char *address, const char *key,
         a.family = 1;
         n = 16;
     }
-    a.key_size = strlen(key) + 1;
-    a.typekey_size = strlen(typekey) + 1;
+    hash = strchr(key, '#');
+    n = (hash) ? hash - key + 1 : 0;
+    if (n > 254) n = 254;  //** key_size is a uint8_t
+    memcpy(rid_part, key, n);
+    rid_part[n] = '\0';
+    a.key_size = n + 1;
+    a.typekey_size = 1;
 
-    awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_cap: Error with write!\n");
-    awrite_ul(_alog->fd, address, n, "alog_append_cap: Error with write!\n");
-    awrite_ul(_alog->fd, key, a.key_size, "alog_append_cap: Error with write!\n");
-    awrite_ul(_alog->fd, typekey, a.typekey_size, "alog_append_cap: Error with write!\n");
+    n = (family != AF_INET) ? 16 : 4;
+    awrite(_alog->fd, &a, sizeof(a), "alog_append_cap: Error with write!\n");
+    awrite(_alog->fd, address, n, "alog_append_cap: Error with write!\n");
+    awrite(_alog->fd, rid_part, a.key_size, "alog_append_cap: Error with write!\n");
+    awrite(_alog->fd, "", a.typekey_size, "alog_append_cap: Error with write!\n");
 
     return (0);
 }
@@ -454,6 +493,8 @@ int _alog_read_cap(activity_log_t *alog, int *port, int *family, char *address, 
     aread(alog->fd, address, n, "alog_read_cap: Error with read!\n");
     aread(alog->fd, key, a.key_size, "alog_read_cap: Error with read!\n");
     aread(alog->fd, typekey, a.typekey_size, "alog_read_cap: Error with read!\n");
+    key[(a.key_size > 0) ? a.key_size - 1 : 0] = '\0';
+    typekey[(a.typekey_size > 0) ? a.typekey_size - 1 : 0] = '\0';
 
     return (0);
 }
@@ -485,7 +526,7 @@ int _alog_append_alias_copy32(int cmd, int tid, int ri, osd_id_t pid, osd_id_t i
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_COPY32);
+    ahdr_ul(tid, ALOG_REC_ALIAS_COPY32);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_copy32: Error with write!\n");
     awrite_ul(_alog->fd, &ca, sizeof(ca), "alog_append_alias_copy32: Error with write!\n");
     awrite_ul(_alog->fd, &offset2, sizeof(offset2),
@@ -513,26 +554,24 @@ int alog_read_alias_copy32(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_alias_copy32: Error with read!\n");
     aread(alog->fd, &ca, sizeof(ca), "alog_read_alias_copy32: Error with read!\n");
     aread(alog->fd, &off32, sizeof(off32), "alog_read_alias_copy32: Error with read!\n");
-    _alog_read_cap(alog, &port, &family, address, key, typekey);
+    if (_alog_read_cap(alog, &port, &family, address, key, typekey) != 0) return (1);
 
     if (ca.ctype != IBP_TCP) {
-        _alog_read_string16(alog, &nbytes, tmp);
+        if (_alog_read_string16(alog, &nbytes, tmp, sizeof(tmp)) != 0) return (1);
         sprintf(path, "PATH:%s", tmp);
     } else {
         path[0] = '\0';
     }
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         offset2 = off32;
         offset = a.offset;
         size = a.size;
         address2ipdecstr(host, address, family);
         fprintf(outfd,
                 "CMD:%s ctype:%s %s wmode:%s RID:%s pid:" LU " id:" LU " offset:" LU " size:" LU
-                " host:%s:%d key:%s typekey:%s offset2:" LU "\n", _ibp_cmd_map[ca.cmd],
-                _ibp_ctype_map[ca.ctype], path, _ibp_wmode_map[ca.wmode], alog->rl_map[a.ri].name,
+                " host:%s:%d key:%s typekey:%s offset2:" LU "\n", ALOG_MAP(_ibp_cmd_map, ca.cmd),
+                ALOG_MAP(_ibp_ctype_map, ca.ctype), path, ALOG_MAP(_ibp_wmode_map, ca.wmode), _alog_rid_name(alog, a.ri),
                 a.pid, a.id, offset, size, host, port, key, typekey, offset2);
     }
 
@@ -562,7 +601,7 @@ int _alog_append_alias_copy64(int cmd, int tid, int ri, osd_id_t pid, osd_id_t i
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_COPY64);
+    ahdr_ul(tid, ALOG_REC_ALIAS_COPY64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_copy64: Error with write!\n");
     awrite_ul(_alog->fd, &ca, sizeof(ca), "alog_append_alias_copy64: Error with write!\n");
     awrite_ul(_alog->fd, &offset2, sizeof(offset2),
@@ -587,23 +626,21 @@ int alog_read_alias_copy64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_alias_copy64: Error with read!\n");
     aread(alog->fd, &ca, sizeof(ca), "alog_read_alias_copy64: Error with read!\n");
     aread(alog->fd, &offset2, sizeof(offset2), "alog_read_alias_copy64: Error with read!\n");
-    _alog_read_cap(alog, &port, &family, address, key, typekey);
+    if (_alog_read_cap(alog, &port, &family, address, key, typekey) != 0) return (1);
 
     if (ca.ctype != IBP_TCP) {
-        _alog_read_string16(alog, &nbytes, tmp);
+        if (_alog_read_string16(alog, &nbytes, tmp, sizeof(tmp)) != 0) return (1);
         sprintf(path, "PATH:%s", tmp);
     } else {
         path[0] = '\0';
     }
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         address2ipdecstr(host, address, family);
         fprintf(outfd,
                 "CMD:%s ctype:%s %s wmode:%s RID:%s pid:" LU " id:" LU " offset:" LU " size:" LU
-                " host:%s:%d key:%s typekey:%s offset2:" LU "\n", _ibp_cmd_map[ca.cmd],
-                _ibp_ctype_map[ca.ctype], path, _ibp_wmode_map[ca.wmode], alog->rl_map[a.ri].name,
+                " host:%s:%d key:%s typekey:%s offset2:" LU "\n", ALOG_MAP(_ibp_cmd_map, ca.cmd),
+                ALOG_MAP(_ibp_ctype_map, ca.ctype), path, ALOG_MAP(_ibp_wmode_map, ca.wmode), _alog_rid_name(alog, a.ri),
                 a.pid, a.id, a.offset, a.size, host, port, key, typekey, offset2);
     }
 
@@ -634,7 +671,7 @@ int _alog_append_copy64(int cmd, int tid, int ri, osd_id_t id, uint64_t size,
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_COPY64);
+    ahdr_ul(tid, ALOG_REC_COPY64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_copy64: Error with write!\n");
     awrite_ul(_alog->fd, &ca, sizeof(ca), "alog_append_copy64: Error with write!\n");
     awrite_ul(_alog->fd, &offset2, sizeof(offset2), "alog_append_copy64: Error with write!\n");
@@ -658,23 +695,21 @@ int alog_read_copy64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_copy64: Error with read!\n");
     aread(alog->fd, &ca, sizeof(ca), "alog_read_copy64: Error with read!\n");
     aread(alog->fd, &offset2, sizeof(offset2), "alog_read_copy64: Error with read!\n");
-    _alog_read_cap(alog, &port, &family, address, key, typekey);
+    if (_alog_read_cap(alog, &port, &family, address, key, typekey) != 0) return (1);
 
     if (ca.ctype != IBP_TCP) {
-        _alog_read_string16(alog, &nbytes, tmp);
+        if (_alog_read_string16(alog, &nbytes, tmp, sizeof(tmp)) != 0) return (1);
         sprintf(path, "PATH:%s", tmp);
     } else {
         path[0] = '\0';
     }
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         address2ipdecstr(host, address, family);
         fprintf(outfd, "CMD:%s ctype:%s %s wmode:%s RID:%s id:" LU " offset:" LU " size:" LU
                 " host:%s:%d key:%s typekey:%s offset2:" LU "\n",
-                _ibp_cmd_map[ca.cmd], _ibp_ctype_map[ca.ctype], path, _ibp_wmode_map[ca.wmode],
-                alog->rl_map[a.ri].name, a.id, a.offset, a.size, host, port, key, typekey, offset2);
+                ALOG_MAP(_ibp_cmd_map, ca.cmd), ALOG_MAP(_ibp_ctype_map, ca.ctype), path, ALOG_MAP(_ibp_wmode_map, ca.wmode),
+                _alog_rid_name(alog, a.ri), a.id, a.offset, a.size, host, port, key, typekey, offset2);
     }
 
     return (0);
@@ -706,7 +741,7 @@ int _alog_append_copy32(int cmd, int tid, int ri, osd_id_t id, uint64_t size,
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_COPY32);
+    ahdr_ul(tid, ALOG_REC_COPY32);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_copy32: Error with write!\n");
     awrite_ul(_alog->fd, &ca, sizeof(ca), "alog_append_copy32: Error with write!\n");
     awrite_ul(_alog->fd, &off32, sizeof(off32), "alog_append_copy32: Error with write!\n");
@@ -733,26 +768,24 @@ int alog_read_copy32(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_copy32: Error with read!\n");
     aread(alog->fd, &ca, sizeof(ca), "alog_read_copy32: Error with read!\n");
     aread(alog->fd, &off32, sizeof(off32), "alog_read_copy32: Error with read!\n");
-    _alog_read_cap(alog, &port, &family, address, key, typekey);
+    if (_alog_read_cap(alog, &port, &family, address, key, typekey) != 0) return (1);
 
     if (ca.ctype != IBP_TCP) {
-        _alog_read_string16(alog, &nbytes, tmp);
+        if (_alog_read_string16(alog, &nbytes, tmp, sizeof(tmp)) != 0) return (1);
         sprintf(path, "PATH:%s", tmp);
     } else {
         path[0] = '\0';
     }
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         offset2 = off32;
         offset = a.offset;
         size = a.size;
         address2ipdecstr(host, address, family);
         fprintf(outfd, "CMD:%s ctype:%s %s wmode:%s RID:%s id:" LU " offset:" LU " size:" LU
                 " host:%s:%d key:%s typekey:%s offset2:" LU "\n",
-                _ibp_cmd_map[ca.cmd], _ibp_ctype_map[ca.ctype], path, _ibp_wmode_map[ca.wmode],
-                alog->rl_map[a.ri].name, a.id, offset, size, host, port, key, typekey, offset2);
+                ALOG_MAP(_ibp_cmd_map, ca.cmd), ALOG_MAP(_ibp_ctype_map, ca.ctype), path, ALOG_MAP(_ibp_wmode_map, ca.wmode),
+                _alog_rid_name(alog, a.ri), a.id, offset, size, host, port, key, typekey, offset2);
     }
 
     return (0);
@@ -846,7 +879,7 @@ int _alog_append_read32(int tid, int ri, osd_id_t id, uint64_t offset, uint64_t 
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_READ32);
+    ahdr_ul(tid, ALOG_REC_READ32);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_READ32: Error with write!\n");
 
     alog_unlock();
@@ -863,12 +896,10 @@ int alog_read_read32(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_read32: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         offset = a.offset;
         size = a.size;
         fprintf(outfd, "CMD:IBP_LOAD RID:%s id:" LU " offset:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.id, offset, size);
+                _alog_rid_name(alog, a.ri), a.id, offset, size);
     }
 
     return (0);
@@ -890,7 +921,7 @@ int _alog_append_read64(int tid, int ri, osd_id_t id, uint64_t offset, uint64_t 
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_READ64);
+    ahdr_ul(tid, ALOG_REC_READ64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_write64: Error with write!\n");
 
     alog_unlock();
@@ -906,10 +937,8 @@ int alog_read_read64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_read64: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         fprintf(outfd, "CMD:IBP_LOAD RID:%s id:" LU " offset:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.id, a.offset, a.size);
+                _alog_rid_name(alog, a.ri), a.id, a.offset, a.size);
     }
 
     return (0);
@@ -936,7 +965,7 @@ int _alog_append_alias_read32(int tid, int ri, osd_id_t pid, osd_id_t id, uint64
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_READ32);
+    ahdr_ul(tid, ALOG_REC_ALIAS_READ32);
 //d = tbx_io_ftell(_alog->fd);
 //log_printf(0, "_alog_append_alias_read32: after header fpos=%d\n", d);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_read32: Error with write!\n");
@@ -959,12 +988,10 @@ int alog_read_alias_read32(activity_log_t *alog, int cmd, FILE *outfd)
 
     if (outfd != NULL) {
 //log_printf(0, "alog_read_alias_read32:  Printing data\n");
-        if (a.ri == 255)
-            a.ri = alog->nres;
         offset = a.offset;
         size = a.size;
         fprintf(outfd, "CMD:IBP_LOAD RID:%s pid:" LU " id:" LU " offset:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.pid, a.id, offset, size);
+                _alog_rid_name(alog, a.ri), a.pid, a.id, offset, size);
     }
 //log_printf(0, "alog_read_alias_read32:  End!!!!!!!!!\n");
 
@@ -987,7 +1014,7 @@ int _alog_append_alias_read64(int tid, int ri, osd_id_t pid, osd_id_t id, uint64
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_READ64);
+    ahdr_ul(tid, ALOG_REC_ALIAS_READ64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_read32: Error with write!\n");
 
     alog_unlock();
@@ -1003,10 +1030,8 @@ int alog_read_alias_read64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_write32: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         fprintf(outfd, "CMD:IBP_LOAD RID:%s pid:" LU " id:" LU " offset:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.pid, a.id, a.offset, a.size);
+                _alog_rid_name(alog, a.ri), a.pid, a.id, a.offset, a.size);
     }
 
     return (0);
@@ -1112,7 +1137,7 @@ int _alog_append_write32(int tid, int cmd, int ri, osd_id_t id, uint64_t offset,
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_WRITE32);
+    ahdr_ul(tid, ALOG_REC_WRITE32);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_write32: Error with write!\n");
 
     alog_unlock();
@@ -1129,12 +1154,10 @@ int alog_read_write32(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_write32: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         offset = a.offset;
         size = a.size;
         fprintf(outfd, "CMD:IBP_WRITE RID:%s id:" LU " offset:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.id, offset, size);
+                _alog_rid_name(alog, a.ri), a.id, offset, size);
     }
 
     return (0);
@@ -1156,7 +1179,7 @@ int _alog_append_write64(int tid, int cmd, int ri, osd_id_t id, uint64_t offset,
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_WRITE64);
+    ahdr_ul(tid, ALOG_REC_WRITE64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_write64: Error with write!\n");
 
     alog_unlock();
@@ -1172,10 +1195,8 @@ int alog_read_write64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_write64: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         fprintf(outfd, "CMD:IBP_WRITE RID:%s id:" LU " offset:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.id, a.offset, a.size);
+                _alog_rid_name(alog, a.ri), a.id, a.offset, a.size);
     }
 
     return (0);
@@ -1198,7 +1219,7 @@ int _alog_append_write_append32(int tid, int cmd, int ri, osd_id_t id, uint64_t 
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_WRITE_APPEND32);
+    ahdr_ul(tid, ALOG_REC_WRITE_APPEND32);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_write_append32: Error with write!\n");
 
     alog_unlock();
@@ -1215,11 +1236,9 @@ int alog_read_write_append32(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_write_append32: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         size = a.size;
         fprintf(outfd, "CMD:IBP_STORE RID:%s id:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.id, size);
+                _alog_rid_name(alog, a.ri), a.id, size);
     }
 
     return (0);
@@ -1241,7 +1260,7 @@ int _alog_append_write_append64(int tid, int cmd, int ri, osd_id_t id, uint64_t 
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_WRITE_APPEND64);
+    ahdr_ul(tid, ALOG_REC_WRITE_APPEND64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_write64: Error with write!\n");
 
     alog_unlock();
@@ -1257,10 +1276,8 @@ int alog_read_write_append64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_write_append64: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         fprintf(outfd, "CMD:IBP_STORE RID:%s id:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.id, a.size);
+                _alog_rid_name(alog, a.ri), a.id, a.size);
     }
 
     return (0);
@@ -1286,7 +1303,7 @@ int _alog_append_alias_write32(int tid, int cmd, int ri, osd_id_t pid, osd_id_t 
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_WRITE32);
+    ahdr_ul(tid, ALOG_REC_ALIAS_WRITE32);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_write32: Error with write!\n");
 
     alog_unlock();
@@ -1303,12 +1320,10 @@ int alog_read_alias_write32(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_alias_write32: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         offset = a.offset;
         size = a.size;
         fprintf(outfd, "CMD:IBP_WRITE RID:%s pid:" LU " id:" LU " offset:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.pid, a.id, offset, size);
+                _alog_rid_name(alog, a.ri), a.pid, a.id, offset, size);
     }
 
     return (0);
@@ -1332,7 +1347,7 @@ int _alog_append_alias_write64(int tid, int cmd, int ri, osd_id_t pid, osd_id_t 
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_WRITE64);
+    ahdr_ul(tid, ALOG_REC_ALIAS_WRITE64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_write64: Error with write!\n");
 
     alog_unlock();
@@ -1348,10 +1363,8 @@ int alog_read_alias_write64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_write64: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         fprintf(outfd, "CMD:IBP_WRITE RID:%s pid:" LU " id:" LU " offset:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.pid, a.id, a.offset, a.size);
+                _alog_rid_name(alog, a.ri), a.pid, a.id, a.offset, a.size);
     }
 
     return (0);
@@ -1375,7 +1388,7 @@ int _alog_append_alias_write_append32(int tid, int cmd, int ri, osd_id_t pid, os
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_WRITE_APPEND32);
+    ahdr_ul(tid, ALOG_REC_ALIAS_WRITE_APPEND32);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_write_append32: Error with write!\n");
 
     alog_unlock();
@@ -1392,11 +1405,9 @@ int alog_read_alias_write_append32(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_alias_write_append32: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         size = a.size;
         fprintf(outfd, "CMD:IBP_STORE RID:%s pid:" LU " id:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.pid, a.id, size);
+                _alog_rid_name(alog, a.ri), a.pid, a.id, size);
     }
 
     return (0);
@@ -1419,7 +1430,7 @@ int _alog_append_alias_write_append64(int tid, int cmd, int ri, osd_id_t pid, os
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_WRITE_APPEND64);
+    ahdr_ul(tid, ALOG_REC_ALIAS_WRITE_APPEND64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_write64: Error with write!\n");
 
     alog_unlock();
@@ -1435,10 +1446,8 @@ int alog_read_alias_write_append64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_alias_write_append64: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         fprintf(outfd, "CMD:IBP_STORE RID:%s pid:" LU " id:" LU " size:" LU "\n",
-                alog->rl_map[a.ri].name, a.pid, a.id, a.size);
+                _alog_rid_name(alog, a.ri), a.pid, a.id, a.size);
     }
 
     return (0);
@@ -1507,7 +1516,7 @@ int alog_append_alias_manage_probe(int tid, int ri, osd_id_t pid, osd_id_t id)
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_MANAGE_PROBE);
+    ahdr_ul(tid, ALOG_REC_ALIAS_MANAGE_PROBE);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_manage_probe: Error with write!\n");
 
     alog_unlock();
@@ -1524,7 +1533,7 @@ int alog_read_alias_manage_probe(activity_log_t *alog, int cmd, FILE *outfd)
 
     if (outfd != NULL) {
         fprintf(outfd, "CMD:IBP_ALIAS_MANAGE SUBCMD:IBP_PROBE RID:%s pid:" LU " id:" LU "\n",
-                alog->rl_map[a.ri].name, a.pid, a.id);
+                _alog_rid_name(alog, a.ri), a.pid, a.id);
     }
 
     return (0);
@@ -1553,7 +1562,7 @@ int alog_append_manage_probe(int tid, int ri, osd_id_t id)
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_MANAGE_PROBE);
+    ahdr_ul(tid, ALOG_REC_MANAGE_PROBE);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_manage_probe: Error with write!\n");
 
     alog_unlock();
@@ -1570,7 +1579,7 @@ int alog_read_manage_probe(activity_log_t *alog, int cmd, FILE *outfd)
 
     if (outfd != NULL) {
         fprintf(outfd, "CMD:IBP_MANAGE SUBCMD:IBP_PROBE RID:%s id:" LU "\n",
-                alog->rl_map[a.ri].name, a.id);
+                _alog_rid_name(alog, a.ri), a.id);
     }
 
     return (0);
@@ -1604,7 +1613,7 @@ int alog_append_manage_change(int tid, int ri, osd_id_t id, uint64_t size, int r
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_MANAGE_CHANGE);
+    ahdr_ul(tid, ALOG_REC_MANAGE_CHANGE);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_manage_change: Error with write!\n");
 
     alog_unlock();
@@ -1625,10 +1634,9 @@ int alog_read_manage_change(activity_log_t *alog, int cmd, FILE *outfd)
     if (outfd != NULL) {
         t = a.time;
         apr_ctime(buf, ibp2apr_time(a.time));
-        buf[strlen(buf) - 1] = '\0';    //** chomp the \n from ctime_r
         fprintf(outfd,
                 "CMD:IBP_MANAGE SUBCMD:IBP_CHNG RID:%s id:" LU " reliablity:%s size:" LU
-                " expiration: %s(" TT ")\n", alog->rl_map[a.ri].name, a.id, _ibp_rel_map[a.rel],
+                " expiration: %s(" TT ")\n", _alog_rid_name(alog, a.ri), a.id, ALOG_MAP(_ibp_rel_map, a.rel),
                 a.size, buf, t);
     }
 
@@ -1664,7 +1672,7 @@ int alog_append_alias_manage_change(int tid, int ri, osd_id_t id, uint64_t offse
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_MANAGE_CHANGE);
+    ahdr_ul(tid, ALOG_REC_ALIAS_MANAGE_CHANGE);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_manage_change: Error with write!\n");
 
     alog_unlock();
@@ -1685,10 +1693,9 @@ int alog_read_alias_manage_change(activity_log_t *alog, int cmd, FILE *outfd)
     if (outfd != NULL) {
         t = a.time;
         apr_ctime(buf, ibp2apr_time(a.time));
-        buf[strlen(buf) - 1] = '\0';    //** chomp the \n from ctime_r
         fprintf(outfd,
                 "CMD:IBP_ALIAS_MANAGE SUBCMD:IBP_CHNG RID:%s  id:" LU " offset:" LU " size:" LU
-                " expiration: %s(" TT ")\n", alog->rl_map[a.ri].name, a.id, a.offset, a.size, buf,
+                " expiration: %s(" TT ")\n", _alog_rid_name(alog, a.ri), a.id, a.offset, a.size, buf,
                 t);
     }
 
@@ -1729,8 +1736,8 @@ int _alog_append_pm_incdec(int tid, int cmd, int subcmd, int ri, osd_id_t pid, o
     a.ri = ri;
     a.captype = cap_type;
     a.subcmd = subcmd;
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_MANAGE_INCDEC);
-    awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_pm_incdec: Error with write!\n");
+    ahdr(tid, ALOG_REC_ALIAS_MANAGE_INCDEC);
+    awrite(_alog->fd, &a, sizeof(a), "alog_append_pm_incdec: Error with write!\n");
 
     return (0);
 }
@@ -1745,8 +1752,8 @@ int alog_read_alias_manage_incdec(activity_log_t *alog, int cmd, FILE *outfd)
 
     if (outfd != NULL) {
         fprintf(outfd, "CMD:IBP_ALIAS_MANAGE SUBCMD:%s RID:%s pid:" LU " id:" LU " cap_type:%s\n",
-                _ibp_subcmd_map[a.subcmd], alog->rl_map[a.ri].name, a.pid, a.id,
-                _ibp_captype_map[a.captype]);
+                ALOG_MAP(_ibp_subcmd_map, a.subcmd), _alog_rid_name(alog, a.ri), a.pid, a.id,
+                ALOG_MAP(_ibp_captype_map, a.captype));
     }
 
     return (0);
@@ -1766,8 +1773,8 @@ int _alog_append_m_incdec(int tid, int cmd, int subcmd, int ri, osd_id_t id, int
     a.ri = ri;
     a.captype = cap_type;
     a.subcmd = subcmd;
-    _alog->append_header(_alog->fd, tid, ALOG_REC_MANAGE_INCDEC);
-    awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_m_incdec: Error with write!\n");
+    ahdr(tid, ALOG_REC_MANAGE_INCDEC);
+    awrite(_alog->fd, &a, sizeof(a), "alog_append_m_incdec: Error with write!\n");
 
     return (0);
 }
@@ -1782,8 +1789,8 @@ int alog_read_manage_incdec(activity_log_t *alog, int cmd, FILE *outfd)
 
     if (outfd != NULL) {
         fprintf(outfd, "CMD:IBP_MANAGE SUBCMD:%s RID:%s id:" LU " cap_type:%s\n",
-                _ibp_subcmd_map[a.subcmd], alog->rl_map[a.ri].name, a.id,
-                _ibp_captype_map[a.captype]);
+                ALOG_MAP(_ibp_subcmd_map, a.subcmd), _alog_rid_name(alog, a.ri), a.id,
+                ALOG_MAP(_ibp_captype_map, a.captype));
     }
 
     return (0);
@@ -1832,7 +1839,7 @@ int alog_append_manage_bad(int tid, int command, int subcmd)
 
     a.cmd = command;
     a.subcmd = subcmd;
-    _alog->append_header(_alog->fd, tid, ALOG_REC_MANAGE_BAD);
+    ahdr_ul(tid, ALOG_REC_MANAGE_BAD);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_manage_bad: Error with write!\n");
 
     alog_unlock();
@@ -1849,9 +1856,9 @@ int alog_read_manage_bad(activity_log_t *alog, int cmd, FILE *outfd)
 
     if (outfd != NULL) {
         if (a.cmd == IBP_MANAGE) {
-            fprintf(outfd, "CMD:IBP_MANAGE SUBCMD:%s\n", _ibp_subcmd_map[a.subcmd]);
+            fprintf(outfd, "CMD:IBP_MANAGE SUBCMD:%s\n", ALOG_MAP(_ibp_subcmd_map, a.subcmd));
         } else {
-            fprintf(outfd, "CMD:IBP_ALIAS_MANAGE SUBCMD:%s\n", _ibp_subcmd_map[a.subcmd]);
+            fprintf(outfd, "CMD:IBP_ALIAS_MANAGE SUBCMD:%s\n", ALOG_MAP(_ibp_subcmd_map, a.subcmd));
         }
     }
 
@@ -1873,7 +1880,7 @@ int alog_append_status_inq(int tid, int ri)
     alog_checksize();
 
     a = ri;
-    _alog->append_header(_alog->fd, tid, ALOG_REC_STATUS_INQ);
+    ahdr_ul(tid, ALOG_REC_STATUS_INQ);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_status_inq: Error with write!\n");
 
     alog_unlock();
@@ -1889,7 +1896,7 @@ int alog_read_status_inq(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_stats_inq: Error with read!\n");
 
     if (outfd != NULL) {
-        fprintf(outfd, "CMD:IBP_STATUS SUBCMD:IP_ST_INQ  RID:%s \n", alog->rl_map[a].name);
+        fprintf(outfd, "CMD:IBP_STATUS SUBCMD:IP_ST_INQ  RID:%s \n", _alog_rid_name(alog, a));
     }
 
     return (0);
@@ -1910,7 +1917,7 @@ int alog_append_status_stats(int tid, apr_time_t start_time)
     alog_checksize();
 
     a = start_time;
-    _alog->append_header(_alog->fd, tid, ALOG_REC_STATUS_STATS);
+    ahdr_ul(tid, ALOG_REC_STATUS_STATS);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_status_stats: Error with write!\n");
 
     alog_unlock();
@@ -1949,7 +1956,7 @@ int alog_append_subcmd(int tid, int command, int subcmd)
     alog_checksize();
 
     a = subcmd;
-    _alog->append_header(_alog->fd, tid, command);
+    ahdr_ul(tid, command);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_subcmd: Error with write!\n");
 
     alog_unlock();
@@ -2030,7 +2037,7 @@ int alog_append_res_id(int command, int tid, int rindex, osd_id_t id)
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, command);
+    ahdr_ul(tid, command);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_res_id: Error with write!\n");
 
     alog_unlock();
@@ -2047,10 +2054,8 @@ int alog_read_res_id(const char *cmd_name, activity_log_t *alog, int cmd, FILE *
     aread(alog->fd, &a, sizeof(a), "alog_read_res_id: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         ri = a.ri;
-        fprintf(outfd, "CMD:%s RID: %s oid:" LU "\n", cmd_name, alog->rl_map[ri].name, a.id);
+        fprintf(outfd, "CMD:%s RID: %s oid:" LU "\n", cmd_name, _alog_rid_name(alog, ri), a.id);
     }
 
     return (0);
@@ -2094,7 +2099,7 @@ int _alog_append_alias_alloc32(int tid, int ri, osd_id_t id, uint64_t offset, ui
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_ALLOC32);
+    ahdr_ul(tid, ALOG_REC_ALIAS_ALLOC32);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_alloc32: Error with write!\n");
 
     alog_unlock();
@@ -2113,17 +2118,14 @@ int alog_read_alias_alloc32(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_alias_alloc32: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         offset = a.offset;
         size = a.size;
         t = a.expire;
         apr_ctime(buf, ibp2apr_time(a.expire));
-        buf[strlen(buf) - 1] = '\0';    //** chomp the \n from ctime_r
 
         fprintf(outfd,
                 "CMD:IBP_ALIAS_ALLOCATE  RID:%s id:" LU " offset:" LU " size:" LU " expire:%s(" TT
-                ")\n", alog->rl_map[a.ri].name, a.id, offset, size, buf, t);
+                ")\n", _alog_rid_name(alog, a.ri), a.id, offset, size, buf, t);
     }
 
     return (0);
@@ -2147,7 +2149,7 @@ int _alog_append_alias_alloc64(int tid, int ri, osd_id_t id, uint64_t offset, ui
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_ALIAS_ALLOC64);
+    ahdr_ul(tid, ALOG_REC_ALIAS_ALLOC64);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_alias_alloc64: Error with write!\n");
 
     alog_unlock();
@@ -2166,17 +2168,14 @@ int alog_read_alias_alloc64(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &a, sizeof(a), "alog_read_alias_alloc64: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         offset = a.offset;
         size = a.size;
         t = a.expire;
         apr_ctime(buf, ibp2apr_time(a.expire));
-        buf[strlen(buf) - 1] = '\0';    //** chomp the \n from ctime_r
 
         fprintf(outfd,
                 "CMD:IBP_ALIAS_ALLOCATE  RID:%s id:" LU " offset:" LU " size:" LU " expire:%s(" TT
-                ")\n", alog->rl_map[a.ri].name, a.id, offset, size, buf, t);
+                ")\n", _alog_rid_name(alog, a.ri), a.id, offset, size, buf, t);
     }
 
     return (0);
@@ -2260,7 +2259,7 @@ int alog_append_ibp_merge(int tid, osd_id_t mid, osd_id_t cid, int rindex)
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_IBP_MERGE);
+    ahdr_ul(tid, ALOG_REC_IBP_MERGE);
     awrite_ul(_alog->fd, &a, sizeof(a), "alog_append_ibp_merge: Error with write!\n");
 
     awrite_ul(_alog->fd, &cid, sizeof(cid), "alog_append_ibp_merge: Error with write!\n");
@@ -2281,11 +2280,9 @@ int alog_read_ibp_merge(activity_log_t *alog, int cmd, FILE *outfd)
     aread(alog->fd, &cid, sizeof(cid), "alog_read_ibp_merge: Error with read!\n");
 
     if (outfd != NULL) {
-        if (a.ri == 255)
-            a.ri = alog->nres;
         ri = a.ri;
         fprintf(outfd, "CMD:IBP_MERGE_ALLOCATE RID: %s mid:" LU " cid:" LU "\n",
-                alog->rl_map[ri].name, a.id, cid);
+                _alog_rid_name(alog, ri), a.id, cid);
     }
 
     return (0);
@@ -2302,7 +2299,7 @@ int alog_append_osd_id(int tid, osd_id_t id)
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_OSD_ID);
+    ahdr_ul(tid, ALOG_REC_OSD_ID);
     awrite_ul(_alog->fd, &id, sizeof(id), "alog_append_osd_id: Error with write!\n");
 
     alog_unlock();
@@ -2380,7 +2377,7 @@ int alog_append_ibp_allocate(int tid, int rindex, uint64_t max_size, int atype, 
         a64.size = max_size;
     }
 
-    _alog->append_header(_alog->fd, tid, cmd);
+    ahdr_ul(tid, cmd);
     awrite_ul(_alog->fd, d, nbytes, "alog_append_ibp_allocate: Error with write!\n");
 
     alog_unlock();
@@ -2415,13 +2412,10 @@ int alog_read_ibp_allocate(activity_log_t *alog, int cmd, FILE *outfd)
     }
 
     if (outfd != NULL) {
-        if (ri == 255)
-            ri = alog->nres;
         apr_ctime(buffer, ibp2apr_time(t));
-        buffer[strlen(buffer) - 1] = '\0';      //** chomp the \n from ctime_r
         fprintf(outfd,
                 "CMD:IBP_ALLOCATE RID:%s type:%s rel:%s size=" LU " expiration:%s(" TT ")\n",
-                alog->rl_map[ri].name, _ibp_type_map[atype], _ibp_rel_map[rel], msize, buffer, t);
+                _alog_rid_name(alog, ri), ALOG_MAP(_ibp_type_map, atype), ALOG_MAP(_ibp_rel_map, rel), msize, buffer, t);
     }
 
     return (0);
@@ -2464,7 +2458,7 @@ int alog_append_ibp_split_allocate(int tid, int rindex, osd_id_t mid, uint64_t m
         a64.size = max_size;
     }
 
-    _alog->append_header(_alog->fd, tid, cmd);
+    ahdr_ul(tid, cmd);
     awrite_ul(_alog->fd, &mid, sizeof(mid), "alog_append_ibp_split_allocate: Error with write!\n");
     awrite_ul(_alog->fd, d, nbytes, "alog_append_ibp_split_allocate: Error with write!\n");
 
@@ -2503,14 +2497,11 @@ int alog_read_ibp_split_allocate(activity_log_t *alog, int cmd, FILE *outfd)
     }
 
     if (outfd != NULL) {
-        if (ri == 255)
-            ri = alog->nres;
         apr_ctime(buffer, ibp2apr_time(t));
-        buffer[strlen(buffer) - 1] = '\0';      //** chomp the \n from ctime_r
         fprintf(outfd,
                 "CMD:IBP_SPLIT_ALLOCATE MID:" LU " RID:%s type:%s rel:%s size:" LU
-                " expiration:%s(" TT ")\n", mid, alog->rl_map[ri].name, _ibp_type_map[atype],
-                _ibp_rel_map[rel], msize, buffer, t);
+                " expiration:%s(" TT ")\n", mid, _alog_rid_name(alog, ri), ALOG_MAP(_ibp_type_map, atype),
+                ALOG_MAP(_ibp_rel_map, rel), msize, buffer, t);
     }
 
     return (0);
@@ -2529,7 +2520,7 @@ int alog_append_cmd_result(int tid, int status)
     alog_lock();
     alog_checksize();
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_CMD_RESULT);
+    ahdr_ul(tid, ALOG_REC_CMD_RESULT);
 
     n8 = -status;
     if (status > 0)
@@ -2553,7 +2544,7 @@ int alog_read_cmd_result(activity_log_t *alog, int cmd, FILE *outfd)
     if (outfd != NULL) {
         if (n8 == 0)
             status = IBP_OK;
-        fprintf(outfd, "RESULT: %s(%d) -------------------\n", _ibp_error_map[n8], status);
+        fprintf(outfd, "RESULT: %s(%d) -------------------\n", ALOG_MAP(_ibp_error_map, n8), status);
     }
 
     return (0);
@@ -2579,12 +2570,12 @@ int _alog_append_thread_open(int tid, int ns_id, int family, char *address)
     nsmap->used = 1;
     memcpy(nsmap->address, address, sizeof(nsmap->address));
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_THREAD_OPEN);
+    ahdr(tid, ALOG_REC_THREAD_OPEN);
 
     n16 = tid;
-    awrite_ul(_alog->fd, &n16, sizeof(n16), "alog_append_thread_open: Error with write!\n");
+    awrite(_alog->fd, &n16, sizeof(n16), "alog_append_thread_open: Error with write!\n");
     n32 = ns_id;
-    awrite_ul(_alog->fd, &n32, sizeof(n32), "alog_append_thread_open: Error with write!\n");
+    awrite(_alog->fd, &n32, sizeof(n32), "alog_append_thread_open: Error with write!\n");
 
     n8 = 0;
     n16 = 4;
@@ -2592,8 +2583,8 @@ int _alog_append_thread_open(int tid, int ns_id, int family, char *address)
         n8 = 1;
         n16 = 16;
     }
-    awrite_ul(_alog->fd, &n8, sizeof(n8), "alog_append_thread_open: Error with write!\n");
-    awrite_ul(_alog->fd, address, n16, "alog_append_thread_open: Error with write!\n");
+    awrite(_alog->fd, &n8, sizeof(n8), "alog_append_thread_open: Error with write!\n");
+    awrite(_alog->fd, address, n16, "alog_append_thread_open: Error with write!\n");
 
     return (0);
 }
@@ -2649,7 +2640,7 @@ int alog_read_thread_open(activity_log_t *alog, int cmd, FILE *outfd)
     nsmap->id = ns_id;
     nsmap->family = family;
     nsmap->used = 1;
-    memcpy(nsmap->address, address, sizeof(nsmap->address));
+    memcpy(nsmap->address, rawaddress, sizeof(nsmap->address));
 
     if (outfd != NULL) {
         address2ipdecstr(address, rawaddress, family);
@@ -2674,7 +2665,7 @@ int alog_append_thread_close(int tid, int ncmds)
 
     _alog->ns_map[tid].used = 0;
 
-    _alog->append_header(_alog->fd, tid, ALOG_REC_THREAD_CLOSE);
+    ahdr_ul(tid, ALOG_REC_THREAD_CLOSE);
 
     awrite_ul(_alog->fd, &n, sizeof(n), "alog_append_thread_close: Error writing rec\n");
 
@@ -2717,12 +2708,12 @@ int _alog_config()
 
 //   alog_checksize();
 
-    _alog->append_header(_alog->fd, 0, ALOG_REC_IBP_CONFIG);
+    ahdr(0, ALOG_REC_IBP_CONFIG);
 
     start_pos = tbx_io_ftell(_alog->fd);       //** Keep track of the starting position
 
     //** Preserve the space for the config length
-    awrite_ul(_alog->fd, &nbytes, sizeof(nbytes), "_alog_config: Error storing placeholder!\n");
+    awrite(_alog->fd, &nbytes, sizeof(nbytes), "_alog_config: Error storing placeholder!\n");
 
     //*** Pring the config **
     print_config(buffer, &used, sizeof(buffer), global_config);
@@ -2731,7 +2722,7 @@ int _alog_config()
     end_pos = tbx_io_ftell(_alog->fd); //*** Keep track of my final position
     tbx_io_fseek(_alog->fd, start_pos, SEEK_SET);      //** Move back to the length field
     nbytes = end_pos - (start_pos + sizeof(nbytes));    //** and write it
-    awrite_ul(_alog->fd, &nbytes, sizeof(nbytes), "_alog_config: Error storing config size!\n");
+    awrite(_alog->fd, &nbytes, sizeof(nbytes), "_alog_config: Error storing config size!\n");
     tbx_io_fseek(_alog->fd, end_pos, SEEK_SET);        //** Move to the end of the record
 
     return (0);
@@ -2780,10 +2771,10 @@ int _alog_resources()
 
 //   alog_checksize();
 
-    _alog->append_header(_alog->fd, 0, ALOG_REC_RESOURCE_LIST);
+    ahdr(0, ALOG_REC_RESOURCE_LIST);
 
     n16 = resource_list_n_used(global_config->rl);
-    awrite_ul(_alog->fd, &n16, sizeof(n16), "_alog_resources: Error storing data!\n");
+    awrite(_alog->fd, &n16, sizeof(n16), "_alog_resources: Error storing data!\n");
     i = n16;
     log_printf(0, "alog_read_res: nres=%d\n", i);
 
@@ -2792,10 +2783,10 @@ int _alog_resources()
     while ((r = resource_list_iterator_next(global_config->rl, &it)) != NULL) {
         log_printf(0, "alog_read_res: i=%d rl_index=%d\n", i, r->rl_index);
         n16 = r->rl_index;
-        awrite_ul(_alog->fd, &n16, sizeof(n16), "_alog_resources: Error storing data!\n");
+        awrite(_alog->fd, &n16, sizeof(n16), "_alog_resources: Error storing data!\n");
         n8 = strlen(r->name);
-        awrite_ul(_alog->fd, &n8, sizeof(n8), "_alog_resources: Error storing data!\n");
-        awrite_ul(_alog->fd, r->name, n8, "_alog_resources: Error storing data!\n");
+        awrite(_alog->fd, &n8, sizeof(n8), "_alog_resources: Error storing data!\n");
+        awrite(_alog->fd, r->name, n8, "_alog_resources: Error storing data!\n");
         i++;
     }
     resource_list_iterator_destroy(global_config->rl, &it);
@@ -2808,11 +2799,15 @@ int alog_read_resource_list(activity_log_t *alog, int cmd, FILE *outfd)
 {
     uint8_t n8;
     uint16_t n16;
-    int i, nres, index;
-    char name[512];
+    int i, nres, nmap, err;
+    int *index;
+    rl_map_t *name;
 
-    if (alog->rl_map != NULL)
+    if (alog->rl_map != NULL) {
         tbx_free(alog->rl_map);
+        alog->rl_map = NULL;
+    }
+    alog->nres = 0;
 
     aread(alog->fd, &n16, sizeof(n16), "alog_read_resource_list: Error reading data!\n");
     nres = n16;
@@ -2820,27 +2815,39 @@ int alog_read_resource_list(activity_log_t *alog, int cmd, FILE *outfd)
         fprintf(outfd, "CMD:RESOURCE_LIST nres: %d -------------------------------\n", nres);
     }
 
-    tbx_type_malloc(alog->rl_map, rl_map_t, nres+1);
-    assert_result_not_null(alog->rl_map);
-    alog->nres = nres;
-    strcpy(alog->rl_map[nres].name, "BAD");
-
+    //** The index is the RID's slot so it can be past nres.  Read them all before sizing the map
+    tbx_type_malloc_clear(index, int, nres+1);
+    tbx_type_malloc_clear(name, rl_map_t, nres+1);
+    err = 0;
+    nmap = 0;
     for (i = 0; i < nres; i++) {
-        aread(alog->fd, &n16, sizeof(n16), "alog_read_resource_list: Error reading data!\n");
-        index = n16;
-
-        aread(alog->fd, &n8, sizeof(n8), "alog_read_resource_list: Error reading data!\n");
-        aread(alog->fd, name, n8, "alog_read_resource_list: Error reading data!\n");
-        name[n8] = '\0';
-
-        strcpy(alog->rl_map[index].name, name);
+        if (((int)tbx_io_fread(&n16, 1, sizeof(n16), alog->fd) != sizeof(n16)) ||
+            ((int)tbx_io_fread(&n8, 1, sizeof(n8), alog->fd) != sizeof(n8)) ||
+            ((int)tbx_io_fread(name[i].name, 1, n8, alog->fd) != n8)) {
+            log_printf(0, "alog_read_resource_list: Error reading data!\n");
+            err = 1;
+            break;
+        }
+        index[i] = n16;
+        name[i].name[n8] = '\0';
+        if (index[i] >= nmap) nmap = index[i] + 1;
 
         if (outfd != NULL) {
-            fprintf(outfd, "%d - %s\n", index, name);
+            fprintf(outfd, "%d - %s\n", index[i], name[i].name);
         }
     }
 
-    return (0);
+    if (err == 0) {
+        tbx_type_malloc_clear(alog->rl_map, rl_map_t, nmap+1);
+        alog->nres = nmap;
+        for (i = 0; i < nres; i++) {
+            strcpy(alog->rl_map[index[i]].name, name[i].name);
+        }
+    }
+
+    tbx_free(index);
+    tbx_free(name);
+    return (err);
 }
 
 //************************************************************************
@@ -2920,6 +2927,12 @@ void _alog_init_constants()
     _ibp_error_map[-IBP_E_INVALID_PRIVATE_KEY_FILE] = "IBP_E_INVALID_PRIVATE_KEY_FILE";
     _ibp_error_map[-IBP_E_AUTHEN_NOT_SUPPORT] = "IBP_E_AUTHEN_NOT_SUPPORT";
     _ibp_error_map[-IBP_E_AUTHENTICATION_FAILED] = "IBP_E_AUTHENTICATION_FAILED";
+    _ibp_error_map[-IBP_E_INVALID_HOST] = "IBP_E_INVALID_HOST";
+    _ibp_error_map[-IBP_E_CANT_CONNECT] = "IBP_E_CANT_CONNECT";
+    _ibp_error_map[-IBP_E_CHKSUM] = "IBP_E_CHKSUM";
+    _ibp_error_map[-IBP_E_CHKSUM_TYPE] = "IBP_E_CHKSUM_TYPE";
+    _ibp_error_map[-IBP_E_CHKSUM_BLOCKSIZE] = "IBP_E_CHKSUM_BLOCKSIZE";
+    _ibp_error_map[-IBP_E_OUT_OF_SOCKETS] = "IBP_E_OUT_OF_SOCKETS";
 
     _ibp_subcmd_map[IBP_PROBE] = "IBP_PROBE";
     _ibp_subcmd_map[IBP_INCR] = "IBP_INCR";
@@ -2972,8 +2985,10 @@ void alog_open()
     _alog_name = global_config->server.alog_name;
     _alog_max_size = global_config->server.alog_max_size;
 
-    if (_alog_max_size <= 0)
+    if (_alog_max_size <= 0) {
+        alog_unlock();
         return;
+    }
 
     _alog = activity_log_open(_alog_name, 2 * global_config->server.max_threads, ALOG_APPEND);
 
@@ -2999,6 +3014,11 @@ void alog_close()
     activity_log_close(_alog);
 
     alog_unlock();
+
+    //** Wait for any transfer still going before the locks and config go away
+    apr_thread_mutex_lock(_alog_send_lock);
+    _alog_send_thread_reap();
+    apr_thread_mutex_unlock(_alog_send_lock);
 }
 
 //************************************************************************
@@ -3012,6 +3032,7 @@ int _alog_transfer_data(char *fname)
     activity_log_t alog;
     const int bufsize = 1024 * 1024;
     char buffer[bufsize];
+    char *host;
     envelope_t env;
     tbx_ns_t *ns;
     uint32_t response;
@@ -3049,8 +3070,10 @@ int _alog_transfer_data(char *fname)
     //** Add the message header reserving space for the envelope
     tbx_io_fseeko(alog.fd, 0, SEEK_END);
     messagesize = tbx_io_ftell(alog.fd);
+    host = global_config->server.iface[0].hostname;
+    if (strcmp(host, "0.0.0.0") == 0) host = global_config->server.hostname;   //** Name the depot, not the wildcard address
     n = sprintf(&(buffer[ENVELOPE_SIZE]), "%s " LU " " TT " " TT " " TT "\n",
-                global_config->server.iface[0].hostname, messagesize, alog.header.start_time,
+                host, messagesize, alog.header.start_time,
                 alog.header.end_time, apr_time_now());
 
     //** Encode the header and place it at the begininning
@@ -3155,7 +3178,7 @@ void *_send_alog_thread(apr_thread_t *th, void *arg)
     apr_thread_mutex_lock(_alog_send_lock);
 
     //** Check if we have a valid host/port.  If not dump the stack and exit
-    if ((global_config->server.alog_port <= 0) && (global_config->server.alog_host == NULL)) {
+    if ((global_config->server.alog_port <= 0) || (global_config->server.alog_host == NULL)) {
         log_printf(10, "_send_alog_thread: Invalid host/port.  Skipping transfer\n");
         tbx_stack_empty(_alog_pending_stack, 1);
     }
@@ -3187,6 +3210,22 @@ void *_send_alog_thread(apr_thread_t *th, void *arg)
     apr_thread_mutex_unlock(_alog_send_lock);
 
     return (NULL);
+}
+
+//************************************************************************
+// _alog_send_thread_reap - Waits for the last send thread and frees it
+//************************************************************************
+
+void _alog_send_thread_reap()
+{
+    apr_status_t dummy;
+
+    if (_alog_send_thread == NULL) return;
+
+    apr_thread_join(&dummy, _alog_send_thread);
+    tbx_apr_pool_destroy(_alog_send_mpool);
+    _alog_send_thread = NULL;
+    _alog_send_mpool = NULL;
 }
 
 //************************************************************************
@@ -3258,8 +3297,9 @@ void _alog_send_data()
                 _alog_count = n;
         }
 
-        //** Too much data pending so drop the oldest slots
-        while (tbx_stack_count(_alog_pending_stack) >= global_config->server.alog_max_history) {
+        //** Too much data pending so drop the oldest slots.  A max_history of 0 or less keeps none.
+        while ((tbx_stack_count(_alog_pending_stack) > 0) &&
+               (tbx_stack_count(_alog_pending_stack) >= global_config->server.alog_max_history)) {
             tbx_stack_move_to_bottom(_alog_pending_stack);
             file = (char *) tbx_stack_get_current_data(_alog_pending_stack);
             remove(file);
@@ -3286,9 +3326,7 @@ void _alog_send_data()
 
         //*** Spawn the thread to perform the send if needed ***
         if (new_transfer == 1) {
-            if (_alog_send_thread != NULL) {
-                tbx_apr_pool_destroy(_alog_send_mpool);     //** Only way to free the _alog_send_thread memory:(
-            }
+            _alog_send_thread_reap();   //** The old thread has nothing left to send so this doesn't block
             assert_result(tbx_apr_pool_create(&_alog_send_mpool, NULL), APR_SUCCESS);
             apr_thread_create(&_alog_send_thread, NULL, _send_alog_thread, NULL, _alog_send_mpool);
         }
@@ -3509,7 +3547,6 @@ void print_header_date_utime_id(FILE *fd, apr_time_t t, int id)
         return;
 
     apr_ctime(buffer, ibp2apr_time(t));
-    buffer[strlen(buffer) - 1] = '\0';  //** chomp the \n from ctime_r
     fprintf(fd, "%s(" TT ") ns: %d : ", buffer, t, id);
 }
 
@@ -3526,7 +3563,6 @@ void print_header_date_id(FILE *fd, apr_time_t t, int id)
         return;
 
     apr_ctime(buffer, ibp2apr_time(t));
-    buffer[strlen(buffer) - 1] = '\0';  //** chomp the \n from ctime_r
     fprintf(fd, "%s ns: %d : ", buffer, id);
 }
 
@@ -3717,8 +3753,26 @@ void activity_log_add_commands(activity_log_t *alog)
 
 
 //************************************************************************
-// activity_log_open - Opens a stats log.  If it is an existing log
-//     data is appended
+// _alog_set_max_id - Sets the log's thread count, which sizes ns_map, and
+//     the header width that goes with it: 1 byte ids below 256, 2 bytes after
+//************************************************************************
+
+static void _alog_set_max_id(activity_log_t *alog, int max_id)
+{
+    alog->max_id = max_id;
+    if (max_id < 256) {
+        alog->append_header = activity_log_append_header_1byte_id;
+        alog->read_header = activity_log_read_header_1byte_id;
+    } else {
+        alog->append_header = activity_log_append_header_2byte_id;
+        alog->read_header = activity_log_read_header_2byte_id;
+    }
+}
+
+//************************************************************************
+// activity_log_open - Opens a stats log.  If it is an existing log data is
+//     appended after a new open record with this max_id, even when an old
+//     log written with another max_id has to be walked to find its end
 //************************************************************************
 
 activity_log_t *activity_log_open(const char *logname, int max_id, int mode)
@@ -3742,14 +3796,7 @@ activity_log_t *activity_log_open(const char *logname, int max_id, int mode)
     alog->ns_map = NULL;
     alog->mode = mode;
     alog->name = tbx_stk_strdup(logname);
-    alog->max_id = max_id;
-    if (max_id < 256) {
-        alog->append_header = activity_log_append_header_1byte_id;
-        alog->read_header = activity_log_read_header_1byte_id;
-    } else {
-        alog->append_header = activity_log_append_header_2byte_id;
-        alog->read_header = activity_log_read_header_2byte_id;
-    }
+    _alog_set_max_id(alog, max_id);
 
     alog->curr_size = 0;
 
@@ -3766,11 +3813,14 @@ activity_log_t *activity_log_open(const char *logname, int max_id, int mode)
         }
     } else {
         alog->fd = tbx_io_fopen(alog->name, "r+");
+        if (alog->fd != NULL) fchmod(fileno(alog->fd), S_IRUSR|S_IWUSR);  //** Older logs may hold caps
         if (alog->fd == NULL) {
             log_printf(10, "activity_log_t: Doesn't look like %s exists. Creating new file\n",
                        alog->name);
 
-            alog->fd = tbx_io_fopen(alog->name, "w+");
+            int fd = open(alog->name, O_RDWR|O_CREAT|O_TRUNC|O_CLOEXEC, S_IRUSR|S_IWUSR);
+            alog->fd = (fd == -1) ? NULL : fdopen(fd, "w+");
+            if ((alog->fd == NULL) && (fd != -1)) close(fd);
             if (alog->fd == NULL) {
                 log_printf(0, "activity_log_t: Can't open %s for READ/WRITE!\n", alog->name);
                 return (NULL);
@@ -3790,6 +3840,9 @@ activity_log_t *activity_log_open(const char *logname, int max_id, int mode)
             }
         }
 
+        //** Walking an old log reads its open records, which set the thread count and header width it was
+        //** written with.  This depot writes its own open record, so it goes back to its own thread count
+        _alog_set_max_id(alog, max_id);
         activity_log_open_rec(alog);    //** Write the open record
     }
 

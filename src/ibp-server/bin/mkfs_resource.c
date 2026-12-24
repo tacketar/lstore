@@ -47,10 +47,15 @@ int main(int argc, const char **argv)
     if (argc > 6) nbytes = 1024 * 1024 * atoll(argv[6]);
 
     n_partitions = atoll(argv[5]);
+    if (n_partitions < 1) {
+        printf("Invalid n_partitions=%s.  It must be at least 1.\n", argv[5]);
+        return (1);
+    }
     tbx_construct_fn_static();
 
-    if (ibp_str2rid((char *) argv[1], &rid) != 0) {
+    if (ibps_str2rid((char *) argv[1], &rid) != 0) {
         printf("Invalid RID format!  RID=%s\n", argv[1]);
+        err = 1;
     } else {
         err = mkfs_resource(rid, (char *) argv[2], (char *) argv[3], (char *) argv[4], nbytes, n_partitions);
     }

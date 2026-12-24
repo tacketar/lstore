@@ -50,8 +50,6 @@ void envelope_get(envelope_t *env, env_command_t *cmd, uint32_t *size);
 void set_env_command(env_command_t *cmd, int b0, int b1, int b2, int b3);
 void set_env_command_uint32(env_command_t *cmd, uint32_t n);
 uint32_t get_env_command_uint32(env_command_t *cmd);
-int env_cmd_within_subnet(env_command_t *cmd, env_command_t *cmd_net, int bits);
-int env_cmd_compare(env_command_t *cmd1, env_command_t *cmd2);
 
 #ifdef __cplusplus
 }

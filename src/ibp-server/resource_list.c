@@ -25,6 +25,97 @@
 #include "resource_list.h"
 #include "resource.h"
 
+#define RL_MAX_HELD 32          //** Max lookups a thread can hold at once
+#define RL_WAIT_LOG apr_time_from_sec(60)   //** How often to log while waiting on a resource still in use
+
+//** Resources looked up by this thread.  They're released when its command finishes.
+static __thread Resource_t *rl_held[RL_MAX_HELD];
+static __thread int rl_n_held = 0;
+
+//****************************************************************
+// _rl_unref - Releases a resource reference.  The list lock should be held
+//****************************************************************
+
+static void _rl_unref(Resource_list_t *rl, Resource_t *r)
+{
+    r->rl_refs--;
+    if (r->rl_refs <= 0) apr_thread_cond_broadcast(rl->refs_cond);
+}
+
+//****************************************************************
+// resource_list_release_held - Releases the resources looked up by this
+//     thread.  The worker calls this after each command.
+//****************************************************************
+
+void resource_list_release_held(Resource_list_t *rl)
+{
+    int i;
+
+    if (rl_n_held == 0) return;
+
+    apr_thread_mutex_lock(rl->lock);
+    for (i=0; i<rl_n_held; i++) _rl_unref(rl, rl_held[i]);
+    rl_n_held = 0;
+    apr_thread_mutex_unlock(rl->lock);
+}
+
+//****************************************************************
+// resource_list_release_held_resource - Releases this thread's lookups of
+//     the resource.  Used before the thread frees it.
+//****************************************************************
+
+void resource_list_release_held_resource(Resource_list_t *rl, Resource_t *r)
+{
+    int i, j;
+
+    apr_thread_mutex_lock(rl->lock);
+    for (i=0, j=0; i<rl_n_held; i++) {
+        if (rl_held[i] == r) {
+            _rl_unref(rl, r);
+        } else {
+            rl_held[j++] = rl_held[i];
+        }
+    }
+    rl_n_held = j;
+    apr_thread_mutex_unlock(rl->lock);
+}
+
+//****************************************************************
+// resource_list_refs - Returns the number of references held to the resource
+//****************************************************************
+
+int resource_list_refs(Resource_list_t *rl, Resource_t *r)
+{
+    int n;
+
+    apr_thread_mutex_lock(rl->lock);
+    n = r->rl_refs;
+    apr_thread_mutex_unlock(rl->lock);
+
+    return (n);
+}
+
+//****************************************************************
+// resource_list_wait_unused - Waits until nothing holds a reference to the
+//     resource.  It should already be removed from the list so no new ones
+//     are made.
+//****************************************************************
+
+void resource_list_wait_unused(Resource_list_t *rl, Resource_t *r)
+{
+    apr_time_t start;
+
+    start = apr_time_now();
+    apr_thread_mutex_lock(rl->lock);
+    while (r->rl_refs > 0) {
+        if (apr_thread_cond_timedwait(rl->refs_cond, rl->lock, RL_WAIT_LOG) == APR_TIMEUP) {
+            log_printf(0, "Waiting on %d command(s) still using RID %s for " TT " secs\n", r->rl_refs, r->name,
+                       apr_time_sec(apr_time_now() - start));
+        }
+    }
+    apr_thread_mutex_unlock(rl->lock);
+}
+
 //****************************************************************
 // resource_list_n_used - Returns the number of resources
 //****************************************************************
@@ -46,20 +137,31 @@ int resource_list_n_used(Resource_list_t *rl)
 
 resource_list_iterator_t resource_list_iterator(Resource_list_t *rl)
 {
-    return (0);
+    resource_list_iterator_t it;
+
+    it.slot = 0;
+    it.r = NULL;
+    return (it);
 }
 
 //****************************************************************
-// resource_list_iterator_destroy - Destroys a resource list iterator
+// resource_list_iterator_destroy - Destroys a resource list iterator and
+//     releases the resource it's on
 //****************************************************************
 
 void resource_list_iterator_destroy(Resource_list_t *rl, resource_list_iterator_t *it)
 {
-    return;
+    if (it->r == NULL) return;
+
+    apr_thread_mutex_lock(rl->lock);
+    _rl_unref(rl, it->r);
+    apr_thread_mutex_unlock(rl->lock);
+    it->r = NULL;
 }
 
 //****************************************************************
-// resource_list_iterator_next - Returns the next resource
+// resource_list_iterator_next - Returns the next resource.  The iterator holds
+//     a reference to it until the next call or the iterator is destroyed.
 //****************************************************************
 
 Resource_t *resource_list_iterator_next(Resource_list_t *rl, resource_list_iterator_t *it)
@@ -67,28 +169,29 @@ Resource_t *resource_list_iterator_next(Resource_list_t *rl, resource_list_itera
     int i;
     Resource_t *r;
 
-    log_printf(15, "resource_list_iterator_next: start it=%d max=%d n=%d\n", *it, rl->max_res,
-               rl->n);
-    tbx_log_flush();
-
     apr_thread_mutex_lock(rl->lock);
 
-    for (i = (*it); i < rl->max_res; i++) {
+    if (it->r) {
+        _rl_unref(rl, it->r);
+        it->r = NULL;
+    }
+
+    r = NULL;
+    for (i = it->slot; i < rl->max_res; i++) {
         if (rl->res[i].used == 1) {
-            *it = i + 1;
+            it->slot = i + 1;
             r = rl->res[i].r;
-            apr_thread_mutex_unlock(rl->lock);
-            log_printf(15, "resource_list_iterator_next: i=%d r=%s\n", i, r->name);
-            tbx_log_flush();
-            return (r);
+            r->rl_refs++;
+            it->r = r;
+            break;
         }
     }
-    log_printf(15, "resource_list_iterator_next: r=NULL\n");
-    tbx_log_flush();
+    if (r == NULL) it->slot = rl->max_res;
 
     apr_thread_mutex_unlock(rl->lock);
 
-    return (NULL);
+    log_printf(15, "resource_list_iterator_next: r=%s\n", (r) ? r->name : "NULL");
+    return (r);
 }
 
 //****************************************************************
@@ -121,10 +224,11 @@ int _resource_list_insert(Resource_list_t *rl, Resource_t *r)
     }
 
     //** Finally add it
-    ibp_rid2str(r->rid, str);
+    ibps_rid2str(r->rid, str);
     assert_result_not_null(crid = tbx_stk_strdup(str));
     rl->res[n].crid = crid;
     rl->res[n].r = r;
+    r->rl_refs = 0;
     rl->res[n].used = 1;
     apr_hash_set(rl->table, crid, APR_HASH_KEY_STRING, r);
     rl->n++;
@@ -149,7 +253,44 @@ int resource_list_insert(Resource_list_t *rl, Resource_t *r)
 }
 
 //****************************************************************
-// resource_list_delete - Removes a resource from the list
+// _rl_find_str - Returns the matching string on the stack or NULL.  The
+//     stack's current position is left on it.  The list lock should be held.
+//****************************************************************
+
+static char *_rl_find_str(tbx_stack_t *stack, char *rid)
+{
+    char *prid;
+
+    tbx_stack_move_to_top(stack);
+    while ((prid = tbx_stack_get_current_data(stack)) != NULL) {
+        if (strcmp(rid, prid) == 0) return(prid);
+        tbx_stack_move_down(stack);
+    }
+
+    return(NULL);
+}
+
+//****************************************************************
+// resource_list_detach_done - Removes the RID from the detaching list once
+//     it's unmounted so it can be attached again
+//****************************************************************
+
+void resource_list_detach_done(Resource_list_t *rl, char *rid)
+{
+    char *prid;
+
+    apr_thread_mutex_lock(rl->lock);
+    if ((prid = _rl_find_str(rl->detaching, rid)) != NULL) {
+        tbx_stack_delete_current(rl->detaching, 0, 0);
+        tbx_free(prid);
+    }
+    apr_thread_mutex_unlock(rl->lock);
+}
+
+//****************************************************************
+// resource_list_delete - Removes a resource from the list.  The RID is put
+//     on the detaching list until resource_list_detach_done() is called so
+//     it can't be attached again while it's still mounted.
 //****************************************************************
 
 int resource_list_delete(Resource_list_t *rl, Resource_t *r)
@@ -168,7 +309,7 @@ int resource_list_delete(Resource_list_t *rl, Resource_t *r)
                 rl->res[i].r = NULL;
                 rl->res[i].used = 0;
                 apr_hash_set(rl->table, rl->res[i].crid, APR_HASH_KEY_STRING, NULL);
-                tbx_free(rl->res[i].crid);
+                tbx_stack_push(rl->detaching, rl->res[i].crid);   //** The list takes the string
                 notfound = 0;
                 break;
             }
@@ -197,7 +338,9 @@ Resource_list_t *create_resource_list(int n)
     assert_result(tbx_apr_pool_create(&(rl->mpool), NULL), APR_SUCCESS);
     assert_result_not_null(rl->table = apr_hash_make(rl->mpool));
     apr_thread_mutex_create(&(rl->lock), APR_THREAD_MUTEX_DEFAULT, rl->mpool);
+    apr_thread_cond_create(&(rl->refs_cond), rl->mpool);
     rl->pending = tbx_stack_new();
+    rl->detaching = tbx_stack_new();
 
     rl->n = 0;
     rl->max_res = n;
@@ -219,7 +362,9 @@ Resource_list_t *create_resource_list(int n)
 void free_resource_list(Resource_list_t *rl)
 {
     int i;
+    char *prid;
 
+    apr_thread_cond_destroy(rl->refs_cond);
     apr_thread_mutex_destroy(rl->lock);
     tbx_apr_pool_destroy(rl->mpool);
 
@@ -228,30 +373,44 @@ void free_resource_list(Resource_list_t *rl)
             tbx_free(rl->res[i].crid);
     }
 
+    while ((prid = tbx_stack_pop(rl->pending)) != NULL) tbx_free(prid);
     tbx_stack_free(rl->pending, 0);
+    while ((prid = tbx_stack_pop(rl->detaching)) != NULL) tbx_free(prid);
+    tbx_stack_free(rl->detaching, 0);
     tbx_free(rl->res);
     tbx_free(rl);
 }
 
 //****************************************************************
-//  resource_lookup - Returns the resource associated with the RID
+//  resource_lookup - Returns the resource associated with the RID.  The
+//     thread holds a reference to it until resource_list_release_held()
+//     is called, which the worker does after each command.  A detach waits
+//     for the references to be released before freeing the resource.
 //****************************************************************
 
 Resource_t *resource_lookup(Resource_list_t *rl, char *rid)
 {
     Resource_t *r;
 
-//log_printf(15, "resource_lookup: looking up rid=!%s! len=%lu\n", rid, strlen(rid));
-
     apr_thread_mutex_lock(rl->lock);
     r = (Resource_t *) apr_hash_get(rl->table, rid, APR_HASH_KEY_STRING);
+    if (r) {
+        if (rl_n_held < RL_MAX_HELD) {
+            r->rl_refs++;
+            rl_held[rl_n_held++] = r;
+        } else {
+            log_printf(0, "ERROR: Thread already holds %d resources.  Not holding RID %s\n", rl_n_held, rid);
+        }
+    }
     apr_thread_mutex_unlock(rl->lock);
 
     return (r);
 }
 
 //****************************************************************
-//  resource_pending_insert - Inserts the RID as a pending insert
+//  resource_list_pending_insert - Adds the RID to the pending list.  The list
+//     keeps its own copy.  Returns 1 if it's already pending and 2 if it's
+//     still being detached
 //****************************************************************
 
 int resource_list_pending_insert(Resource_list_t *rl, char *rid)
@@ -263,7 +422,7 @@ int resource_list_pending_insert(Resource_list_t *rl, char *rid)
     tbx_stack_move_to_top(rl->pending);
     err = 0;
     while ((prid = tbx_stack_get_current_data(rl->pending)) != NULL) {
-        log_printf(0, "rid=%s prid=%s\n", rid, prid);
+        log_printf(10, "rid=%s prid=%s\n", rid, prid);
         if (strcmp(rid, prid) == 0) {
             log_printf(0, "Attempting to insert an already pending RID=%s!\n", rid);
             err = 1;
@@ -273,8 +432,13 @@ int resource_list_pending_insert(Resource_list_t *rl, char *rid)
         tbx_stack_move_down(rl->pending);
     }
 
+    if ((err == 0) && (_rl_find_str(rl->detaching, rid) != NULL)) {
+        log_printf(0, "Attempting to insert RID=%s which is still being detached!\n", rid);
+        err = 2;
+    }
+
     if (err == 0) {             //** Safe to insert it
-        tbx_stack_push(rl->pending, rid);
+        tbx_stack_push(rl->pending, tbx_stk_strdup(rid));
     }
     apr_thread_mutex_unlock(rl->lock);
 
@@ -282,7 +446,8 @@ int resource_list_pending_insert(Resource_list_t *rl, char *rid)
 }
 
 //****************************************************************
-//  resource_pending_activate - Activates a pending RID
+//  resource_list_pending_activate - Moves the pending RID to the list of
+//     resources.  Returns the slot or -1 if the RID isn't pending
 //****************************************************************
 
 int resource_list_pending_activate(Resource_list_t *rl, char *rid, Resource_t *r)
@@ -294,9 +459,10 @@ int resource_list_pending_activate(Resource_list_t *rl, char *rid, Resource_t *r
     tbx_stack_move_to_top(rl->pending);
     slot = -1;
     while ((prid = tbx_stack_get_current_data(rl->pending)) != NULL) {
-        log_printf(0, "rid=%s prid=%s\n", rid, prid);
+        log_printf(10, "rid=%s prid=%s\n", rid, prid);
         if (strcmp(rid, prid) == 0) {
             tbx_stack_delete_current(rl->pending, 0, 0);
+            tbx_free(prid);
             slot = _resource_list_insert(rl, r);
             break;
         }
@@ -313,7 +479,36 @@ int resource_list_pending_activate(Resource_list_t *rl, char *rid, Resource_t *r
 }
 
 //****************************************************************
-//  resource_pick_random - Returns a random resource
+//  resource_list_pending_remove - Removes a pending RID whose mount failed.
+//     Returns 1 if it wasn't pending
+//****************************************************************
+
+int resource_list_pending_remove(Resource_list_t *rl, char *rid)
+{
+    int err;
+    char *prid;
+
+    apr_thread_mutex_lock(rl->lock);
+    tbx_stack_move_to_top(rl->pending);
+    err = 1;
+    while ((prid = tbx_stack_get_current_data(rl->pending)) != NULL) {
+        if (strcmp(rid, prid) == 0) {
+            tbx_stack_delete_current(rl->pending, 0, 0);
+            tbx_free(prid);
+            err = 0;
+            break;
+        }
+
+        tbx_stack_move_down(rl->pending);
+    }
+    apr_thread_mutex_unlock(rl->lock);
+
+    return (err);
+}
+
+//****************************************************************
+//  resource_pick_random - Returns a random writable resource or NULL
+//     and an empty RID if none are writable
 //****************************************************************
 
 Resource_t *resource_pick_random(Resource_list_t *rl, rid_t *rid)
@@ -331,18 +526,20 @@ Resource_t *resource_pick_random(Resource_list_t *rl, rid_t *rid)
         slot = (k + i) % rl->max_res;
         if (rl->res[slot].used == 1) {
             mode = resource_get_mode(rl->res[slot].r);
-            if ((mode & RES_MODE_WRITE) > 0)
-                break;          //** Found a match
+            if ((mode & RES_MODE_WRITE) > 0) {  //** Found a match
+                if (rid != NULL) *rid = rl->res[slot].r->rid;
+                return (rl->res[slot].r);
+            }
         }
     }
 
-    if (rid != NULL)
-        *rid = rl->res[slot].r->rid;
-    return (rl->res[slot].r);
+    if (rid != NULL) ibps_empty_rid(rid);   //** Nothing is writable
+    return (NULL);
 }
 
 //****************************************************************
-//  resource_pick_round_robin - Rounds robin through the resources
+//  resource_pick_round_robin - Rounds robin through the writable resources.
+//     Returns NULL and an empty RID if none are writable
 //****************************************************************
 
 Resource_t *resource_pick_round_robin(Resource_list_t *rl, rid_t *rid)
@@ -359,26 +556,28 @@ Resource_t *resource_pick_round_robin(Resource_list_t *rl, rid_t *rid)
                    rl->res[slot].used, rl->n, rl->max_res);
         if (rl->res[slot].used == 1) {
             mode = resource_get_mode(rl->res[slot].r);
-            if ((mode & RES_MODE_WRITE) > 0)
-                break;          //** Found a match
+            if ((mode & RES_MODE_WRITE) > 0) {  //** Found a match
+                rl->pick_index = (slot + 1) % rl->max_res;
+                if (rid != NULL) *rid = rl->res[slot].r->rid;
+                return (rl->res[slot].r);
+            }
         }
     }
 
-    rl->pick_index = (slot + 1) % rl->max_res;
-
-    if (rid != NULL)
-        *rid = rl->res[slot].r->rid;
-    return (rl->res[slot].r);
+    if (rid != NULL) ibps_empty_rid(rid);   //** Nothing is writable
+    return (NULL);
 }
 
 //****************************************************************
-//  resource_pick_most_free - Returns the least used resource
+//  resource_pick_most_free - Returns the writable resource with the most
+//     free space.  Returns NULL and an empty RID if none are writable
 //****************************************************************
 
 Resource_t *resource_pick_most_free(Resource_list_t *rl, rid_t *rid)
 {
     int i, free_index, mode;
-    int64_t free_space, space;
+    uint64_t space;
+    int64_t free_space;
 
     free_space = -1;
     free_index = -1;
@@ -387,13 +586,18 @@ Resource_t *resource_pick_most_free(Resource_list_t *rl, rid_t *rid)
         if (rl->res[i].used == 1) {
             mode = resource_get_mode(rl->res[i].r);
             if ((mode & RES_MODE_WRITE) > 0) {
-                space = resource_allocable(rl->res[i].r, 0);
-                if (space > free_space) {
+                space = resource_allocable(rl->res[i].r);
+                if ((int64_t)space > free_space) {
                     free_space = space;
                     free_index = i;
                 }
             }
         }
+    }
+
+    if (free_index == -1) {   //** Nothing is writable
+        if (rid != NULL) ibps_empty_rid(rid);
+        return (NULL);
     }
 
     if (rid != NULL)
@@ -402,7 +606,8 @@ Resource_t *resource_pick_most_free(Resource_list_t *rl, rid_t *rid)
 }
 
 //****************************************************************
-//  resource_pick - Returns a resource based o nthe current policy
+//  resource_pick - Returns a writable resource based on the current policy
+//     or NULL and an empty RID if there isn't one
 //****************************************************************
 
 Resource_t *resource_pick(Resource_list_t *rl, rid_t *rid)
@@ -414,7 +619,7 @@ Resource_t *resource_pick(Resource_list_t *rl, rid_t *rid)
     if (rl->n > 0) {
         r = rl->pick_routine(rl, rid);
     } else {
-        ibp_empty_rid(rid);
+        ibps_empty_rid(rid);
         apr_thread_mutex_unlock(rl->lock);
         return (NULL);
     }

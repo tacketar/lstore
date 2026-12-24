@@ -31,11 +31,11 @@ typedef struct {            //**IBP resource ID data type
 } rid_t;
 
 
-IBPS_API char *ibp_rid2str(rid_t rid, char *buffer);
-IBPS_API int ibp_str2rid(char *rid_str, rid_t *rid);
-IBPS_API void ibp_empty_rid(rid_t *rid);
-IBPS_API int ibp_rid_is_empty(rid_t rid);
-IBPS_API int ibp_compare_rid(rid_t rid1, rid_t rid2);
+IBPS_API char *ibps_rid2str(rid_t rid, char *buffer);
+IBPS_API int ibps_str2rid(char *rid_str, rid_t *rid);
+IBPS_API void ibps_empty_rid(rid_t *rid);
+IBPS_API int ibps_rid_is_empty(rid_t rid);
+IBPS_API int ibps_compare_rid(rid_t rid1, rid_t rid2);
 
 #ifdef __cplusplus
 }

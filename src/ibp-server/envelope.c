@@ -19,8 +19,6 @@
 #include <string.h>
 #include "envelope.h"
 
-unsigned char _env_bitmask[8] = { 128, 192, 224, 240, 248, 252, 254, 255 };
-
 //****************************************************************
 // envelope_clear - Clears/initializes an envelope
 //****************************************************************
@@ -37,7 +35,7 @@ void envelope_clear(envelope_t *env)
 int envelope_parse(envelope_t *env, const unsigned char *buffer)
 {
     memcpy(&(env->cmd), &(buffer[0]), 4);
-    env->size = buffer[4] + 256 * buffer[5] + 65536 * buffer[6] + 16777216 * buffer[7];
+    env->size = (uint32_t)buffer[4] | ((uint32_t)buffer[5] << 8) | ((uint32_t)buffer[6] << 16) | ((uint32_t)buffer[7] << 24);
 
     return (0);
 }
@@ -118,55 +116,9 @@ void set_env_command_uint32(env_command_t *cmd, uint32_t val)
     cmd->u32.byte[3] = val;
 }
 
-void get_env_command(env_command_t *cmd, int *b0, int *b1, int *b2, int *b3)
-{
-    *b0 = cmd->u32.byte[0];
-    *b1 = cmd->u32.byte[1];
-    *b2 = cmd->u32.byte[2];
-    *b3 = cmd->u32.byte[3];
-}
-
 uint32_t get_env_command_uint32(env_command_t *cmd)
 {
-    return (cmd->u32.byte[0] + 256 * cmd->u32.byte[1] + 65536 * cmd->u32.byte[2] +
-            16777216 * cmd->u32.byte[3]);
+    return ((uint32_t)cmd->u32.byte[0] | ((uint32_t)cmd->u32.byte[1] << 8) | ((uint32_t)cmd->u32.byte[2] << 16) |
+            ((uint32_t)cmd->u32.byte[3] << 24));
 }
 
-
-//****************************************************************
-//  env_cmd_within_subnet - Verifies if the command is within
-//    the provided subnet range.  REturns 0 if true
-//****************************************************************
-
-int env_cmd_within_subnet(env_command_t *cmd, env_command_t *cmd_net, int bits)
-{
-    unsigned char c, d;
-    int i, n;
-
-    //** Verify the full bytes
-    n = bits / 8;
-    for (i = 0; i < (n - 1); i++) {
-        if (cmd->u32.byte[i] != cmd_net->u32.byte[i])
-            return (1);
-    }
-
-    //** Now check the partial byte
-    i = bits % 8;
-    c = cmd->u32.byte[n] & _env_bitmask[i];
-    d = cmd_net->u32.byte[n] & _env_bitmask[i];
-    if (c != d)
-        return (1);
-
-    return (0);
-}
-
-//****************************************************************
-//  env_cmd_compare - similar to strcmp but for commands.
-//      Returns -1 if cmd1 < cmd2 0 if cmd1 == cmd2
-//      and +1 if cmd1 > cmd2.
-//****************************************************************
-
-int env_cmd_compare(env_command_t *cmd1, env_command_t *cmd2)
-{
-    return (memcmp(cmd1->u32.byte, cmd2->u32.byte, 4));
-}
