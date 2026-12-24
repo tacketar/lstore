@@ -62,6 +62,8 @@ TBX_API apr_time_t tbx_inip_get_time(tbx_inip_file_t *inip, const char *group, c
 TBX_API char *tbx_inip_get_string(tbx_inip_file_t *inip, const char *group, const char *key, char *def);
 TBX_API char *tbx_inip_get_string_full(tbx_inip_file_t *inip, const char *group, const char *key, char *def, int *error);
 TBX_API int tbx_inip_group_count(tbx_inip_file_t *inip);
+TBX_API int tbx_inip_group_name_count(tbx_inip_file_t *inip, const char *name);
+TBX_API int tbx_inip_key_count(tbx_inip_group_t *group, const char *key);
 TBX_API tbx_inip_group_t *tbx_inip_group_find(tbx_inip_file_t *inip, const char *name);
 TBX_API tbx_inip_group_t *tbx_inip_group_first(tbx_inip_file_t *inip);
 TBX_API void tbx_inip_group_free(tbx_inip_group_t *g);

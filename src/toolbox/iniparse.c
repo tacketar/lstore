@@ -1081,6 +1081,46 @@ tbx_inip_group_t *tbx_inip_group_find(tbx_inip_file_t *inip, const char *name)
 }
 
 //***********************************************************************
+//  tbx_inip_group_name_count - Returns how many groups have the given name.
+//      The lookups only use the last one.
+//***********************************************************************
+
+int tbx_inip_group_name_count(tbx_inip_file_t *inip, const char *name)
+{
+    tbx_inip_group_t *group;
+    int n;
+
+    if ((inip == NULL) || (name == NULL)) return(0);
+
+    n = 0;
+    for (group = tbx_inip_group_first(inip); group != NULL; group = tbx_inip_group_next(group)) {
+        if ((group->group != NULL) && (strcmp(group->group, name) == 0)) n++;
+    }
+
+    return(n);
+}
+
+//***********************************************************************
+//  tbx_inip_key_count - Returns how many times the key appears in the
+//      group.  The lookups only use the last one.
+//***********************************************************************
+
+int tbx_inip_key_count(tbx_inip_group_t *group, const char *key)
+{
+    tbx_inip_element_t *ele;
+    int n;
+
+    if ((group == NULL) || (key == NULL)) return(0);
+
+    n = 0;
+    for (ele = group->list; ele != NULL; ele = ele->next) {
+        if ((ele->key != NULL) && (strcmp(ele->key, key) == 0)) n++;
+    }
+
+    return(n);
+}
+
+//***********************************************************************
 //  _find_group_key - Returns the element pointer for the given group/key
 //       combination
 //***********************************************************************
