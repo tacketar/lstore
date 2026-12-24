@@ -17,8 +17,11 @@
 //*****************************************************
 // lio_depot_health - Runs a short I/O test on every writable RID and looks for the outliers
 //
-// Each depot gets its own set of workers and each worker has its own IBP context limited to a
-// single connection.  A request that gets stuck on a bad disk can't then delay, and add to the
+// The depots are checked first.  Each check step is sent to all the depots at once, and the RID
+// space inquiries to all of a depot's RIDs at once, so a bad depot or RID only costs its own timeout.
+//
+// For the test, each depot gets its own set of workers and each worker has its own IBP context limited
+// to a single connection.  A request that gets stuck on a bad disk can't then delay, and add to the
 // timings of, the requests for the other RIDs.
 //
 // A test round for a RID has 2 steps:
@@ -40,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <gop/gop.h>
@@ -72,6 +76,9 @@
 #define MAX_RID_ERRORS 2              //** Quit testing a RID after this many errors
 #define STATUS_SIZE    (1024*1024)    //** Buffer size for the depot's status. The depot limits it to 100KB
 #define IDLE_CHECK     apr_time_from_sec(10)  //** Remake an idle connection before timing anything on it
+#define FD_RESERVE     256            //** Files used for things other than the depot connections
+#define CHECK_HOST_CONN  32           //** Max connections to a depot while checking its RIDs
+#define CHECK_TOTAL_CONN 4096         //** Max connections in total while checking the depots
 
 //** What's timed
 #define M_ALLOC   0
@@ -141,6 +148,7 @@ struct host_s {
     int n_tested;
     int n_unreachable;   //** Number of times the depot quit responding during the test
     int n_left;          //** Allocations that weren't removed
+    int inq_failed;      //** A RID's space inquiry failed so the depot needs to be probed
     job_t *job;
     int n_jobs;
     int64_t next_item;   //** Next work item: item = step*n_jobs + job
@@ -343,32 +351,18 @@ static void rid_set_space(rid_t *r, int64_t total, int64_t nfree)
 }
 
 //*************************************************************************
-// host_status - Gets the state of all the RIDs using the depot's version command,
-//    which is what get_version prints.  If all_rids is set then every RID the depot has
-//    is added. Otherwise only the RIDs already on the list are updated.
-//    Returns 0 if it worked.
+// host_status_parse - Gets the state of all the RIDs from the depot's version command
+//    output, which is what get_version prints.  If all_rids is set then every RID the depot
+//    has is added. Otherwise only the RIDs already on the list are updated.
 //*************************************************************************
 
-static int host_status(worker_t *w, int all_rids)
+static void host_status_parse(host_t *h, char *buffer, int all_rids)
 {
-    host_t *h = w->h;
-    gop_op_status_t status;
-    ibp_depot_t *depot;
-    char *buffer, *line, *next, *name, *p, *bstate;
+    char *line, *next, *name, *p, *bstate;
     rid_t *r;
     char rid[128];
     int64_t total, nfree, corrupt;
     int i, fin;
-
-    tbx_type_malloc_clear(buffer, char, STATUS_SIZE);
-    depot = ibp_depot_new();
-    ibp_depot_set(depot, h->name, h->port, ibp_str2rid("0"));
-    status = gop_sync_exec_status(ibp_version_gop(w->ic, depot, buffer, STATUS_SIZE, timeout));
-    ibp_depot_destroy(depot);
-    if (status.op_status != OP_STATE_SUCCESS) {
-        tbx_free(buffer);
-        return(1);
-    }
 
     for (i=0; i<h->n_rids; i++) h->rid[i]->state = RID_MISSING;
 
@@ -400,76 +394,251 @@ static int host_status(worker_t *w, int all_rids)
             r->n_corrupt_alloc = corrupt;
         }
     }
-
-    tbx_free(buffer);
-    return(0);
 }
 
 //*************************************************************************
-// host_inquire_rids - Gets the space for each RID using individual requests.
-//    This is only used if the depot is up but host_status() fails. That can happen
-//    if a single bad disk is blocking the depot from making the list.
+// check_context_create - Makes the IBP context used to check the depots.
+//    Each request gets its own connection so one stuck on a bad depot or RID
+//    doesn't hold up the requests queued behind it.
 //*************************************************************************
 
-static void host_inquire_rids(worker_t *w)
+static ibp_context_t *check_context_create()
 {
-    host_t *h = w->h;
-    ibp_depotinfo_t di;
-    gop_op_status_t status;
+    ibp_context_t *ic;
+    tbx_inip_file_t *ifd;
+    char text[512];
+
+    snprintf(text, sizeof(text), "[ibp]\nmax_retry=1\nmin_host_conn=1\nmax_host_conn=%d\nmax_workload_conn=1\nmax_connections=%d\ndead_disable=1\n",
+             CHECK_HOST_CONN, CHECK_TOTAL_CONN);
+    ifd = tbx_inip_string_read(text, 1);
+    FATAL_UNLESS(ifd != NULL);
+    ic = ibp_context_create();
+    ibp_config_load(ic, ifd, "ibp");
+    tbx_inip_destroy(ifd);
+
+    return(ic);
+}
+
+//*************************************************************************
+// hosts_probe - Checks if the depots are responding, all at once.  Each gop is
+//    tagged with the depot's slot.  If rlist is provided it's filled in with
+//    each depot's RIDs.  Sets h->up for each depot.
+//*************************************************************************
+
+static void hosts_probe(ibp_context_t *ic, host_t **hl, int n, ibp_ridlist_t **rlist)
+{
+    gop_opque_t *q;
+    gop_op_generic_t *gop;
+    ibp_depot_t **depot;
+    ibp_ridlist_t **rl;
     int i;
 
-    for (i=0; i<h->n_rids; i++) {
-        if (out_of_time()) {
-            h->rid[i]->state = RID_UNKNOWN;
-            continue;
-        }
+    if (n == 0) return;
 
-        memset(&di, 0, sizeof(di));
-        status = gop_sync_exec_status(ibp_depot_inq_gop(w->ic, h->rid[i]->depot, "ibp", &di, timeout));
-        if (status.op_status == OP_STATE_SUCCESS) {
-            rid_set_space(h->rid[i], di.TotalConfigured, di.SoftAllocable);
-            continue;
-        }
-
-        h->rid[i]->state = (status.error_code == IBP_E_INVALID_RID) ? RID_MISSING : RID_NO_INQ;
-        h->rid[i]->err_code = status.error_code;
-        if (!host_probe(w, NULL)) {  //** It's the depot and not the RID
-            h->up = 0;
-            return;
-        }
+    tbx_type_malloc_clear(depot, ibp_depot_t *, n);
+    tbx_type_malloc_clear(rl, ibp_ridlist_t *, n);
+    q = gop_opque_new();
+    for (i=0; i<n; i++) {
+        rl[i] = (rlist) ? rlist[i] : ibp_ridlist_create();
+        depot[i] = ibp_depot_new();
+        ibp_depot_set(depot[i], hl[i]->name, hl[i]->port, ibp_str2rid("0"));
+        gop = ibp_query_resources_gop(ic, depot[i], rl[i], timeout);
+        gop_set_myid(gop, i);
+        gop_opque_add(q, gop);
     }
+
+    opque_start_execution(q);
+    while ((gop = opque_waitany(q)) != NULL) {
+        i = gop_get_myid(gop);
+        hl[i]->up = (gop_get_status(gop).op_status == OP_STATE_SUCCESS) ? 1 : 0;
+        gop_free(gop, OP_DESTROY);
+    }
+    gop_opque_free(q, OP_DESTROY);
+
+    for (i=0; i<n; i++) {
+        ibp_depot_destroy(depot[i]);
+        if (!rlist) ibp_ridlist_destroy(rl[i]);
+    }
+    tbx_free(depot);
+    tbx_free(rl);
 }
 
 //*************************************************************************
-// host_check_thread - Checks that the depot is up and gets the state of the RIDs
+// hosts_status - Gets the depots' status, all at once.  A depot whose status
+//    fails is flagged with no_status.
 //*************************************************************************
 
-static void *host_check_thread(apr_thread_t *th, void *arg)
+static void hosts_status(ibp_context_t *ic, host_t **hl, int n, int *all_rids)
 {
-    worker_t *w = arg;
-    host_t *h = w->h;
-    ibp_ridlist_t *rlist;
-    int i, all_rids;
-    char name[256];
+    gop_opque_t *q;
+    gop_op_generic_t *gop;
+    ibp_depot_t **depot;
+    char **buffer;
+    int i;
 
-    (void)th;
+    if (n == 0) return;
 
-    all_rids = (h->n_rids == 0) ? 1 : 0;
-    rlist = ibp_ridlist_create();
-    h->up = host_probe(w, rlist);
-    if ((h->up) && (host_status(w, all_rids) != 0)) {
-        h->no_status = 1;
-        h->up = host_probe(w, NULL);
-        if (h->up) {
-            for (i=0; (all_rids) && (i<ibp_ridlist_size_get(rlist)); i++) {
-                host_add_rid(h, ibp_rid2str(ibp_ridlist_element_get(rlist, i), name));
+    tbx_type_malloc_clear(depot, ibp_depot_t *, n);
+    tbx_type_malloc_clear(buffer, char *, n);
+    q = gop_opque_new();
+    for (i=0; i<n; i++) {
+        tbx_type_malloc_clear(buffer[i], char, STATUS_SIZE);
+        depot[i] = ibp_depot_new();
+        ibp_depot_set(depot[i], hl[i]->name, hl[i]->port, ibp_str2rid("0"));
+        gop = ibp_version_gop(ic, depot[i], buffer[i], STATUS_SIZE, timeout);
+        gop_set_myid(gop, i);
+        gop_opque_add(q, gop);
+    }
+
+    opque_start_execution(q);
+    while ((gop = opque_waitany(q)) != NULL) {
+        i = gop_get_myid(gop);
+        if (gop_get_status(gop).op_status == OP_STATE_SUCCESS) {
+            buffer[i][STATUS_SIZE-1] = '\0';
+            host_status_parse(hl[i], buffer[i], all_rids[i]);
+        } else {
+            hl[i]->no_status = 1;
+        }
+        gop_free(gop, OP_DESTROY);
+    }
+    gop_opque_free(q, OP_DESTROY);
+
+    for (i=0; i<n; i++) {
+        ibp_depot_destroy(depot[i]);
+        tbx_free(buffer[i]);
+    }
+    tbx_free(depot);
+    tbx_free(buffer);
+}
+
+//*************************************************************************
+// hosts_inquire_rids - Gets the space for each RID using individual requests.
+//    This is only used if the depot is up but its status failed. That can happen
+//    if a single bad disk is blocking the depot from making the list.  All the
+//    requests are done at once, each tagged with its slot in the RID list, so a
+//    stuck RID doesn't delay the others.  The depots with a failed request are
+//    probed again to see if it's the depot or the RID.
+//*************************************************************************
+
+static void hosts_inquire_rids(ibp_context_t *ic, host_t **hl, int n)
+{
+    gop_opque_t *q;
+    gop_op_generic_t *gop;
+    gop_op_status_t status;
+    ibp_depotinfo_t *di;
+    rid_t **rl, *r;
+    host_t **failed;
+    int i, j, n_rids, n_failed;
+
+    for (n_rids=0, i=0; i<n; i++) n_rids += hl[i]->n_rids;
+    if (n_rids == 0) return;
+
+    tbx_type_malloc_clear(rl, rid_t *, n_rids);
+    tbx_type_malloc_clear(di, ibp_depotinfo_t, n_rids);
+    tbx_type_malloc_clear(failed, host_t *, n);
+    q = gop_opque_new();
+    for (n_rids=0, i=0; i<n; i++) {
+        for (j=0; j<hl[i]->n_rids; j++) {
+            r = hl[i]->rid[j];
+            if (out_of_time()) {
+                r->state = RID_UNKNOWN;
+                continue;
             }
-            host_inquire_rids(w);
+            rl[n_rids] = r;
+            gop = ibp_depot_inq_gop(ic, r->depot, "ibp", &(di[n_rids]), timeout);
+            gop_set_myid(gop, n_rids);
+            gop_opque_add(q, gop);
+            n_rids++;
         }
     }
-    ibp_ridlist_destroy(rlist);
 
-    return(NULL);
+    if (n_rids > 0) {
+        opque_start_execution(q);
+        while ((gop = opque_waitany(q)) != NULL) {
+            i = gop_get_myid(gop);
+            r = rl[i];
+            status = gop_get_status(gop);
+            if (status.op_status == OP_STATE_SUCCESS) {
+                rid_set_space(r, di[i].TotalConfigured, di[i].SoftAllocable);
+            } else {
+                r->state = (status.error_code == IBP_E_INVALID_RID) ? RID_MISSING : RID_NO_INQ;
+                r->err_code = status.error_code;
+                r->host->inq_failed = 1;
+            }
+            gop_free(gop, OP_DESTROY);
+        }
+    }
+    gop_opque_free(q, OP_DESTROY);
+
+    //** See if it's the depot and not the RIDs
+    for (n_failed=0, i=0; i<n; i++) {
+        if (hl[i]->inq_failed) failed[n_failed++] = hl[i];
+    }
+    hosts_probe(ic, failed, n_failed, NULL);
+
+    tbx_free(rl);
+    tbx_free(di);
+    tbx_free(failed);
+}
+
+//*************************************************************************
+// hosts_check - Checks that the depots are up and gets the state of their RIDs.
+//    Each step is done for all the depots at once.
+//*************************************************************************
+
+static void hosts_check()
+{
+    ibp_context_t *ic;
+    ibp_ridlist_t **rlist;
+    host_t **hl, *h;
+    int *all_rids, *up_all;
+    int i, j, n;
+    char name[256];
+
+    ic = check_context_create();
+    tbx_type_malloc_clear(up_all, int, n_hosts);
+    tbx_type_malloc_clear(rlist, ibp_ridlist_t *, n_hosts);
+    tbx_type_malloc_clear(all_rids, int, n_hosts);
+    tbx_type_malloc_clear(hl, host_t *, n_hosts);
+    for (i=0; i<n_hosts; i++) {
+        rlist[i] = ibp_ridlist_create();
+        all_rids[i] = (host_list[i]->n_rids == 0) ? 1 : 0;
+    }
+
+    //** Probe them all and get the status of those that are up
+    hosts_probe(ic, host_list, n_hosts, rlist);
+    for (n=0, i=0; i<n_hosts; i++) {
+        if (!host_list[i]->up) continue;
+        up_all[n] = all_rids[i];
+        hl[n++] = host_list[i];
+    }
+    hosts_status(ic, hl, n, up_all);
+
+    //** For those that didn't return their status, see if they're still up
+    for (n=0, i=0; i<n_hosts; i++) {
+        if ((host_list[i]->up) && (host_list[i]->no_status)) hl[n++] = host_list[i];
+    }
+    hosts_probe(ic, hl, n, NULL);
+
+    //** and get the space for each RID on those that are
+    for (n=0, i=0; i<n_hosts; i++) {
+        h = host_list[i];
+        if ((!h->up) || (!h->no_status)) continue;
+        if (all_rids[i]) {
+            for (j=0; j<ibp_ridlist_size_get(rlist[i]); j++) {
+                host_add_rid(h, ibp_rid2str(ibp_ridlist_element_get(rlist[i], j), name));
+            }
+        }
+        hl[n++] = h;
+    }
+    hosts_inquire_rids(ic, hl, n);
+
+    for (i=0; i<n_hosts; i++) ibp_ridlist_destroy(rlist[i]);
+    tbx_free(rlist);
+    tbx_free(all_rids);
+    tbx_free(up_all);
+    tbx_free(hl);
+    ibp_context_destroy(ic);
 }
 
 //*************************************************************************
@@ -1309,6 +1478,30 @@ static int report(int show_depots, int show_rids, int show_corrupt, int *n_untes
 }
 
 //*************************************************************************
+// fd_limit_raise - Raises the open file limit to the max allowed.  Every depot
+//    connection needs a file, and when they run out the depot looks like it's down.
+//    Warns if the limit is still under what the depots need.
+//*************************************************************************
+
+static void fd_limit_raise(int64_t n_needed)
+{
+    struct rlimit rl;
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    if (rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) getrlimit(RLIMIT_NOFILE, &rl);
+    }
+
+    if ((rl.rlim_cur != RLIM_INFINITY) && ((int64_t)rl.rlim_cur < n_needed)) {
+        fprintf(stderr, "WARNING: The open file limit is " I64T " but testing these depots can need up to " I64T ".\n"
+                "WARNING: Depots that can't be connected to for lack of files are reported as not responding.\n"
+                "WARNING: Raise the limit with ulimit -n or use fewer depots or a lower --per-depot.\n",
+                (int64_t)rl.rlim_cur, n_needed);
+    }
+}
+
+//*************************************************************************
 // print_help
 //*************************************************************************
 
@@ -1618,6 +1811,9 @@ int main(int argc, char **argv)
     }
     qsort(host_list, n_hosts, sizeof(host_t *), cmp_host);
 
+    //** A connection to each depot for the checks or up to n_per_depot for the test, and the files we already use
+    fd_limit_raise((int64_t)n_hosts * (n_per_depot + 1) + FD_RESERVE);
+
     memset(&action, 0, sizeof(action));
     action.sa_handler = stop_handler;
     action.sa_flags = SA_RESETHAND;
@@ -1628,10 +1824,7 @@ int main(int argc, char **argv)
     //** See which depots are up and get the RID information
     printf("Checking %d depot(s)\n", n_hosts);
     fflush(stdout);
-    tbx_type_malloc_clear(w, worker_t, n_hosts);
-    for (i=0; i<n_hosts; i++) workers_create(&(w[i]), 1, host_list[i]);
-    workers_run(w, n_hosts, host_check_thread);
-    workers_destroy(w, n_hosts);
+    hosts_check();
 
     //** Make the list of things to do
     n_workers = n_tests = 0;
