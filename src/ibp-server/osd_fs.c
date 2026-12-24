@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <errno.h>
+#include <string.h>
 #include <sys/types.h>
 #include <apr_time.h>
 #include <math.h>
@@ -33,6 +35,7 @@
 #include <tbx/io.h>
 #include <tbx/string_token.h>
 #include <tbx/type_malloc.h>
+#include <sys/stat.h>
 #ifdef _HAS_XFS
 #include <xfs/xfs.h>
 #endif
@@ -54,6 +57,7 @@ const int obj_encoding_lru_size = sizeof(osd_fs_object_t);
 #define _id2fname(fs, id, fname, len) (fs)->id2fname(fs, id, fname, len)
 #define _trashid2fname(fs, trash_type, trash_id, fname, len) (fs)->trashid2fname(fs, trash_type, trash_id, fname, len)
 
+#define FS_OPEN_STATE_TRIES 10   //** Reopens allowed when a stored state changes during an open
 osd_off_t fs_offset_l2p(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t l_offset);
 osd_off_t fs_offset_p2l(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t p_offset);
 osd_fd_t *fs_open(osd_t *d, osd_id_t id, int mode);
@@ -70,6 +74,24 @@ int _fs_calculate_chksum(osd_fs_t *fs, osd_fs_fd_t *fsfd, tbx_chksum_t *cs, osd_
                          char *buffer, osd_off_t bufsize, char *calc_chksum, int correct_errors);
 osd_off_t _chksum_buffered_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t len, char *buffer,
                                 osd_off_t bufsize, tbx_chksum_t *cs1, tbx_chksum_t *cs2);
+
+#define FS_WRITE_IO_ERROR 100   //** A write failed but the block's data checked out.  Not stored as the object's state
+
+//*************************************************************
+//  fs_flush_check - Flushes what's buffered and returns 0 if it, and
+//     everything written since the last check, made it to the file.
+//     Returns -1 and clears the error otherwise.
+//*************************************************************
+
+static int fs_flush_check(FILE *fd)
+{
+    int err = 0;
+
+    if (fflush(fd) != 0) err = -1;
+    if (ferror(fd)) err = -1;
+    if (err != 0) clearerr(fd);
+    return (err);
+}
 
 #define PTR2INT(p) (int)(long)(p)
 #define INT2PTR(n) (void *)(long)(n)
@@ -286,7 +308,7 @@ int _fs_cache_find_slot(fs_cache_table_t *c)
         }
     }
     //** Update the block free count
-    b = (slot - 1) / c->n_blocks;
+    b = (slot - 1) / c->block_size;
     c->block_free_count[b]--;
 
     return (slot);
@@ -309,8 +331,9 @@ void _fs_cache_remove(fs_cache_table_t *c, int slot)
 }
 
 //******************************************************************************
-// fs_direct_cache_read - Returns 1 if the block has been recently read
-//    and is Ok to bypass chksum verification.
+// fs_direct_cache_read - Returns 1 if the block was verified in the last
+//    max_wait and is Ok to bypass chksum verification.  A hit doesn't extend
+//    the time so a block that's read often still gets verified again.
 //******************************************************************************
 
 int fs_direct_cache_read(fs_cache_table_t *c, osd_id_t id, int block)
@@ -339,7 +362,6 @@ int fs_direct_cache_read(fs_cache_table_t *c, osd_id_t id, int block)
         dt = now - c->table[slot].time;
         if (dt < c->max_wait) {
             err = 1;
-            c->table[slot].time = now;
         } else {
             _fs_cache_remove(c, slot);
         }
@@ -497,8 +519,8 @@ int fs_associate_id(osd_t *d, int id, char *name)
 }
 
 //******************************************************************************
-// fs_corrupt_count - Returns the number of corrupt objects encountered during
-//    execution
+// fs_corrupt_count - Returns the number of corrupt objects found since the
+//    mount that haven't been removed or corrected
 //******************************************************************************
 
 int fs_corrupt_count(osd_t *d)
@@ -532,26 +554,57 @@ void _insert_corrupt_hash(osd_fs_t *fs, osd_id_t id, const char *value)
     }
 }
 
+//******************************************************************************
+//  _remove_corrupt_hash - Drops an object from the corrupt table.
+//     NOTE:  Assumes fs->obj_lock has been acquired externally
+//******************************************************************************
+
+void _remove_corrupt_hash(osd_fs_t *fs, osd_id_t id)
+{
+    if (apr_hash_get(fs->corrupt_hash, &id, sizeof(osd_id_t)) != NULL) {
+        log_printf(1, "_remove_corrupt_hash: fs=%s id=" LU "\n", fs->devicename, id);
+        apr_hash_set(fs->corrupt_hash, &id, sizeof(osd_id_t), NULL);
+    }
+}
+
+//******************************************************************************
+//  fs_forget_corrupt - Drops a removed or corrected object from the corrupt table
+//******************************************************************************
+
+void fs_forget_corrupt(osd_fs_t *fs, osd_id_t id)
+{
+    apr_thread_mutex_lock(fs->obj_lock);
+    _remove_corrupt_hash(fs, id);
+    apr_thread_mutex_unlock(fs->obj_lock);
+}
+
 //*************************************************************
-//  fs_new_corrupt_iterator - Creates a new iterator to walk through the files
+//  fs_new_corrupt_iterator - Creates a new iterator over the corrupt objects.
+//     The IDs are copied under the lock since objects found to be corrupt
+//     while the list is walked would change the table.
 //*************************************************************
 
 osd_iter_t *fs_new_corrupt_iterator(osd_t *d)
 {
+    osd_fs_t *fs = (osd_fs_t *) d->private;
     osd_iter_t *oi;
     osd_fs_corrupt_iter_t *ci;
+    apr_hash_index_t *hi;
+    const void *key;
+    int n;
 
-    tbx_type_malloc(oi, osd_iter_t, 1);
-    tbx_type_malloc(ci, osd_fs_corrupt_iter_t, 1);
-    if (oi == NULL)
-        return (NULL);
-    if (ci == NULL)
-        return (NULL);
+    tbx_type_malloc_clear(oi, osd_iter_t, 1);
+    tbx_type_malloc_clear(ci, osd_fs_corrupt_iter_t, 1);
 
-    tbx_apr_pool_create(&(ci->pool), NULL);
-    ci->iter = NULL;
-    ci->first_time = 1;
-    ci->fs = (osd_fs_t *) d->private;
+    apr_thread_mutex_lock(fs->obj_lock);
+    n = apr_hash_count(fs->corrupt_hash);
+    tbx_type_malloc_clear(ci->ids, osd_id_t, n + 1);
+    for (hi = apr_hash_first(NULL, fs->corrupt_hash); (hi != NULL) && (ci->n < n); hi = apr_hash_next(hi)) {
+        apr_hash_this(hi, &key, NULL, NULL);
+        ci->ids[ci->n] = *(const osd_id_t *)key;
+        ci->n++;
+    }
+    apr_thread_mutex_unlock(fs->obj_lock);
 
     oi->d = d;
     oi->arg = (void *) ci;
@@ -570,8 +623,7 @@ void fs_destroy_corrupt_iterator(osd_iter_t *oi)
     if (iter == NULL)
         return;
 
-    tbx_apr_pool_destroy(iter->pool);
-
+    tbx_free(iter->ids);
     tbx_free(iter);
     tbx_free(oi);
 }
@@ -583,21 +635,12 @@ void fs_destroy_corrupt_iterator(osd_iter_t *oi)
 int fs_corrupt_iterator_next(osd_iter_t *oi, osd_id_t *id)
 {
     osd_fs_corrupt_iter_t *ci = (osd_fs_corrupt_iter_t *) oi->arg;
-    osd_id_t *cid;
-    apr_ssize_t klen;
 
-    if (ci->first_time == 1) {
-        ci->first_time = 0;
-        ci->iter = apr_hash_first(ci->pool, ci->fs->corrupt_hash);
-    } else {
-        ci->iter = apr_hash_next(ci->iter);
-    }
-
-    if (ci->iter == NULL)
+    if (ci->slot >= ci->n)
         return (1);
 
-    apr_hash_this(ci->iter, (const void **) &cid, &klen, NULL);
-    *id = *cid;
+    *id = ci->ids[ci->slot];
+    ci->slot++;
     return (0);
 }
 
@@ -894,6 +937,31 @@ int fs_id_exists(osd_t *d, osd_id_t id)
 }
 
 //**************************************************
+//  _fs_state_changed - Drops the object's cached header and bumps the state
+//    generation so an open that read the header before the change rereads it.
+//    The caller holds fs->obj_lock.
+//**************************************************
+
+void _fs_state_changed(osd_fs_t *fs, osd_id_t id)
+{
+    tbx_lru_delete(fs->obj_encoding_lru, &id, sizeof(id));
+    fs->state_gen++;
+}
+
+//**************************************************
+//  _fs_file_ends_by - Returns 1 if the object's file ends at or before
+//    the given physical offset
+//**************************************************
+
+int _fs_file_ends_by(osd_fs_fd_t *fsfd, osd_off_t offset)
+{
+    struct stat sbuf;
+
+    if (fstat(fileno(fsfd->fd), &sbuf) != 0) return (0);
+    return ((sbuf.st_size <= offset) ? 1 : 0);
+}
+
+//**************************************************
 //  _fs_read_block_header - Reads the block header
 //    Assumes the fpos is correctly located
 //**************************************************
@@ -941,7 +1009,8 @@ int _fs_write_block_header(osd_fs_fd_t *fsfd, uint32_t block_bytes_used, char *c
 }
 
 //**************************************************
-// create_id - Creates a new object id for use.
+// create_id - Creates a new object id for use.  0 is returned if the file or
+//     its chksum header can't be stored.
 //**************************************************
 
 osd_id_t fs_create_id(osd_t *d, int chksum_type, int header_size, int block_size, osd_id_t id)
@@ -950,7 +1019,7 @@ osd_id_t fs_create_id(osd_t *d, int chksum_type, int header_size, int block_size
     char fname[fs->pathlen];
     char cs_value[CHKSUM_MAX_SIZE];
     int32_t dbytes;
-    int n, cs_size;
+    int n, cs_size, err;
     fs_header_t header;
     tbx_chksum_t chksum;
 
@@ -963,6 +1032,7 @@ osd_id_t fs_create_id(osd_t *d, int chksum_type, int header_size, int block_size
         } while (fs_id_exists(d, id));
     }
 
+    err = 0;
     FILE *fd = tbx_io_fopen(_id2fname(fs, id, fname, sizeof(fname)), "w");     //Make sure and create the file so no one else can use it
     if (fd == NULL) {
         apr_thread_mutex_unlock(fs->lock);
@@ -986,10 +1056,19 @@ osd_id_t fs_create_id(osd_t *d, int chksum_type, int header_size, int block_size
         n = n + tbx_io_fwrite(cs_value, 1, cs_size, fd);
         if (n != (int) (sizeof(header) + sizeof(int32_t) + cs_size)) {
             log_printf(0, "fs_create_id:  Error storing magic header+chksum! id=" LU " \n", id);
+            err = 1;
         }
     }
 
-    tbx_io_fclose(fd);
+    if (tbx_io_fclose(fd) != 0) {   //** The header is buffered so a full disk shows up here
+        log_printf(0, "fs_create_id:  Error closing the new file! id=" LU " errno=%d\n", id, errno);
+        err = 1;
+    }
+
+    if (err != 0) {   //** Without its header a chksum allocation would be used as a plain one
+        remove(fname);
+        id = 0;
+    }
 
     apr_thread_mutex_unlock(fs->lock);
 
@@ -1005,9 +1084,12 @@ int fs_physical_remove(osd_t *d, osd_id_t id)
     osd_fs_t *fs = (osd_fs_t *) (d->private);
 
     char fname[fs->pathlen];
+    int err;
 
     tbx_lru_delete(fs->obj_encoding_lru, &id, sizeof(id));
-    return (remove(_id2fname(fs, id, fname, sizeof(fname))));
+    err = remove(_id2fname(fs, id, fname, sizeof(fname)));
+    if (err == 0) fs_forget_corrupt(fs, id);
+    return (err);
 }
 
 //**************************************************
@@ -1030,6 +1112,7 @@ int fs_trash_physical_remove(osd_t *d, int trash_type, const char *trash_id)
 int fs_delete_remove(osd_t *d, osd_id_t id)
 {
     osd_fs_t *fs = (osd_fs_t *) (d->private);
+    int err;
 
     char fname[fs->pathlen], tname[fs->pathlen];
     apr_time_t now = apr_time_now();
@@ -1037,7 +1120,9 @@ int fs_delete_remove(osd_t *d, osd_id_t id)
     snprintf(tname, sizeof(tname), "%s/deleted_trash/" TT "_" LU, fs->devicename, now, id);
 
     tbx_lru_delete(fs->obj_encoding_lru, &id, sizeof(id));
-    return (rename(_id2fname(fs, id, fname, sizeof(fname)), tname));
+    err = rename(_id2fname(fs, id, fname, sizeof(fname)), tname);
+    if (err == 0) fs_forget_corrupt(fs, id);  //** An undelete lists it again when it's opened
+    return (err);
 }
 
 //**************************************************
@@ -1047,6 +1132,7 @@ int fs_delete_remove(osd_t *d, osd_id_t id)
 int fs_expire_remove(osd_t *d, osd_id_t id)
 {
     osd_fs_t *fs = (osd_fs_t *) (d->private);
+    int err;
 
     char fname[fs->pathlen], tname[fs->pathlen];
     apr_time_t now = apr_time_now();
@@ -1055,7 +1141,9 @@ int fs_expire_remove(osd_t *d, osd_id_t id)
     snprintf(tname, sizeof(tname), "%s/expired_trash/" TT "_" LU, fs->devicename, now, id);
 
     tbx_lru_delete(fs->obj_encoding_lru, &id, sizeof(id));
-    return (rename(_id2fname(fs, id, fname, sizeof(fname)), tname));
+    err = rename(_id2fname(fs, id, fname, sizeof(fname)), tname);
+    if (err == 0) fs_forget_corrupt(fs, id);
+    return (err);
 }
 
 //**************************************************
@@ -1076,37 +1164,50 @@ int fs_remove(osd_t *d, int rmode, osd_id_t id)
 }
 
 //**************************************************
-// trash_undelete - Undeletes a trashed id
+// trash_undelete - Undeletes a trashed id.  The trash id has to be the name
+//     the trash was given, "<time>_<id>", and nothing else so it can't name a
+//     file outside the trash.  0 is returned if it isn't, or if the id is in
+//     use again, or the restore fails.
 //**************************************************
 
 osd_id_t fs_trash_undelete(osd_t *d, int trash_type, const char *trash_id)
 {
     osd_fs_t *fs = (osd_fs_t *) (d->private);
 
-    char tname[fs->pathlen], wname[fs->pathlen];
+    char tname[fs->pathlen];
     char dname[fs->pathlen];
-    char *bstate;
+    char check[fs->pathlen];
+    apr_time_t mtime;
     int n;
     osd_id_t id;
 
-    _trashid2fname(fs, trash_type, trash_id, tname, sizeof(tname));
+    id = 0;
+    if ((strlen(trash_id) >= sizeof(check)) || (strchr(trash_id, '/') != NULL) ||
+        (sscanf(trash_id, TT "_" LU, &mtime, &id) != 2)) {
+        log_printf(0, "trash_undelete: Invalid trash id: %s\n", trash_id);
+        return (0);
+    }
+    snprintf(check, sizeof(check), TT "_" LU, mtime, id);
+    if ((strcmp(check, trash_id) != 0) || (id == 0)) {
+        log_printf(0, "trash_undelete: Invalid trash id: %s\n", trash_id);
+        return (0);
+    }
 
-    //** Parse for the id
-    strncpy(wname, trash_id, sizeof(wname));
-    tbx_stk_string_token(wname, "_", &bstate, &n);      //** Throw away the time
-    char *dummy = tbx_stk_string_token(NULL, "_", &bstate, &n);
-    log_printf(15, "trash_undelete: text id=%s\n", dummy);
-    sscanf(dummy, LU, &id);
+    _trashid2fname(fs, trash_type, trash_id, tname, sizeof(tname));
+    if (tname[0] == '\0') return (0);  //** Bad trash type
 
     _id2fname(fs, id, dname, sizeof(dname));
 
-    n = rename(tname, dname);
+    n = link(tname, dname);   //** Unlike rename() this fails if the id is in use again
     log_printf(15,
-               "trash_undelete: ttype=%d trash_id=%s tname=%s dname=%s id=" LU " rename()=%d\n",
-               trash_type, trash_id, tname, dname, id, n);
+               "trash_undelete: ttype=%d trash_id=%s tname=%s dname=%s id=" LU " link()=%d errno=%d\n",
+               trash_type, trash_id, tname, dname, id, n, (n != 0) ? errno : 0);
 
-    if (n != 0)
+    if (n != 0) {
         id = 0;
+    } else if (unlink(tname) != 0) {
+        log_printf(0, "trash_undelete: Restored id=" LU " but can't remove the trash copy %s errno=%d\n", id, tname, errno);
+    }
 
     return (id);
 }
@@ -1146,7 +1247,8 @@ osd_off_t fs_offset_l2p(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t l_offset)
 
 //*************************************************************
 //  fs_offset_p2l - Converts the physical offset to a
-//     logical offset
+//     logical offset.  An offset inside a block's header maps to the
+//     start of that block's data.
 //*************************************************************
 
 osd_off_t fs_offset_p2l(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t p_offset)
@@ -1161,22 +1263,16 @@ osd_off_t fs_offset_p2l(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t p_offset)
 
     hds = fcs->hbs_with_chksum - fcs->header_blocksize;
     n = p_offset - FS_MAGIC_HEADER;
+    if (n <= 0) return (0);   //** Ends inside the magic header so no data
+
     if (n < fcs->hbs_with_chksum) {
-        n = n - hds;
+        n = (n > hds) ? n - hds : 0;   //** Bytes inside the block's own header aren't data
     } else {
         n = n - fcs->hbs_with_chksum;
         blocks = n / fcs->bs_with_chksum;
         rem = n % fcs->bs_with_chksum;
-        if (rem > hds)
-            rem = rem - hds;
+        rem = (rem > hds) ? rem - hds : 0;   //** Same for a partial last block
         n = fcs->header_blocksize + blocks * fcs->blocksize + rem;
-        if (rem < 0) {
-            log_printf(0,
-                       "fs_offset_p2l: rem<cs_size! p_offset=" I64T " l_offset=" I64T " rem=" I64T
-                       " hds=" I64T "\n", p_offset, n, rem, hds);
-            n = n + rem;
-        }
-
     }
 
     return (n);
@@ -1184,15 +1280,18 @@ osd_off_t fs_offset_p2l(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t p_offset)
 
 
 //*************************************************************
-// truncate - truncates a file to a logical fixed size
+// truncate - truncates a file to a logical fixed size.  For a chksum object
+//     every block from the new last one to the old end is write locked
+//     before the file is cut and until the last block's header is rewritten,
+//     so a read can't see the cut data with the old header.
 //*************************************************************
 
 int fs_truncate(osd_t *d, osd_id_t id, osd_off_t l_size)
 {
     osd_fs_t *fs = (osd_fs_t *) (d->private);
-    osd_off_t n, b, rem, boff;
+    osd_off_t n, b, rem, boff, old_size, old_end, got;
     uint32_t bused;
-    int err, cs_len;
+    int err, cs_len, is_cs;
     osd_fs_chksum_t *fcs;
     tbx_chksum_t cs;
     char buffer[FS_BUF_SIZE];
@@ -1202,40 +1301,63 @@ int fs_truncate(osd_t *d, osd_id_t id, osd_off_t l_size)
     if (fsfd == NULL)
         return (0);
 
-    if (l_size > 0)
-        l_size--;               //** This is the final offset
-    n = fs_offset_l2p(fs, fsfd, l_size);        //** Convert it to the physical offset
-    if (l_size > 0)
-        n++;                    //** convert the physical offset to a length
-
-    err = ftruncate(fileno(fsfd->fd), n);
-
-    //** Now we need to recalculate the last blocks chksum if needed
     fcs = &(fsfd->obj->fd_chksum);
-    if (tbx_chksum_type(&(fcs->chksum)) != CHKSUM_NONE) {
-        cs = fcs->chksum;
-        if (l_size < fcs->header_blocksize) {
+    if (fcs->bad_sizes) {   //** The cut and the last block's header would land in the wrong place
+        log_printf(0, "fs_truncate: Damaged block sizes in the header so refusing id=" LU "\n", id);
+        fs_close(d, (osd_fd_t *) fsfd);
+        return (-1);
+    }
+    is_cs = (tbx_chksum_type(&(fcs->chksum)) != CHKSUM_NONE) ? 1 : 0;
+    b = rem = boff = 0;
+
+    if (is_cs) {
+        //** The new last block and how much of it is kept
+        if (l_size <= fcs->header_blocksize) {   //** Only the header block is left, possibly empty
             b = 0;
-            rem = l_size + 1;
+            rem = l_size;
             boff = FS_MAGIC_HEADER;
         } else {
-            b = l_size - fcs->header_blocksize;
+            b = l_size - 1 - fcs->header_blocksize;  //** Offset of the final byte past the header block
             rem = (b % fcs->blocksize) + 1;
             b = (b / fcs->blocksize) + 1;
             boff = FS_MAGIC_HEADER + fcs->hbs_with_chksum + (b - 1) * fcs->bs_with_chksum;
         }
 
+        //** And the current last block
+        tbx_io_fseeko(fsfd->fd, 0, SEEK_END);
+        old_size = fs_offset_p2l(fs, fsfd, tbx_io_ftell(fsfd->fd));
+        old_end = (old_size <= fcs->header_blocksize) ? 0 : ((old_size - 1 - fcs->header_blocksize) / fcs->blocksize) + 1;
+        if (old_end < b) old_end = b;
+
+        //** Lock all of it.  fsfd_lock() can hand back less so release and try again until it's all ours
+        do {
+            fsfd_lock(fs, fsfd, OSD_WRITE_MODE, b, old_end, &got);
+            if (got < old_end) {
+                fsfd_unlock(fs, fsfd);
+                apr_sleep(apr_time_from_msec(1));
+            }
+        } while (got < old_end);
+    }
+
+    //** The physical length is just past the final byte kept, or where the data starts if nothing is kept
+    n = (l_size > 0) ? fs_offset_l2p(fs, fsfd, l_size - 1) + 1 : fs_offset_l2p(fs, fsfd, 0);
+
+    err = ftruncate(fileno(fsfd->fd), n);
+
+    //** Now we need to recalculate the last blocks chksum if needed
+    if (is_cs) {
+        cs = fcs->chksum;
         bused = rem;
         cs_len = tbx_chksum_size(&cs, CHKSUM_DIGEST_BIN);
         tbx_chksum_reset(&cs);
         n = boff + cs_len + sizeof(uint32_t);
         tbx_io_fseeko(fsfd->fd, n, SEEK_SET);
 
-        fsfd_lock(fs, fsfd, OSD_WRITE_MODE, b, b, &n);
         _chksum_buffered_read(fs, fsfd, rem, buffer, FS_BUF_SIZE, &cs, NULL);
         tbx_chksum_get(&cs, CHKSUM_DIGEST_BIN, cs_value);
         tbx_io_fseeko(fsfd->fd, boff, SEEK_SET);
         _fs_write_block_header(fsfd, bused, cs_value, cs_len);
+        fs_cache_remove(fs->cache, fsfd->obj->id, b);
         fsfd_unlock(fs, fsfd);
     }
 
@@ -1377,6 +1499,8 @@ int object_open(osd_fs_t *fs, osd_fs_object_t *obj)
     log_printf(10, "object_open: id=" LU " fs=%s normal=%d n_opened=%d\n", obj->id, fs->devicename,
                normal, obj->n_opened);
 
+    fcs->bad_sizes = 0;   //** Objects are reused
+
     if (normal != 0) {          //** Normal allocation so init the obj header
         fcs->blocksize = 1;
         fcs->header_blocksize = 1;
@@ -1404,6 +1528,16 @@ int object_open(osd_fs_t *fs, osd_fs_object_t *obj)
 
         fcs->header_blocksize = obj->header.header_size;
         fcs->blocksize = obj->header.block_size;
+        if ((fcs->header_blocksize <= 0) || (fcs->header_blocksize > FS_MAX_CHKSUM_BLOCKSIZE) ||
+            (fcs->blocksize <= 0) || (fcs->blocksize > FS_MAX_CHKSUM_BLOCKSIZE)) {  //** Damaged header.  Use sizes that are safe to compute with
+            log_printf(0, "object_open:  Bad block sizes in the header! id=" LU " header_size=%u block_size=%u\n",
+                       obj->id, obj->header.header_size, obj->header.block_size);
+            fcs->header_blocksize = 1;
+            fcs->blocksize = 1;
+            fcs->bad_sizes = 1;   //** Anything that locates blocks refuses the object
+            obj->state = OSD_STATE_BAD_HEADER;
+            obj->header.state = OSD_STATE_BAD_HEADER;   //** Only in memory so the cached copy has it too
+        }
         n = tbx_chksum_size(&(fcs->chksum), CHKSUM_DIGEST_BIN);
         fcs->hbs_with_chksum = fcs->header_blocksize + n + sizeof(uint32_t);
         fcs->bs_with_chksum = fcs->blocksize + n + sizeof(uint32_t);
@@ -1416,8 +1550,11 @@ int object_open(osd_fs_t *fs, osd_fs_object_t *obj)
     if (fd != NULL)
         tbx_io_fclose(fd);
 
-    if (obj->state != OSD_STATE_GOOD)
+    if (obj->state != OSD_STATE_GOOD) {   //** The caller doesn't hold fs->obj_lock during the open
+        apr_thread_mutex_lock(fs->obj_lock);
         _insert_corrupt_hash(fs, obj->id, "chksum");
+        apr_thread_mutex_unlock(fs->obj_lock);
+    }
 
     return (0);
 }
@@ -1432,7 +1569,8 @@ osd_fs_object_t *fs_object_get(osd_fs_t *fs, osd_id_t id)
     tbx_pch_t pch;
     osd_fs_object_t *obj, *obj2;
     osd_fs_object_t eobj;
-    int err;
+    int err, tries;
+    uint64_t gen;
 
     apr_thread_mutex_lock(fs->obj_lock);
 
@@ -1459,24 +1597,31 @@ osd_fs_object_t *fs_object_get(osd_fs_t *fs, osd_id_t id)
             obj->read = eobj.read;
             obj->write = eobj.write;
             obj->header = eobj.header;
+            obj->state = (obj->fd_chksum.is_valid) ? obj->header.state : OSD_STATE_GOOD;
+            if (obj->state != OSD_STATE_GOOD) _insert_corrupt_hash(fs, obj->id, "chksum");
 
             apr_hash_set(fs->obj_hash, &(obj->id), sizeof(osd_id_t), obj);  //** All good so add it to the table
         } else {   //** Have to open the actual object
-            apr_thread_mutex_unlock(fs->obj_lock);  //** Unlock the list while we do the open
+            tries = 0;
+            do {   //** Reopen if a stored state changed while the list was unlocked since the header we read may be stale
+                gen = fs->state_gen;
+                apr_thread_mutex_unlock(fs->obj_lock);  //** Unlock the list while we do the open
 
-            err = object_open(fs, obj);     //** Opens the object and stores the approp r/w routines
+                err = object_open(fs, obj);     //** Opens the object and stores the approp r/w routines
 
-            if (err != 0) { //** Failed on open so cleanup
-                tbx_pch_release(fs->obj_list, &pch);
-                return(NULL);
-            }
+                if (err != 0) { //** Failed on open so cleanup
+                    tbx_pch_release(fs->obj_list, &pch);
+                    return(NULL);
+                }
+                apr_thread_mutex_lock(fs->obj_lock);  //** Also get the lock back
+                tries++;
+            } while ((gen != fs->state_gen) && (tries < FS_OPEN_STATE_TRIES));
 
-            //** Add the object to the encoding LRU
-            tbx_lru_put(fs->obj_encoding_lru, obj);
+            //** Add the object to the encoding LRU if the header is known to be current
+            if (gen == fs->state_gen) tbx_lru_put(fs->obj_encoding_lru, obj);
 
             //** If we made it here the open succeeded. Now just need to check that someone else
             //** didn't beat us in adding it to the list
-            apr_thread_mutex_lock(fs->obj_lock);  //** Also get the lock back
             obj2 = (osd_fs_object_t *) apr_hash_get(fs->obj_hash, &id, sizeof(osd_id_t));
             if (obj2) {    //** Somebody else beat us to it
                 tbx_pch_release(fs->obj_list, &pch);  //** Release the one I created
@@ -1624,7 +1769,8 @@ int fsfd_remove(osd_fs_t *fs, osd_fs_fd_t *fsfd)
 }
 
 //*************************************************************
-// fs_open - Opens an object for R/W
+// fs_open - Opens an existing object for R/W.  NULL is returned if its file
+//     doesn't exist.
 //*************************************************************
 
 osd_fd_t *fs_open(osd_t *d, osd_id_t id, int mode)
@@ -1637,21 +1783,10 @@ osd_fd_t *fs_open(osd_t *d, osd_id_t id, int mode)
         return (NULL);
 
     fsfd->fd = tbx_io_fopen(_id2fname(fs, id, fname, sizeof(fname)), "r+");
-    if (fsfd->fd == NULL) {
-        if (mode == OSD_WRITE_MODE) {
-            log_printf(10, "fs_open(" LU ", %d, w+) doesn't exist so creating the file\n", id,
-                       mode);
-            fsfd->fd = tbx_io_fopen(_id2fname(fs, id, fname, sizeof(fname)), "w+");
-            if (fsfd->fd == NULL) {
-                log_printf(0, "fs_open(" LU ", %d) open error = %d\n", id, mode, errno);
-                fsfd_remove(fs, fsfd);
-                return (NULL);
-            }
-        } else {
-            log_printf(0, "fs_open(" LU ", %d, r+)=NULL open error = %d\n", id, mode, errno);
-            fsfd_remove(fs, fsfd);
-            return (NULL);
-        }
+    if (fsfd->fd == NULL) {   //** Only fs_create_id() makes object files so a missing one is an error
+        log_printf(0, "fs_open(" LU ", %d, r+)=NULL open error = %d\n", id, mode, errno);
+        fsfd_remove(fs, fsfd);
+        return (NULL);
     }
 
     log_printf(10, "fs_open(" LU ", %d)=%p success\n", id, mode, fsfd->fd);
@@ -1660,13 +1795,15 @@ osd_fd_t *fs_open(osd_t *d, osd_id_t id, int mode)
 }
 
 //*************************************************************
-// fs_close - Opens an object for R/W
+// fs_close - Closes an object.  Returns -1 if data still buffered couldn't
+//     be written.
 //*************************************************************
 
 int fs_close(osd_t *d, osd_fd_t *ofd)
 {
     osd_fs_t *fs = (osd_fs_t *) (d->private);
     osd_fs_fd_t *fsfd = (osd_fs_fd_t *) ofd;
+    int err = 0;
 
     if (fsfd == NULL)
         return (0);
@@ -1674,16 +1811,20 @@ int fs_close(osd_t *d, osd_fd_t *ofd)
     log_printf(10, "fs_close(%p)\n", fsfd->fd);
 
     if (fsfd->fd != NULL) {
-        tbx_io_fclose(fsfd->fd);
+        if (tbx_io_fclose(fsfd->fd) != 0) {
+            log_printf(0, "fs_close(%p) close error errno=%d\n", fsfd, errno);
+            err = -1;
+        }
         fsfd->fd = NULL;
     }
 
-    return (fsfd_remove(fs, fsfd));
+    fsfd_remove(fs, fsfd);
+    return (err);
 }
 
 
 //*************************************************************
-//  fs_native_open - Opens the ID and positions the fd to len
+//  fs_native_open - Opens an existing ID and positions the fd to offset
 //*************************************************************
 
 int fs_native_open(osd_t *d, osd_id_t id, osd_off_t offset, int mode)
@@ -1693,12 +1834,12 @@ int fs_native_open(osd_t *d, osd_id_t id, osd_off_t offset, int mode)
 
     char fname[fs->pathlen];
 
-    if (mode == OSD_WRITE_MODE) {
-        flags = O_CREAT | O_WRONLY;
+    if (mode == OSD_WRITE_MODE) {   //** The object has to exist already
+        flags = O_WRONLY;
     } else if (mode == OSD_READ_MODE) {
-        flags = O_CREAT | O_RDONLY;
+        flags = O_RDONLY;
     } else {
-        flags = O_CREAT | O_RDWR;
+        flags = O_RDWR;
     }
 
     int fd = tbx_io_open(_id2fname(fs, id, fname, sizeof(fname)), flags, S_IRUSR | S_IWUSR);
@@ -1823,8 +1964,7 @@ osd_off_t chksum_merged_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, 
                    "chksum_merged_write(%p, " I64T ", " I64T ") error writing data! off=" I64T
                    " len=" I64T " n=" I64T " errno=%d\n", fsfd, obj_offset, ocs->blocksize, offset,
                    len, n, errno);
-        n2 = (block == 0) ? OSD_STATE_BAD_HEADER : OSD_STATE_BAD_BLOCK;
-        return (n2);
+        return (FS_WRITE_IO_ERROR);
     }
 
     //** Now read it back and calculate the chksum
@@ -1834,7 +1974,12 @@ osd_off_t chksum_merged_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, 
     tbx_io_fseeko(fsfd->fd, obj_offset + sizeof(uint32_t) + nbytes, SEEK_SET); //** Move to the start of the block
     tbx_chksum_reset(cs);       //** Reset the chksum
     d = block_bytes_used;
-    _chksum_buffered_read(fs, fsfd, d, buffer, FS_BUF_SIZE, cs, NULL);  //** Read the original
+    n2 = _chksum_buffered_read(fs, fsfd, d, buffer, FS_BUF_SIZE, cs, NULL);  //** Read the merged block back
+    if (n2 != d) {   //** Don't store a chksum of a partial read
+        log_printf(0, "chksum_merged_write(%p, " I64T ", " I64T ") short read back! got=" I64T " should be=" I64T " errno=%d\n",
+                   fsfd, obj_offset, ocs->blocksize, n2, d, errno);
+        return (FS_WRITE_IO_ERROR);
+    }
     tbx_chksum_get(cs, CHKSUM_DIGEST_BIN, cs_value);
 
     //** lastly store the new header
@@ -1843,8 +1988,7 @@ osd_off_t chksum_merged_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, 
     if (herr != 0) {
         log_printf(0, "chksum_merged_write(%p, " I64T ", " I64T ") error writing header!\n", fsfd,
                    obj_offset, ocs->blocksize);
-        n2 = (block == 0) ? OSD_STATE_BAD_HEADER : OSD_STATE_BAD_BLOCK;
-        return (n2);
+        return (FS_WRITE_IO_ERROR);
     }
 
     return (OSD_STATE_GOOD);
@@ -1886,8 +2030,7 @@ osd_off_t chksum_full_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, bu
                    "chksum_full_write(%p, " I64T ", " I64T ") write error = %d n=" I64T
                    " should be=" I64T " herr=%d\n", fsfd, obj_offset, ocs->blocksize, errno, n,
                    ocs->blocksize, herr);
-        n = (block == 0) ? OSD_STATE_BAD_HEADER : OSD_STATE_BAD_BLOCK;
-        return (n);
+        return (FS_WRITE_IO_ERROR);
     }
     tbx_chksum_get(cs, CHKSUM_DIGEST_HEX, dummy_value);
     log_printf(15, "chksum_full_write(%p, " I64T ", " I64T ") cs=%s\n", fsfd, obj_offset,
@@ -1897,7 +2040,32 @@ osd_off_t chksum_full_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, bu
 }
 
 //*************************************************************
-//  fs_chksum_write - Stores data to an id given the offset and length with chksumming
+//  fs_set_bad_state - Stores the object's bad state in its header and adds it
+//     to the corrupt objects.  The cached copy of the header is dropped so
+//     the next open reads the new state.
+//*************************************************************
+
+void fs_set_bad_state(osd_fs_t *fs, osd_fs_fd_t *fsfd, int state)
+{
+    osd_id_t id = fsfd->obj->id;
+
+    apr_thread_mutex_lock(fsfd->obj->lock);
+    fsfd->obj->header.state = state;
+    fsfd->obj->state = state;
+    fs_write_header(fsfd->fd, &(fsfd->obj->header));
+    apr_thread_mutex_unlock(fsfd->obj->lock);
+
+    apr_thread_mutex_lock(fs->obj_lock);
+    _fs_state_changed(fs, id);
+    _insert_corrupt_hash(fs, id, "chksum");
+    apr_thread_mutex_unlock(fs->obj_lock);
+}
+
+//*************************************************************
+//  fs_chksum_write - Stores data to an id given the offset and length with chksumming.
+//     Only a block whose existing data fails its chksum marks the object bad.  A
+//     write that fails, like on a full disk, is returned as an error but leaves the
+//     object's state alone.
 //*************************************************************
 
 osd_off_t fs_chksum_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd_off_t len,
@@ -1907,8 +2075,13 @@ osd_off_t fs_chksum_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd
     osd_off_t bpos, block, n, first_block, err;
     osd_off_t start_off, end_off, doff;
     osd_fs_chksum_t *ocs = &(fsfd->obj->fd_chksum);
-    int got_last;
+    int got_last, bad_state;
     char *buffer = (char *) buf;
+
+    if (ocs->bad_sizes) {   //** Can't locate the blocks
+        log_printf(0, "fs_chksum_write: Damaged block sizes in the header id=" LU "\n", fsfd->obj->id);
+        return (OSD_STATE_BAD_HEADER);
+    }
 
     //** Map the byte range to the blocks
     fs_mapping(fsfd, offset, len, &start_block, &end_block, &start_offset, &start_size, &end_size);
@@ -1941,6 +2114,7 @@ osd_off_t fs_chksum_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd
     got_last = 0;
     n = 0;
     err = OSD_STATE_GOOD;
+    bad_state = OSD_STATE_GOOD;
     do {
         //** Request the lock and see what we get back
         fsfd_lock(fs, fsfd, OSD_WRITE_MODE, start_block, end_block, &end_got);
@@ -1956,6 +2130,7 @@ osd_off_t fs_chksum_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd
                 log_printf(0, "fs_write(%p, " I64T ", " I64T ") write error = %d n=" I64T "\n",
                            fsfd, offset, len, errno, n);
                 err = n;
+                if (n != FS_WRITE_IO_ERROR) bad_state = n;
             }
             start_block++;
             bpos += start_size;
@@ -1974,6 +2149,7 @@ osd_off_t fs_chksum_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd
                            "fs_chksum_write(%p, " I64T ", " I64T ") write error = %d n=" I64T "\n",
                            fsfd, offset, len, errno, n);
                 err = n;
+                if (n != FS_WRITE_IO_ERROR) bad_state = n;
             }
             bpos += fsfd->obj->fd_chksum.blocksize;
         }
@@ -1988,10 +2164,17 @@ osd_off_t fs_chksum_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd
                            "fs_chksum_write(%p, " I64T ", " I64T ") write error = %d n=" I64T "\n",
                            fsfd, offset, len, errno, n);
                 err = n;
+                if (n != FS_WRITE_IO_ERROR) bad_state = n;
             }
         }
 
         start_block = end_got + 1;
+
+        //** Small writes sit in the stdio buffer so a failure only shows up here
+        if (fs_flush_check(fsfd->fd) != 0) {
+            log_printf(0, "fs_chksum_write(%p, " I64T ", " I64T ") flush error errno=%d\n", fsfd, offset, len, errno);
+            if (err == OSD_STATE_GOOD) err = FS_WRITE_IO_ERROR;
+        }
 
         fsfd_unlock(fs, fsfd);
     } while (end_got < end_block);
@@ -1999,21 +2182,14 @@ osd_off_t fs_chksum_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd
     log_printf(10, "fs_chksum_write(%p, " I64T ", " I64T ")=" I64T " FINISHED\n", fsfd, offset,
                len, err);
 
-    if (err != OSD_STATE_GOOD) {
-        apr_thread_mutex_lock(fsfd->obj->lock);
-        fsfd->obj->header.state = n;
-        fsfd->obj->state = n;
-        fs_write_header(fsfd->fd, &(fsfd->obj->header));
-        apr_thread_mutex_unlock(fsfd->obj->lock);
-
-        apr_thread_mutex_lock(fs->obj_lock);
-        _insert_corrupt_hash(fs, fsfd->obj->id, "chksum");
-        apr_thread_mutex_unlock(fs->obj_lock);
+    if (bad_state != OSD_STATE_GOOD) {
+        fs_set_bad_state(fs, fsfd, bad_state);
     }
 
     if (end_block != 0)
         posix_fadvise(fileno(fsfd->fd), start_off, doff, POSIX_FADV_DONTNEED);
 
+    if (err == FS_WRITE_IO_ERROR) err = OSD_STATE_BAD_BLOCK;  //** The write I/O code stays internal
     return (err);
 }
 
@@ -2038,6 +2214,10 @@ osd_off_t fs_normal_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd
                    fsfd, offset, len, errno, n);
         err = 1;
     }
+    if (fs_flush_check(fsfd->fd) != 0) {   //** Small writes sit in the stdio buffer so a failure only shows up here
+        log_printf(0, "fs_normal_write(%p, " I64T ", " I64T ") flush error errno=%d\n", fsfd, offset, len, errno);
+        err = 1;
+    }
 
     if (offset > 4095)
         posix_fadvise(fileno(fsfd->fd), offset, len, POSIX_FADV_DONTNEED);
@@ -2046,7 +2226,8 @@ osd_off_t fs_normal_write(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd
 }
 
 //*************************************************************
-//  write - Stores data to an id given the offset and length
+//  write - Stores data to an id given the offset and length.  Returns len
+//     on success and -1 on failure.
 //*************************************************************
 
 osd_off_t fs_write(osd_t *d, osd_fd_t *ofd, osd_off_t offset, osd_off_t len, buffer_t buffer)
@@ -2062,8 +2243,7 @@ osd_off_t fs_write(osd_t *d, osd_fd_t *ofd, osd_off_t offset, osd_off_t len, buf
     log_printf(10, "fs_write(%p, " I64T ", " I64T ", buffer) start!\n", fsfd, offset, len);
 
     err = fsfd->obj->write(fs, fsfd, offset, len, buffer);
-    if (err == 0)
-        err = len;
+    err = (err == 0) ? len : -1;  //** -1 so a failure can't be mistaken for len bytes written
     log_printf(10, "fs_write(%p, " I64T ", " I64T ", buffer)=" I64T " end!\n", fsfd, offset, len,
                err);
 
@@ -2140,7 +2320,11 @@ osd_off_t chksum_merged_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, o
     nbytes = tbx_chksum_size(cs, CHKSUM_DIGEST_BIN);
     herr = _fs_read_block_header(fsfd, &block_bytes_used, disk_value, bs, nbytes);
 
-    if (herr != 0) {            //** Either a disk error or more likely this block is empty
+    if ((herr == -1) && (_fs_file_ends_by(fsfd, obj_offset))) {  //** Never written so it's empty
+        block_bytes_used = 0;
+        herr = 0;
+    }
+    if (herr != 0) {            //** A disk error or a damaged header
         log_printf(0,
                    "chksum_merged_read(%p, " I64T ", " I64T ") ERROR after header read herr=%d\n",
                    fsfd, obj_offset, ocs->blocksize, herr);
@@ -2203,6 +2387,7 @@ osd_off_t chksum_merged_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, o
 // chksum_full_read - Read a FULL block to disk with chksum information
 //  NOTE:  Assumes the block lock has already been acquired
 //         DO NOT USE for header block!  Use chksum_merged_read instead!
+//  A block past the end of the file was never written and reads as zeros.
 //**************************************************************************************
 
 osd_off_t chksum_full_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, buffer_t buf)
@@ -2228,6 +2413,11 @@ osd_off_t chksum_full_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t block, buf
     block_bytes_used = 0;
     nbytes = tbx_chksum_size(cs, CHKSUM_DIGEST_BIN);
     herr = _fs_read_block_header(fsfd, &block_bytes_used, disk_value, ocs->blocksize, nbytes);
+
+    if ((herr == -1) && (_fs_file_ends_by(fsfd, obj_offset))) {  //** Never written so it's empty like in chksum_merged_read
+        block_bytes_used = 0;
+        herr = 0;
+    }
 
     n = 0;
     if (block_bytes_used > 0)
@@ -2305,6 +2495,11 @@ osd_off_t fs_chksum_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd_
     char *buffer = (char *) buf;
     osd_fs_chksum_t *ocs = &(fsfd->obj->fd_chksum);
 
+    if (ocs->bad_sizes) {   //** Can't locate the blocks
+        log_printf(0, "fs_chksum_read: Damaged block sizes in the header id=" LU "\n", fsfd->obj->id);
+        return (OSD_STATE_BAD_HEADER);
+    }
+
     n = 0;
 
     //** Map the byte range to the blocks
@@ -2367,14 +2562,14 @@ osd_off_t fs_chksum_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd_
         }
 
         for (block = start_block; block <= got_last; block++) {
-            if (fs_direct_cache_read(fs->cache, fsfd->obj->id, start_block) == 1) {
+            if (fs_direct_cache_read(fs->cache, fsfd->obj->id, block) == 1) {
                 n = chksum_direct_read(fs, fsfd, block, 0, ocs->blocksize, &(buffer[bpos]));
                 if (n != 0)
-                    fs_cache_remove(fs->cache, fsfd->obj->id, start_block);
+                    fs_cache_remove(fs->cache, fsfd->obj->id, block);
             } else {
                 n = chksum_full_read(fs, fsfd, block, &(buffer[bpos]));
                 if (n == 0)
-                    fs_cache_add(fs->cache, fsfd->obj->id, start_block);
+                    fs_cache_add(fs->cache, fsfd->obj->id, block);
             }
             if (n != 0) {
                 log_printf(0,
@@ -2388,10 +2583,12 @@ osd_off_t fs_chksum_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd_
         //** Check if the last block is full.  If not read it with chksum_merged
         //** handle the last block
         if ((end_got == end_block) && (end_block != first_block)) {
-            if (fs_direct_cache_read(fs->cache, fsfd->obj->id, start_block) == 1) {
+            if (fs_direct_cache_read(fs->cache, fsfd->obj->id, end_block) == 1) {
                 n = chksum_direct_read(fs, fsfd, end_block, 0, end_size, &(buffer[bpos]));
             } else {
                 n = chksum_merged_read(fs, fsfd, end_block, 0, end_size, &(buffer[bpos]));
+                if (n == 0)
+                    fs_cache_add(fs->cache, fsfd->obj->id, end_block);
             }
             if (n != 0) {
                 log_printf(0,
@@ -2408,15 +2605,7 @@ osd_off_t fs_chksum_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd_
     } while (end_got < end_block);
 
     if (err != OSD_STATE_GOOD) {
-        apr_thread_mutex_lock(fsfd->obj->lock);
-        fsfd->obj->header.state = n;
-        fsfd->obj->state = n;
-        fs_write_header(fsfd->fd, &(fsfd->obj->header));
-        apr_thread_mutex_unlock(fsfd->obj->lock);
-
-        apr_thread_mutex_lock(fs->obj_lock);
-        _insert_corrupt_hash(fs, fsfd->obj->id, "chksum");
-        apr_thread_mutex_unlock(fs->obj_lock);
+        fs_set_bad_state(fs, fsfd, err);
     }
 
     return (err);
@@ -2424,7 +2613,8 @@ osd_off_t fs_chksum_read(osd_fs_t *fs, osd_fs_fd_t *fsfd, osd_off_t offset, osd_
 
 
 //*************************************************************
-//  read - Reads data from the id given at offset and length
+//  read - Reads data from the id given at offset and length.  Returns len
+//     on success and -1 on failure.
 //*************************************************************
 
 osd_off_t fs_read(osd_t *d, osd_fd_t *ofd, osd_off_t offset, osd_off_t len, buffer_t buffer)
@@ -2440,8 +2630,7 @@ osd_off_t fs_read(osd_t *d, osd_fd_t *ofd, osd_off_t offset, osd_off_t len, buff
     log_printf(10, "fs_read(%p, " I64T ", " I64T ", buffer) start!\n", fsfd, offset, len);
 
     err = fsfd->obj->read(fs, fsfd, offset, len, buffer);
-    if (err == 0)
-        err = len;
+    err = (err == 0) ? len : -1;  //** -1 so a failure can't be mistaken for len bytes read
 
     log_printf(10, "fs_read(%p, " I64T ", " I64T ", buffer)=" I64T " end!\n", fsfd, offset, len,
                err);
@@ -2513,7 +2702,7 @@ osd_off_t fs_get_chksum(osd_t *d, osd_id_t id, char *disk_buffer, char *calc_buf
 
     fcs = &(fsfd->obj->fd_chksum);
 
-    if (fcs->is_valid == 0) {   //** No chksum available so return
+    if ((fcs->is_valid == 0) || (fcs->bad_sizes)) {   //** No chksum available, or the blocks can't be located, so return
         fs_close(d, (osd_fd_t *) fsfd);
         return (0);
     }
@@ -2551,21 +2740,23 @@ osd_off_t fs_get_chksum(osd_t *d, osd_id_t id, char *disk_buffer, char *calc_buf
         n = tbx_io_fread(disk_value, 1, cs_size, fsfd->fd);
         if (disk_buffer != NULL)
             memcpy(&(disk_buffer[bpos]), disk_value, cs_size);
-        fsfd_unlock(fs, fsfd);
         if (n != cs_size) {
             log_printf(0, "fs_get_chksum: Error reading header chksum! id=" LU "\n", id);
         }
 
-        //** Lastly see if we need to verify the chksum
+        //** Lastly see if we need to verify the chksum.  It's done while the block is still locked
         if ((good_block != NULL) || (calc_buffer != NULL)) {
             state =
                 _fs_calculate_chksum(fs, fsfd, &(fsfd->chksum), start_block, chksum_buffer,
                                      FS_BUF_SIZE, calc_value, 0);
+            if (state != 0)
+                flag_corrupt = 1;
             if (good_block != NULL)
                 good_block[slot] = state;
             if (calc_buffer != NULL)
                 memcpy(&(calc_buffer[bpos]), calc_value, cs_size);
         }
+        fsfd_unlock(fs, fsfd);
 
         bpos = bpos + cs_size;
         slot++;
@@ -2573,6 +2764,11 @@ osd_off_t fs_get_chksum(osd_t *d, osd_id_t id, char *disk_buffer, char *calc_buf
     }
 
     if (end_block == 0) {       //** Exit if only reading the header
+        if (flag_corrupt != 0) {
+            apr_thread_mutex_lock(fs->obj_lock);
+            _insert_corrupt_hash(fs, fsfd->obj->id, "chksum");
+            apr_thread_mutex_unlock(fs->obj_lock);
+        }
         fs_close(d, (osd_fd_t *) fsfd);
         return (bpos);
     }
@@ -2710,24 +2906,22 @@ int _fs_calculate_chksum(osd_fs_t *fs, osd_fs_fd_t *fsfd, tbx_chksum_t *cs, osd_
             memcpy(calc_value, cs_value, cs_size);
 
         n = memcmp(disk_value, cs_value, cs_size);
-        if (n != 0) {
+        if ((n != 0) || (err == 2)) {  //** Bad chksum or the used bytes were too big
             nblocks = block_bytes_used;
             log_printf(10,
-                       "_fs_calculate_chksum mismatch! memcmp = " I64T " id=" LU " offset=" I64T
-                       " block_bytes=" I64T "\n", n, fsfd->obj->id, fpos, nblocks);
+                       "_fs_calculate_chksum mismatch! memcmp = " I64T " err=%d id=" LU " offset=" I64T
+                       " block_bytes=" I64T "\n", n, err, fsfd->obj->id, fpos, nblocks);
 
-            if (correct_errors == 1) {  //** Correct it if they want
-                fpos = fpos + sizeof(uint32_t);
+            if (correct_errors == 1) {  //** Correct it if they want.  The used bytes are rewritten too since they may have been clipped
                 tbx_io_fseeko(fsfd->fd, fpos, SEEK_SET);       //** Move to the start of the block
-                n = tbx_io_fwrite(cs_value, 1, cs_size, fsfd->fd);
-                if (n != cs_size) {
+                n = tbx_io_fwrite(&block_bytes_used, 1, sizeof(uint32_t), fsfd->fd);
+                n += tbx_io_fwrite(cs_value, 1, cs_size, fsfd->fd);
+                if ((n != (osd_off_t)(cs_size + sizeof(uint32_t))) || (fs_flush_check(fsfd->fd) != 0)) {
                     log_printf(0,
                                "_fs_calculate_chksum: Error storing corrected chksum information:  fwrite="
                                I64T "\n", n);
-                    if (err == 0)
-                        return (3);     //** err could be -1 due to a blocksize error so the chksum could be using the wrong size
+                    return (1);   //** Not corrected
                 }
-
             }
 
             if (err == 0)
@@ -2744,7 +2938,10 @@ int _fs_calculate_chksum(osd_fs_t *fs, osd_fs_fd_t *fsfd, tbx_chksum_t *cs, osd_
 
 //*************************************************************
 //  fs_validate_chksum - Reads the entire object verifying the chksum data.
-//     If correct_errors = 1 any errors encountered are corrected.
+//     If correct_errors = 1 any errors encountered are corrected and the object
+//     is marked good if they all were.  Otherwise the object is marked bad if any
+//     are found, like a read finding them would.  An object whose header has
+//     damaged block sizes is refused.
 //     The block error count is returned or 0 if no errors occured.
 //     A negative value represents a disk or other internal error.
 //*************************************************************
@@ -2755,15 +2952,23 @@ int fs_validate_chksum(osd_t *d, osd_id_t id, int correct_errors)
     osd_fs_chksum_t *fcs;
     char buffer[FS_BUF_SIZE];
     osd_off_t block, start_block, end_block, end_got, nbytes, n;
-    int err, errcnt, mode;
+    int err, errcnt, n_unfixed, mode, bad_state;
 
     //** Open the allocation in the appropriate mode
     mode = (correct_errors == 0) ? OSD_READ_MODE : OSD_WRITE_MODE;
     osd_fs_fd_t *fsfd = (osd_fs_fd_t *) fs_open(d, id, mode);
-    if (fsfd == NULL)
-        return (0);
+    if (fsfd == NULL) {
+        log_printf(0, "fs_validate_chksum: Can't open id=" LU "\n", id);
+        return (-1);
+    }
 
     fcs = &(fsfd->obj->fd_chksum);
+
+    if (fcs->bad_sizes) {   //** The blocks can't be located so a correction would write over the data
+        log_printf(0, "fs_validate_chksum: Damaged block sizes in the header id=" LU "\n", id);
+        fs_close(d, (osd_fd_t *) fsfd);
+        return (-1);
+    }
 
     if (fcs->is_valid == 0) {   //** Chksum is disabled so return
         fs_close(d, (osd_fd_t *) fsfd);
@@ -2773,11 +2978,13 @@ int fs_validate_chksum(osd_t *d, osd_id_t id, int correct_errors)
     tbx_io_fseeko(fsfd->fd, 0, SEEK_END);
     nbytes = tbx_io_ftell(fsfd->fd);
     n = fs_offset_p2l(fs, fsfd, nbytes) - fcs->header_blocksize;
-    end_block = n / fcs->blocksize;
+    end_block = (n > 0) ? (n + fcs->blocksize - 1) / fcs->blocksize : 0;  //** A partial last block counts too
 
     //** Now cycle through all the blocks
     start_block = 0;
     errcnt = 0;
+    n_unfixed = 0;
+    bad_state = OSD_STATE_GOOD;
     do {
         fsfd_lock(fs, fsfd, mode, start_block, end_block, &end_got);
 
@@ -2789,6 +2996,8 @@ int fs_validate_chksum(osd_t *d, osd_id_t id, int correct_errors)
                 log_printf(0, "fs_validate_chksum: chksum error id=" LU " block=" I64T " err=%d\n",
                            id, block, err);
                 errcnt++;
+                if (err == 1) n_unfixed++;   //** Couldn't read the block or store the correction
+                if (bad_state == OSD_STATE_GOOD) bad_state = (block == 0) ? OSD_STATE_BAD_HEADER : OSD_STATE_BAD_BLOCK;
             }
         }
 
@@ -2798,13 +3007,19 @@ int fs_validate_chksum(osd_t *d, osd_id_t id, int correct_errors)
     } while (end_block > end_got);
 
 
-    //** If we corrected things store a clean state
-    if (correct_errors > 0) {
+    //** If we corrected everything store a clean state
+    if ((correct_errors > 0) && (n_unfixed == 0)) {
         apr_thread_mutex_lock(fsfd->obj->lock);
         fsfd->obj->header.state = OSD_STATE_GOOD;
-        fsfd->obj->state = n;
+        fsfd->obj->state = OSD_STATE_GOOD;
         fs_write_header(fsfd->fd, &(fsfd->obj->header));
         apr_thread_mutex_unlock(fsfd->obj->lock);
+        apr_thread_mutex_lock(fs->obj_lock);
+        _fs_state_changed(fs, id);   //** The cached copy holds the old header
+        apr_thread_mutex_unlock(fs->obj_lock);
+        fs_forget_corrupt(fs, id);
+    } else if (bad_state != OSD_STATE_GOOD) {
+        fs_set_bad_state(fs, fsfd, bad_state);
     }
 
     fs_close(d, (osd_fd_t *) fsfd);
@@ -2893,13 +3108,15 @@ void fs_destroy_iterator(osd_iter_t *oi)
 }
 
 //*************************************************************
-//  iterator_next - Returns the next key for the iterator
+//  iterator_next - Returns the next key for the iterator.  Files whose
+//     names aren't entirely an object id are skipped.
 //*************************************************************
 
 int fs_iterator_next(osd_iter_t *oi, osd_id_t *id)
 {
     osd_fs_iter_t *iter;
     struct dirent *result;
+    char *end;
     int finished, n;
 
     if (oi == NULL) return (1);
@@ -2922,12 +3139,19 @@ int fs_iterator_next(osd_iter_t *oi, osd_id_t *id)
             }
             closedir(iter->cdir);
             if (fs_opendir(iter) != 0) return (1);     //*** Error opening the directory
+        } else if ((result->d_name[0] >= '0') && (result->d_name[0] <= '9')) {
+            errno = 0;
+            *id = strtoull(result->d_name, &end, 10);
+            if ((*end == '\0') && (errno == 0)) {
+                finished = 1;       //** Found a valid file
+            } else {
+                log_printf(15, "fs_iterator_next: Not an object so skipping: %s\n", result->d_name);
+            }
         } else if ((strcmp(result->d_name, ".") != 0) && (strcmp(result->d_name, "..") != 0)) {
-            finished = 1;       //** Found a valid file
+            log_printf(15, "fs_iterator_next: Not an object so skipping: %s\n", result->d_name);
         }
     } while (finished == 0);
 
-    sscanf(result->d_name, LU, id);
     return (0);
 }
 

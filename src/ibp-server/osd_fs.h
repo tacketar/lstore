@@ -35,13 +35,14 @@
 #include <openssl/rand.h>
 #include <errno.h>
 #include "osd_abstract.h"
-#include "random.h"
+#include <tbx/random.h>
 #include "statfs.h"
 #include <tbx/chksum.h>
 #include <tbx/lru.h>
 #include "pigeon_coop.h"
 
 #define FS_MAX_LOOPBACK 100
+#define FS_MAX_CHKSUM_BLOCKSIZE 2147483648LL   //** Largest header or chksum block size the depot accepts
 
 #define CHKSUM_MAGIC  ".CHKSUM1."
 #define FS_LOOPBACK_DEVICE "loopback"
@@ -85,6 +86,7 @@ typedef struct {
     osd_off_t bs_with_chksum;
     osd_off_t hbs_with_chksum;
     int is_valid;
+    int bad_sizes;   //** The header's block sizes are damaged so the blocks can't be located
 } osd_fs_chksum_t;
 
 typedef struct osd_fs_s osd_fs_t;
@@ -141,6 +143,7 @@ struct osd_fs_s {
     tbx_pc_t *obj_list;
     tbx_pc_t *fd_list;
     tbx_lru_t *obj_encoding_lru;
+    uint64_t state_gen;   //** Bumped under obj_lock whenever an object's stored state changes
     apr_hash_t *obj_hash;
     apr_hash_t *corrupt_hash;
     fs_cache_table_t *cache;
@@ -161,10 +164,9 @@ typedef struct {
 } osd_fs_iter_t;
 
 typedef struct {
-    osd_fs_t *fs;
-    apr_hash_index_t *iter;
-    apr_pool_t *pool;
-    int first_time;
+    osd_id_t *ids;              //** Copy of the corrupt IDs taken when the iterator was made
+    int n;                      //** Number of IDs
+    int slot;                   //** Next one to return
 } osd_fs_corrupt_iter_t;
 
 IBPS_API osd_t *osd_mount_fs(const char *device, int n_cache, int n_partitions, apr_time_t expire_time);
