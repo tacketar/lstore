@@ -67,6 +67,8 @@ int main(int argc, char **argv)
     tbx_dnsc_startup_sized(10);
 
     ns = cmd_send(host, port, cmd, &bstate, timeout);
+    if (ns == NULL)
+        return (-1);
 
     //** Get the number of corrupt allocations
     n = atoi(tbx_stk_string_token(NULL, " ", &bstate, &err));
