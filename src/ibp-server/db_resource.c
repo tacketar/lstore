@@ -19,7 +19,7 @@
 
 #include "db_resource.h"
 #include "allocation.h"
-#include "random.h"
+#include <tbx/random.h>
 #include <tbx/fmttypes.h>
 #include <tbx/log.h>
 #include "debug.h"
@@ -38,6 +38,10 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <ftw.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include <signal.h>
 
 //**Hack until packaged version of RocksDB catches up with git
@@ -48,6 +52,8 @@ void rocksdb_cancel_all_background_work(rocksdb_t* db, unsigned char wait);
 #define DB_INDEX_ID     0
 #define DB_INDEX_EXPIRE 1
 #define DB_INDEX_SOFT   2
+
+#define DB_KEEP_LOG_FILES 10   //** RocksDB info logs (LOG.old.*) kept per DB
 
 apr_thread_mutex_t *dbr_mutex = NULL;   //** Only used if testing a common lock
 
@@ -139,10 +145,11 @@ char *update_expiresoft_db(rocksdb_t *db, rocksdb_writeoptions_t *opts, osd_id_t
 }
 
 //*************************************************************************
-// open_db - Opens the RocksDB database using the given path
+// _open_db - Opens the RocksDB database using the given path.  On an error
+//    it exits if fatal is set, otherwise it returns NULL.
 //*************************************************************************
 
-rocksdb_t *open_db(char *db_path, rocksdb_comparator_t *cmp, int wipe_clean)
+rocksdb_t *_open_db(char *db_path, rocksdb_comparator_t *cmp, int wipe_clean, int fatal)
 {
     rocksdb_t *db;
     rocksdb_options_t *opts, *opts2;
@@ -161,7 +168,10 @@ rocksdb_t *open_db(char *db_path, rocksdb_comparator_t *cmp, int wipe_clean)
             rocksdb_destroy_db(opts2, db_path, &errstr);
             if (errstr != NULL) {  //** Got an error so just kick out
                 fprintf(stderr, "ERROR: Failed removing %s for fresh DB. DB error:%s\n", db_path, errstr);
-                exit(1);
+                if (fatal) exit(1);
+                free(errstr);
+                rocksdb_options_destroy(opts2);
+                return(NULL);
             }
         }
         rocksdb_options_destroy(opts2);
@@ -171,16 +181,56 @@ rocksdb_t *open_db(char *db_path, rocksdb_comparator_t *cmp, int wipe_clean)
     opts = rocksdb_options_create();
     rocksdb_options_set_comparator(opts, cmp);
     rocksdb_options_set_create_if_missing(opts, 1);
+    rocksdb_options_set_keep_log_file_num(opts, DB_KEEP_LOG_FILES);
 
     db = rocksdb_open(opts, db_path, &errstr);
     if (errstr != NULL) {  //** An Error occured
         fprintf(stderr, "ERROR: Failed Opening/Creating %s. DB error:%s\n", db_path, errstr);
-        exit(1);
+        if (fatal) exit(1);
+        free(errstr);
+        rocksdb_options_destroy(opts);
+        return(NULL);
     }
 
     rocksdb_options_destroy(opts);
 
     return(db);
+}
+
+//*************************************************************************
+// _open_db_read_only - Opens an existing RocksDB database read-only.  The
+//    info log goes to /dev/null so nothing is written in the DB's directory.
+//    Returns NULL on an error.
+//*************************************************************************
+
+rocksdb_t *_open_db_read_only(char *db_path, rocksdb_comparator_t *cmp)
+{
+    rocksdb_t *db;
+    rocksdb_options_t *opts;
+    char *errstr = NULL;
+
+    opts = rocksdb_options_create();
+    rocksdb_options_set_comparator(opts, cmp);
+    rocksdb_options_set_db_log_dir(opts, "/dev/null");
+    db = rocksdb_open_for_read_only(opts, db_path, 0, &errstr);
+    rocksdb_options_destroy(opts);
+    if (errstr != NULL) {
+        fprintf(stderr, "ERROR: Failed opening %s read-only. DB error:%s\n", db_path, errstr);
+        log_printf(0, "ERROR: Failed opening %s read-only. DB error:%s\n", db_path, errstr);
+        free(errstr);
+        return(NULL);
+    }
+
+    return(db);
+}
+
+//*************************************************************************
+// open_db - Opens the RocksDB database using the given path.  Exits on an error.
+//*************************************************************************
+
+rocksdb_t *open_db(char *db_path, rocksdb_comparator_t *cmp, int wipe_clean)
+{
+    return(_open_db(db_path, cmp, wipe_clean, 1));
 }
 
 //****************************************************************************
@@ -229,51 +279,116 @@ int print_db_resource(char *buffer, int *used, int nbytes, DB_resource_t *dbr)
 {
     int i;
     tbx_append_printf(buffer, used, nbytes, "[%s]\n", dbr->kgroup);
-    i = tbx_append_printf(buffer, used, nbytes, "loc = %s\n", dbr->loc);
+    tbx_append_printf(buffer, used, nbytes, "loc = %s\n", dbr->loc);
+    i = tbx_append_printf(buffer, used, nbytes, "n_partitions = %d\n", dbr->n_partitions);
 
     return (i);
 }
 
 
 //***************************************************************************
-// snap_filter - Makes sure the direntry is a valid snap path
+// snap_filter - Makes sure the direntry is a snap made by snap_db with a
+//    timestamp: snap-YYYY-MM-DD_HH:MM:SS
 //***************************************************************************
 
 int snap_filter(const struct dirent *dentry)
 {
-    int n;
-    unsigned int year, month, day, hour, min, sec;
+    const char *tmpl = "snap-DDDD-DD-DD_DD:DD:DD";   //** D is a digit, everything else must match exactly
+    const char *name = dentry->d_name;
+    int i;
 
-    //** check the file type
-    if ((dentry->d_type &  DT_DIR) != DT_DIR) return(0);
+    //** check the file type.  Some filesystems don't report it so the callers check those with _snap_is_dir()
+    if ((dentry->d_type != DT_DIR) && (dentry->d_type != DT_UNKNOWN)) return(0);
 
-    //** Make sure the length is correct
-    if (strlen(dentry->d_name) != 24) return(0);
-
-    //** Now check the format: snap_YYYY-MM-DD_HH:MM:SS
-    n = sscanf(dentry->d_name + 5, "%4u%*[-]%2u%*[-]%2u%*[_]%2u%*[:]%2u%*[:]%2u", &year, &month, &day, &hour, &min, &sec);
-    if (n != 6) return(0);
+    //** Now check the format: snap-YYYY-MM-DD_HH:MM:SS
+    for (i=0; tmpl[i] != '\0'; i++) {
+        if (tmpl[i] == 'D') {
+            if ((name[i] < '0') || (name[i] > '9')) return(0);
+        } else if (name[i] != tmpl[i]) {
+            return(0);
+        }
+    }
+    if (name[i] != '\0') return(0);   //** Nothing after it
 
     return(1);
 }
 
 //***************************************************************************
-// snap_merge_pick - Picks the snap to use for the merge
+// _snap_is_dir - Returns 1 if the snap name in the DB location is a real
+//    directory, not a file or a link
 //***************************************************************************
 
-char *snap_merge_pick(DB_resource_t *dbr)
+static int _snap_is_dir(DB_resource_t *dbr, const char *name)
+{
+    char path[4096];
+    struct stat sbuf;
+
+    snprintf(path, sizeof(path), "%s/%s", dbr->loc, name);
+    if (lstat(path, &sbuf) != 0) return(0);
+    return((S_ISDIR(sbuf.st_mode)) ? 1 : 0);
+}
+
+//***************************************************************************
+// snap_valid - Returns 1 if the named snap in the DB location is a directory
+//    holding the ID and history DBs the merge reads.  The name can be anything
+//    so this also checks snaps given on the command line.
+//***************************************************************************
+
+int snap_valid(DB_resource_t *dbr, const char *name)
+{
+    char path[4096];
+    struct stat sbuf;
+    const char *dbs[2] = { "id", "history" };
+    int i;
+
+    if ((name == NULL) || (name[0] == '\0')) return(0);
+
+    snprintf(path, sizeof(path), "%s/%s", dbr->loc, name);
+    if ((stat(path, &sbuf) != 0) || (!S_ISDIR(sbuf.st_mode))) return(0);
+
+    for (i=0; i<2; i++) {   //** RocksDB's CURRENT file names the DB's manifest so an empty or missing one isn't a DB
+        snprintf(path, sizeof(path), "%s/%s/%s/CURRENT", dbr->loc, name, dbs[i]);
+        if ((stat(path, &sbuf) != 0) || (!S_ISREG(sbuf.st_mode)) || (sbuf.st_size == 0)) return(0);
+    }
+
+    return(1);
+}
+
+//***************************************************************************
+// snap_merge_pick - Picks the snap to use for the merge: the newest valid
+//    one other than startup_snap, the snap just made at startup.  Without
+//    startup_snap it's the 2nd newest.
+//***************************************************************************
+
+char *snap_merge_pick(DB_resource_t *dbr, const char *startup_snap)
 {
     struct dirent **list;
-    int n, i;
+    int n, i, nfound;
     char *merge_prefix = NULL;
 
     //** Generate the list
     n = scandir(dbr->loc, &list, snap_filter, alphasort);
+    if (n < 0) {
+        log_printf(0, "snap_merge_pick: Can't scan %s for snapshots\n", dbr->loc);
+        return(NULL);
+    }
 
-    //** Make the selection.  We pick the 2nd newest.
-    //** The newest is the snap we just made at startup
-    //** so we need something slightly older
-    if (n > 1) merge_prefix = tbx_stk_strdup(list[n-2]->d_name);
+    //** Make the selection.  The startup snap matches the current DB so we
+    //** need the one before it, skipping it by name since it may have failed
+    nfound = 0;
+    for (i=n-1; i>=0; i--) {
+        if (_snap_is_dir(dbr, list[i]->d_name) == 0) continue;
+        if ((startup_snap) && (strcmp(list[i]->d_name, startup_snap) == 0)) continue;
+        if (snap_valid(dbr, list[i]->d_name) == 0) {
+            log_printf(0, "snap_merge_pick: Skipping %s/%s.  It isn't a valid snap\n", dbr->loc, list[i]->d_name);
+            continue;
+        }
+        nfound++;
+        if (nfound == ((startup_snap) ? 1 : 2)) {
+            merge_prefix = tbx_stk_strdup(list[i]->d_name);
+            break;
+        }
+    }
 
     //** Clean up
     for (i=0; i<n; i++) {
@@ -285,10 +400,102 @@ char *snap_merge_pick(DB_resource_t *dbr)
 }
 
 //***************************************************************************
+// _snap_rm_entry - nftw callback that removes a snap's entries
+//***************************************************************************
+
+static int _snap_rm_entry(const char *path, const struct stat *sb, int type, struct FTW *ftwbuf)
+{
+    return(remove(path));
+}
+
+//***************************************************************************
+// snap_prune - Removes the oldest snaps, those named snap-YYYY-MM-DD_HH:MM:SS,
+//    leaving the newest keep.  Returns the number removed.
+//***************************************************************************
+
+int snap_prune(DB_resource_t *dbr, int keep)
+{
+    struct dirent **list;
+    char path[4096];
+    int n, i, nremoved, ndirs, nold;
+
+    n = scandir(dbr->loc, &list, snap_filter, alphasort);   //** The names sort oldest first
+    if (n < 0) {
+        log_printf(0, "snap_prune: Can't scan %s for snapshots\n", dbr->loc);
+        return(0);
+    }
+
+    ndirs = 0;   //** Only real directories count
+    for (i=0; i<n; i++) {
+        if (_snap_is_dir(dbr, list[i]->d_name)) {
+            ndirs++;
+        } else {
+            list[i]->d_name[0] = '\0';
+        }
+    }
+
+    nremoved = 0;
+    nold = 0;
+    for (i=0; i<n; i++) {
+        if ((list[i]->d_name[0] != '\0') && (nold++ < ndirs - keep)) {   //** Only the oldest ones even if a removal fails
+            snprintf(path, sizeof(path), "%s/%s", dbr->loc, list[i]->d_name);
+            if (nftw(path, _snap_rm_entry, 16, FTW_DEPTH|FTW_PHYS) == 0) {
+                nremoved++;
+                log_printf(1, "snap_prune: Removed %s\n", path);
+            } else {
+                log_printf(0, "snap_prune: Failed removing %s\n", path);
+            }
+        }
+        free(list[i]);
+    }
+    free(list);
+
+    log_printf(1, "snap_prune: loc=%s found=%d keep=%d removed=%d\n", dbr->loc, ndirs, keep, nremoved);
+    return(nremoved);
+}
+
+//***************************************************************************
+// _snap_copy_identity - Copies the DB's IDENTITY file into its checkpoint if
+//    the checkpoint doesn't have one.  A failed copy is logged and removed.
+//***************************************************************************
+
+static void _snap_copy_identity(char *src_dir, char *db_name, char *db_dir)
+{
+    char src[4096], dst[4096], buf[1024];
+    int fin, fout;
+    ssize_t n;
+
+    snprintf(src, sizeof(src), "%s/%s/IDENTITY", src_dir, db_name);
+    snprintf(dst, sizeof(dst), "%s/IDENTITY", db_dir);
+
+    fin = open(src, O_RDONLY|O_CLOEXEC);
+    if (fin == -1) return;   //** The DB doesn't have one either
+    fout = open(dst, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH);
+    if (fout == -1) {   //** Already there or can't be made
+        close(fin);
+        return;
+    }
+
+    while ((n = read(fin, buf, sizeof(buf))) > 0) {
+        if (write(fout, buf, n) != n) {
+            n = -1;
+            break;
+        }
+    }
+    if (close(fout) != 0) n = -1;
+    close(fin);
+
+    if (n != 0) {   //** Don't leave a partial one.  RocksDB makes a new one if the snap is opened
+        log_printf(0, "_snap_copy_identity: Failed copying %s to %s errno=%d\n", src, dst, errno);
+        unlink(dst);
+    }
+}
+
+//***************************************************************************
 // snap_a_db - Snaps the given DB
 //***************************************************************************
 
-int snap_a_db(rocksdb_t *db, char *db_name, char *cp_dir, FILE *fd)
+int snap_a_db(rocksdb_t *db, char *db_name, char *src_dir, char *cp_dir, FILE *fd)
 {
     rocksdb_checkpoint_t *cp;
     char db_dir[4096];
@@ -312,17 +519,21 @@ int snap_a_db(rocksdb_t *db, char *db_name, char *cp_dir, FILE *fd)
         return(2);
     }
 
+    //** The checkpoint leaves out the IDENTITY file and opening a DB without one, even read-only, writes one
+    _snap_copy_identity(src_dir, db_name, db_dir);
+
     return(0);
 }
 
 //***************************************************************************
-// snap_db - Snaps all the DBs for the RID
+// snap_db - Snaps all the DBs for the RID.  A snap that fails part way is
+//    removed if this call made its directory.
 //***************************************************************************
 
 int snap_db(DB_resource_t *dbr, char *prefix, FILE *fd)
 {
     char cp_dir[4096];
-    int err;
+    int err, created;
 
     DIR *dir = NULL;
 
@@ -336,7 +547,7 @@ int snap_db(DB_resource_t *dbr, char *prefix, FILE *fd)
     }
     cp_dir[sizeof(cp_dir)-1] = '\0';
 
-    mkdir(cp_dir, S_IRWXU);
+    created = (mkdir(cp_dir, S_IRWXU) == 0) ? 1 : 0;
     dir = opendir(cp_dir);       //Make sure I can open it
     if (!dir) {
         fprintf(fd, "   ERROR(snap): Failed creating checkpoint directory. Checkpoint loc: %s\n", cp_dir);
@@ -346,10 +557,18 @@ int snap_db(DB_resource_t *dbr, char *prefix, FILE *fd)
     closedir(dir);
 
     //** Do the snaps
-    err = snap_a_db(dbr->pdb, "id", cp_dir, fd);
-    err += snap_a_db(dbr->expire, "expire", cp_dir, fd);
-    err += snap_a_db(dbr->soft, "soft", cp_dir, fd);
-    err += snap_a_db(dbr->history, "history", cp_dir, fd);
+    err = snap_a_db(dbr->pdb, "id", dbr->loc, cp_dir, fd);
+    err += snap_a_db(dbr->expire, "expire", dbr->loc, cp_dir, fd);
+    err += snap_a_db(dbr->soft, "soft", dbr->loc, cp_dir, fd);
+    err += snap_a_db(dbr->history, "history", dbr->loc, cp_dir, fd);
+
+    if ((err != 0) && (created == 1)) {   //** Don't leave a partial snap that a later merge could pick
+        if (nftw(cp_dir, _snap_rm_entry, 16, FTW_DEPTH|FTW_PHYS) == 0) {
+            fprintf(fd, "   Removed the partial snap %s\n", cp_dir);
+        } else {
+            fprintf(fd, "   ERROR(snap): Failed removing the partial snap %s\n", cp_dir);
+        }
+    }
 
     dbr_unlock(dbr);
 
@@ -400,7 +619,7 @@ int mkfs_db(DB_resource_t *dbres, char *loc, const char *kgroup, FILE *fd, int n
         db_expire_compare_op, db_expire_compare_name);
     snprintf(fname, sizeof(fname), "%s/soft", loc);
     dbres->soft = open_db(fname, dbres->soft_compare, 1);
-    if (dbres->expire == NULL) {
+    if (dbres->soft == NULL) {
         printf("mkfs_db: Error creating soft DB: %s\n", fname);
         abort();
     }
@@ -437,7 +656,9 @@ int mkfs_db(DB_resource_t *dbres, char *loc, const char *kgroup, FILE *fd, int n
 
 //***************************************************************************
 // mount_db_generic - Mounts a DB for use using the keyfile for the location
-//    and optionally wipes the data files
+//    and optionally wipes the data files.  With loc_override (a merge
+//    snapshot) only the ID and history DBs are opened, read-only.  A DB
+//    that can't be opened returns an error.
 //***************************************************************************
 
 int mount_db_generic(tbx_inip_file_t *kf, const char *kgroup,
@@ -445,7 +666,7 @@ int mount_db_generic(tbx_inip_file_t *kf, const char *kgroup,
 {
     char fname[2048];
     char *str;
-    int n;
+    int n, fatal;
 
     //** Get the directory containing everything **
     dbres->kgroup = tbx_stk_strdup(kgroup);
@@ -461,7 +682,24 @@ int mount_db_generic(tbx_inip_file_t *kf, const char *kgroup,
         dbres->loc = str;
     }
 
-    dbres->n_partitions = (n_partitions <= 0) ? n_partitions : tbx_inip_get_integer(kf, kgroup, "n_partitions", 256);
+    //** The DB's key order depends on the partition count so it has to match the resource's
+    n = tbx_inip_get_integer(kf, kgroup, "n_partitions", 256);
+    if (n < 1) {
+        log_printf(0, "mount_db_generic: [%s] n_partitions=%d must be at least 1\n", kgroup, n);
+        fprintf(stderr, "mount_db_generic: [%s] n_partitions=%d must be at least 1\n", kgroup, n);
+        tbx_free(dbres->loc); dbres->loc = NULL;
+        tbx_free(dbres->kgroup); dbres->kgroup = NULL;
+        return (1);
+    }
+    if ((n_partitions > 0) && (n != n_partitions)) {
+        log_printf(0, "mount_db_generic: [%s] n_partitions=%d doesn't match the resource's n_partitions=%d\n", kgroup, n, n_partitions);
+        fprintf(stderr, "mount_db_generic: [%s] n_partitions=%d doesn't match the resource's n_partitions=%d\n", kgroup, n, n_partitions);
+        fprintf(stderr, "mount_db_generic: The [%s] value (256 if missing) is the DB's key order.  Set both to it, or rebuild the DB with the resource's value.\n", kgroup);
+        tbx_free(dbres->loc); dbres->loc = NULL;
+        tbx_free(dbres->kgroup); dbres->kgroup = NULL;
+        return (1);
+    }
+    dbres->n_partitions = (n_partitions > 0) ? n_partitions : n;
 
     log_printf(15, "mound_db_generic: wipe_clean=%d\n", wipe_clean);
 
@@ -471,43 +709,38 @@ int mount_db_generic(tbx_inip_file_t *kf, const char *kgroup,
         abort();
     }
 
-    //*** Create/Open the primary DB containing the ID's ***
+    //** A DB that can't be opened is an error for the caller to handle.  At startup the depot exits
+    //** but a failed attach only fails that RID
+    fatal = 0;
+    dbres->pdb = dbres->expire = dbres->soft = dbres->history = NULL;
     dbres->id_compare = rocksdb_comparator_create(dbres, db_id_compare_destroy,
         db_id_compare_op, db_id_compare_name);
-    snprintf(fname, sizeof(fname), "%s/id", dbres->loc);
-    dbres->pdb = open_db(fname, dbres->id_compare, wipe_clean);
-    if (dbres->pdb == NULL) {
-        printf("mount_db: Error creating ID DB: %s\n", fname);
-        abort();
-    }
-
-    //*** Make the expire and soft DBs.  These are always a full wipe
     dbres->expire_compare = rocksdb_comparator_create(NULL, db_expire_compare_destroy,
         db_expire_compare_op, db_expire_compare_name);
-    snprintf(fname, sizeof(fname), "%s/expire", dbres->loc);
-    dbres->expire = open_db(fname, dbres->expire_compare, 1);
-    if (dbres->expire == NULL) {
-        printf("mount_db: Error creating expire DB: %s\n", fname);
-        abort();
-    }
-
     dbres->soft_compare = rocksdb_comparator_create(NULL, db_expire_compare_destroy,
         db_expire_compare_op, db_expire_compare_name);
-    snprintf(fname, sizeof(fname), "%s/soft", dbres->loc);
-    dbres->soft = open_db(fname, dbres->soft_compare, 1);
-    if (dbres->soft == NULL) {
-        printf("mount_db: Error creating soft DB: %s\n", fname);
-        abort();
-    }
-
-    //** And the history DB
     dbres->history_compare = rocksdb_comparator_create(dbres, db_history_compare_destroy,
         db_history_compare_op, db_history_compare_name);
-    snprintf(fname, sizeof(fname), "%s/history", dbres->loc);
-    dbres->history = open_db(fname, dbres->history_compare, 0);
-    if (dbres->history == NULL) {
-        printf("mount_db: Error opening history DB: %s\n", fname);
-        abort();
+
+    if (loc_override) {   //** A merge snap is only read so open the ID and history DBs read-only and leave the snap as it is
+        snprintf(fname, sizeof(fname), "%s/id", dbres->loc);
+        if ((dbres->pdb = _open_db_read_only(fname, dbres->id_compare)) == NULL) goto failed;
+        snprintf(fname, sizeof(fname), "%s/history", dbres->loc);
+        if ((dbres->history = _open_db_read_only(fname, dbres->history_compare)) == NULL) goto failed;
+    } else {
+        //*** Create/Open the primary DB containing the ID's ***
+        snprintf(fname, sizeof(fname), "%s/id", dbres->loc);
+        if ((dbres->pdb = _open_db(fname, dbres->id_compare, wipe_clean, fatal)) == NULL) goto failed;
+
+        //*** Make the expire and soft DBs.  These are always a full wipe
+        snprintf(fname, sizeof(fname), "%s/expire", dbres->loc);
+        if ((dbres->expire = _open_db(fname, dbres->expire_compare, 1, fatal)) == NULL) goto failed;
+        snprintf(fname, sizeof(fname), "%s/soft", dbres->loc);
+        if ((dbres->soft = _open_db(fname, dbres->soft_compare, 1, fatal)) == NULL) goto failed;
+
+        //** And the history DB
+        snprintf(fname, sizeof(fname), "%s/history", dbres->loc);
+        if ((dbres->history = _open_db(fname, dbres->history_compare, 0, fatal)) == NULL) goto failed;
     }
 
     //** And the generic RW opt
@@ -519,6 +752,20 @@ int mount_db_generic(tbx_inip_file_t *kf, const char *kgroup,
     apr_thread_mutex_create(&(dbres->mutex), APR_THREAD_MUTEX_DEFAULT, dbres->pool);
 
     return (0);
+
+failed:
+    log_printf(0, "mount_db_generic: [%s] Can't open %s.  Skipping it.\n", kgroup, fname);
+    fprintf(stderr, "mount_db_generic: [%s] Can't open %s.  Skipping it.\n", kgroup, fname);
+    if (dbres->pdb) rocksdb_close(dbres->pdb);
+    if (dbres->expire) rocksdb_close(dbres->expire);
+    if (dbres->soft) rocksdb_close(dbres->soft);
+    rocksdb_comparator_destroy(dbres->id_compare);
+    rocksdb_comparator_destroy(dbres->expire_compare);
+    rocksdb_comparator_destroy(dbres->soft_compare);
+    rocksdb_comparator_destroy(dbres->history_compare);
+    tbx_free(dbres->loc); dbres->loc = NULL;
+    tbx_free(dbres->kgroup); dbres->kgroup = NULL;
+    return (2);
 }
 
 //***************************************************************************
@@ -527,10 +774,11 @@ int mount_db_generic(tbx_inip_file_t *kf, const char *kgroup,
 
 int umount_db(DB_resource_t *dbres)
 {
-    rocksdb_cancel_all_background_work(dbres->pdb, 1);     rocksdb_close(dbres->pdb);
-    rocksdb_cancel_all_background_work(dbres->expire, 1);  rocksdb_close(dbres->expire);
-    rocksdb_cancel_all_background_work(dbres->soft, 1);    rocksdb_close(dbres->soft);
-    rocksdb_cancel_all_background_work(dbres->history, 1); rocksdb_close(dbres->history);
+    //** A merge snap mount only has the ID and history DBs
+    if (dbres->pdb) { rocksdb_cancel_all_background_work(dbres->pdb, 1);         rocksdb_close(dbres->pdb); }
+    if (dbres->expire) { rocksdb_cancel_all_background_work(dbres->expire, 1);   rocksdb_close(dbres->expire); }
+    if (dbres->soft) { rocksdb_cancel_all_background_work(dbres->soft, 1);       rocksdb_close(dbres->soft); }
+    if (dbres->history) { rocksdb_cancel_all_background_work(dbres->history, 1); rocksdb_close(dbres->history); }
 
     rocksdb_comparator_destroy(dbres->id_compare);
     rocksdb_comparator_destroy(dbres->expire_compare);
@@ -568,8 +816,13 @@ int _get_alloc_with_id_db(DB_resource_t *dbr, osd_id_t id, Allocation_t *alloc)
     if (errstr) {
         log_printf(10, "Unknown ID: " LU " errstr=%s\n", id, errstr);
         if (ptr) free(ptr);
-        tbx_free(errstr);
+        free(errstr);
         return(1);
+    }
+
+    if (ptr == NULL) {  //** No record
+        log_printf(10, "No record for id=" LU "\n", id);
+        return(2);
     }
 
     //** Make sure the record is the right size
@@ -624,13 +877,21 @@ int rebuild_add_expiration_db(DB_resource_t *dbr, Allocation_t *a)
 }
 
 //***************************************************************************
-// _put_alloc_db - Stores the allocation in the DB
+// _put_alloc_db - Stores the allocation in the DB and updates the expire and
+//    soft indexes to match it, using the stored record (and old_expiration
+//    if given) to find the keys that no longer apply.
 //    Internal routine that performs no locking
 //***************************************************************************
 
 int _put_alloc_db(DB_resource_t *dbr, Allocation_t *a, uint32_t old_expiration)
 {
     char *errstr;
+    Allocation_t old;
+    DB_timekey_t key;
+    int have_old;
+
+    //** The stored record says which index keys exist now
+    have_old = (_get_alloc_with_id_db(dbr, a->id, &old) == 0) ? 1 : 0;
 
     fill_timekey(&(a->expirekey), a->expiration, a->id);
     if (a->reliability == ALLOC_SOFT)
@@ -646,30 +907,42 @@ int _put_alloc_db(DB_resource_t *dbr, Allocation_t *a, uint32_t old_expiration)
         return(1);
     }
 
-    //** And the expiration
-    if (a->expiration != old_expiration) {
-        errstr = update_expiresoft_db(dbr->expire, dbr->wopts, a->id, a->expiration, old_expiration);
-        if (errstr) {
-            log_printf(1, "ERROR: Failed updating expiration: id=" LU " error: %s\n", a->id, errstr);
-            free(errstr);
-            errstr = NULL;
+    //** Drop the index keys that no longer apply
+    if (have_old) {
+        if (old.expiration != a->expiration) {
+            rocksdb_delete(dbr->expire, dbr->wopts, fill_timekey(&key, old.expiration, a->id), sizeof(key), &errstr);
+            if (errstr != NULL) { free(errstr); errstr = NULL; }
         }
+        if ((old.reliability == ALLOC_SOFT) && ((a->reliability != ALLOC_SOFT) || (old.expiration != a->expiration))) {
+            rocksdb_delete(dbr->soft, dbr->wopts, fill_timekey(&key, old.expiration, a->id), sizeof(key), &errstr);
+            if (errstr != NULL) { free(errstr); errstr = NULL; }
+        }
+    }
+    if ((old_expiration > 0) && (old_expiration != a->expiration) && ((have_old == 0) || (old_expiration != old.expiration))) {
+        rocksdb_delete(dbr->expire, dbr->wopts, fill_timekey(&key, old_expiration, a->id), sizeof(key), &errstr);
+        if (errstr != NULL) { free(errstr); errstr = NULL; }
+        rocksdb_delete(dbr->soft, dbr->wopts, (const char *)&key, sizeof(key), &errstr);
+        if (errstr != NULL) { free(errstr); errstr = NULL; }
+    }
 
-        if (a->reliability == ALLOC_SOFT) {
-            errstr = update_expiresoft_db(dbr->soft, dbr->wopts, a->id, a->expiration, old_expiration);
-            if (errstr) {
-                log_printf(1, "ERROR: Failed updating soft expiration: id=" LU " error: %s\n", a->id, errstr);
-                free(errstr);
-            }
+    //** And add the current ones.  Every allocation is in the expire index and only soft ones are in the soft index.
+    errstr = update_expiresoft_db(dbr->expire, dbr->wopts, a->id, a->expiration, 0);
+    if (errstr) {
+        log_printf(1, "ERROR: Failed updating expiration: id=" LU " error: %s\n", a->id, errstr);
+        free(errstr);
+        errstr = NULL;
+    }
 
+    if (a->reliability == ALLOC_SOFT) {
+        errstr = update_expiresoft_db(dbr->soft, dbr->wopts, a->id, a->expiration, 0);
+        if (errstr) {
+            log_printf(1, "ERROR: Failed updating soft expiration: id=" LU " error: %s\n", a->id, errstr);
+            free(errstr);
         }
     }
 
     apr_time_t t = ibp2apr_time(a->expiration);
-    log_printf(10,
-               "id=" LU ", r=%s w=%s m=%s a.size=" LU " a.max_size=" LU
-               " expire=" TT "\n", a->id, a->caps[READ_CAP].v, a->caps[WRITE_CAP].v,
-               a->caps[MANAGE_CAP].v, a->size, a->max_size, t);
+    log_printf(10, "id=" LU " a.size=" LU " a.max_size=" LU " expire=" TT "\n", a->id, a->size, a->max_size, t);
 
     return (0);
 }
@@ -690,7 +963,8 @@ int put_alloc_db(DB_resource_t *dbr, Allocation_t *a, uint32_t old_expiration)
 }
 
 //***************************************************************************
-// _remove_alloc_db - Removes the given key from the DB
+// _remove_alloc_db - Removes the given key from the DB along with its expire
+//    and soft index keys for both its expiration and the stored one.
 //***************************************************************************
 
 int _remove_alloc_db(DB_resource_t *dbr, Allocation_t *alloc)
@@ -698,7 +972,16 @@ int _remove_alloc_db(DB_resource_t *dbr, Allocation_t *alloc)
     int err;
     char *errstr;
     DB_timekey_t tkey;
+    Allocation_t old;
 
+    //** The stored record's expiration says which index keys exist if it differs from the caller's copy
+    if ((_get_alloc_with_id_db(dbr, alloc->id, &old) == 0) && (old.expiration != alloc->expiration)) {
+        errstr = NULL;
+        rocksdb_delete(dbr->expire, dbr->wopts, fill_timekey(&tkey, old.expiration, alloc->id), sizeof(tkey), &errstr);
+        if (errstr != NULL) { free(errstr); errstr = NULL; }
+        rocksdb_delete(dbr->soft, dbr->wopts, (const char *)&tkey, sizeof(tkey), &errstr);
+        if (errstr != NULL) { free(errstr); errstr = NULL; }
+    }
 
     err = 0;
     errstr = NULL;
@@ -712,11 +995,8 @@ int _remove_alloc_db(DB_resource_t *dbr, Allocation_t *alloc)
     errstr = NULL;
     rocksdb_delete(dbr->expire, dbr->wopts, fill_timekey(&tkey, alloc->expiration, alloc->id), sizeof(tkey), &errstr);
     if (errstr != NULL) { free(errstr); errstr = NULL; }
-    if (alloc->reliability == ALLOC_SOFT) {
-        errstr = NULL;
-        rocksdb_delete(dbr->soft, dbr->wopts, (const char *)&tkey, sizeof(tkey), &errstr);
-        if (errstr != NULL) { free(errstr); errstr = NULL; }
-    }
+    rocksdb_delete(dbr->soft, dbr->wopts, (const char *)&tkey, sizeof(tkey), &errstr);  //** The reliability may have changed so always remove it
+    if (errstr != NULL) { free(errstr); errstr = NULL; }
     return (err);
 }
 
@@ -802,6 +1082,24 @@ int db_iterator_end(DB_iterator_t *it)
 }
 
 //***************************************************************************
+// _iter_end - Returns 1 if the iterator simply ran out, or -1 if RocksDB
+//    stopped it with an error.
+//***************************************************************************
+
+static int _iter_end(DB_iterator_t *it)
+{
+    char *errstr = NULL;
+
+    rocksdb_iter_get_error(it->it, &errstr);
+    if (errstr != NULL) {
+        log_printf(0, "db_iterator_next: Iterator error! index=%d error=%s\n", it->db_index, errstr);
+        free(errstr);
+        return(-1);
+    }
+    return(1);
+}
+
+//***************************************************************************
 // db_iterator_next - Returns the next record from the DB in the given direction
 //
 //  NOTE: This actually buffers a response to get around a deadlock with the
@@ -810,37 +1108,52 @@ int db_iterator_end(DB_iterator_t *it)
 //
 //  **** If the direction changes in mid-stride this command will not work***
 //
+//  For the expire and soft indexes a key whose allocation record is missing is
+//  skipped, and for the ID index a record of the wrong size is skipped.
+//  Returns 0 with a record, 1 at the end, or -1 if RocksDB reported an error.
 //***************************************************************************
 
 int db_iterator_next(DB_iterator_t *it, int direction, Allocation_t *a)
 {
     osd_id_t id;
     DB_timekey_t *tkey;
-    size_t nbytes;
+    osd_id_t *tkey_id;
+    size_t nbytes, klen;
     Allocation_t *aptr;
 
     //** Kick out  if reached the end
-    if (rocksdb_iter_valid(it->it) == 0) return(1);
+    if (rocksdb_iter_valid(it->it) == 0) return(_iter_end(it));
 
     nbytes = 0;
 
     switch (it->db_index) {
     case (DB_INDEX_ID):
-        aptr = (Allocation_t *)rocksdb_iter_value(it->it, &nbytes);
-        if (nbytes != sizeof(Allocation_t)) return(1);
-
-        memcpy(a, aptr, sizeof(Allocation_t));
-        rocksdb_iter_next(it->it);
-        return (0);
+        do {   //** Skip any record of the wrong size so it can't end the walk early
+            aptr = (Allocation_t *)rocksdb_iter_value(it->it, &nbytes);
+            if (nbytes == sizeof(Allocation_t)) {
+                memcpy(a, aptr, sizeof(Allocation_t));
+                rocksdb_iter_next(it->it);
+                return (0);
+            }
+            tkey_id = (osd_id_t *)rocksdb_iter_key(it->it, &klen);
+            log_printf(0, "db_iterator_next: Skipping a record of the wrong size. id=" LU " got=" ST " should be " ST "\n",
+                       (klen == sizeof(osd_id_t)) ? *tkey_id : 0, nbytes, sizeof(Allocation_t));
+            rocksdb_iter_next(it->it);
+        } while (rocksdb_iter_valid(it->it) != 0);
+        return(_iter_end(it));
         break;
     case DB_INDEX_EXPIRE:
     case DB_INDEX_SOFT:
-        tkey = (DB_timekey_t *)rocksdb_iter_key(it->it, &nbytes);
-        if (nbytes == 0) return(1);
+        do {   //** Skip any index key without a record so it can't end the walk early
+            tkey = (DB_timekey_t *)rocksdb_iter_key(it->it, &nbytes);
+            if (nbytes == 0) return(1);
 
-        id = tkey->id;  //** Preserve the ID because the next call changes the contents
-        rocksdb_iter_next(it->it);
-        return(_get_alloc_with_id_db(it->dbr, id, a));  //** The iterator already holds the lock.
+            id = tkey->id;  //** Preserve the ID because the next call changes the contents
+            rocksdb_iter_next(it->it);
+            if (_get_alloc_with_id_db(it->dbr, id, a) == 0) return(0);  //** The iterator already holds the lock.
+            log_printf(1, "db_iterator_next: Index entry without an allocation record.  Skipping it. index=%d id=" LU "\n", it->db_index, id);
+        } while (rocksdb_iter_valid(it->it) != 0);
+        return(_iter_end(it));
         break;
     default:
         log_printf(0, "Invalid key_index!  key_index=%d\n", it->db_index);
