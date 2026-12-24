@@ -19,14 +19,12 @@ include(CheckIncludeFile)
 if(NOT USE_SUPERBUILD)
     find_package(ToolBox REQUIRED)
     find_package(GOP REQUIRED)
-    find_package(IBP REQUIRED)
     find_package(RocksDB REQUIRED)
-    include_directories(${TOOLBOX_INCLUDE_DIR} ${GOP_INCLUDE_DIR} ${IBP_INCLUDE_DIR} ${ROCKSDB_INCLUDE_DIR})
-    list(APPEND LIBS ${TOOLBOX_LIBRARY} ${GOP_LIBRARY} ${IBP_LIBRARY} ${ROCKSDB_LIBRARY} ${ROCKSDB_EXTRA_LIBRARY})
+    include_directories(${TOOLBOX_INCLUDE_DIR} ${GOP_INCLUDE_DIR} ${ROCKSDB_INCLUDE_DIR})
+    list(APPEND LIBS ${TOOLBOX_LIBRARY} ${GOP_LIBRARY} ${ROCKSDB_LIBRARY} ${ROCKSDB_EXTRA_LIBRARY})
 endif()
 set(LSTORE_LIBS toolbox
                 gop
-                ibp
                 ${APR_LIBRARY}
                 ${APRUTIL_LIBRARY}
                 ${ROCKSDB_LIBRARY}
@@ -74,7 +72,6 @@ set(LSTORE_PROJECT_OBJS
     resource.c
     resource_list.c
     rid.c
-    rnd_rid.c
     server.c
     server_lib.c
     subnet.c
