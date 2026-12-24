@@ -62,9 +62,45 @@
 #**             sent, checksum get's buffer, depot modify's hostport, modify count with bad arguments, merge's
 #**             connection settings, a 3 GiB op's workload, appends never coalesced with writes, bad hosts flagged in
 #**             hostports, parse_cap() with 1 slash after ibp:, no port, RID and round robin suffixes with the counter
-#**             wrapping, rr_size from the config and no keys in the log); if $HT_IBP_DEPOT is set ("host port rid" of a
+#**             wrapping, rr_size from the config and no keys in the log); depot_unit (depot code with no depot: offset
+#**             and length overflows and alias offsets refused, activity log locks balanced when writes fail, only the
+#**             RID part of a key in copy records, print_alog's readers on a RID list with a gap and codes past its
+#**             tables, RID picks never read-only, pending attaches refused twice or during a detach, references held
+#**             by lookups and iterators, [access_control] lists: exact prefix masks, a bare address is /32, bad
+#**             entries stop the depot, send_stats on a 4-entry history (also with a 0.0.0.0 1st interface named as
+#**             the host): empty, wrapped and filtered replies stay in
+#**             the table and list the newest first); depot_iface (a throwaway depot on 2 of this host's addresses accepts
+#**             internal commands through both and exits cleanly, alloc_locks = 7 works and shows in get_config,
+#**             eject_timeout is spelled right in get_config, 70 aborted encryption handshakes don't use up its threads; no
+#**             interfaces or alloc_locks < 1 stops it); depot_alog (activity log
+#**             transfers: sent files removed only when the fake log server acks them); depot_alog_restart (a depot
+#**             killed with 3 threads and restarted with 200 sizes its activity log for 200); depot_eject (a RID that
+#**             fails its health check is unmounted and given to the eject script, the depot still exits 0 on
+#**             SIGQUIT, and a depot that can't bind its port exits 1); lio_depot_health against
+#**             fake depots (hung and missing RIDs and a hung
+#**             depot are reported, in a bounded time); if $HT_IBP_DEPOT is set ("host port rid" of a
 #**             scratch depot), ibp_perf (plain, -proxy, -network_chksum), ibp_copyperf, and ibp_tool's version,
-#**             allocate, probe and remove with ibp_rid_bulk_warm on the allocation, all exiting cleanly
+#**             allocate, probe and remove with ibp_rid_bulk_warm on the allocation, all exiting cleanly, depot_req
+#**             (alias reads stay in the alias, bad alias ranges, huge reads, a -5 duration, set_mode 8, set_mode on an
+#**             unmounted RID, force_rebuild -1 and a bad undelete duration refused, a huge timeout answered, the
+#**             version's References count and the hidden password in get_config), depot_stats (the stats status
+#**             command lists finished transfers, a future start time gives none, a 0 start time is refused, the
+#**             depot keeps answering), depot_hist (get_alloc shows an IBP_INCR record's ref counts and an alias
+#**             manage probe's alias offset and size), depot_acl (set_mode, get_corrupt
+#**             and get_config refused from another of this host's addresses, set_mode and get_corrupt accepted from
+#**             the depot's own), depot_copy (with 2 fake remote depots: same depot copies stay inside aliases,
+#**             an alias past the data probes empty, no alias of an alias, append pulls can't start outside an
+#**             alias, a remote's -63 after a push is passed on, a pull that pauses 4 s keeps its data in order,
+#**             merge/rename/alias allocate refused with manage off, get_chksum/validate refused with reads off and
+#**             validate+correct and copies into the RID with writes off, a missing ID doesn't hold its lock slot,
+#**             1 block get_chksum sends the MD5, a remote that splits its reply lines still gives -63 for a push
+#**             and in order data for a pull, get_version puts split reply lines back together, and with $HT_IBP_DEPOT_DIR a failed copy from a corrupted source
+#**             closes its files and a corrupted block isn't corrected with writes off) and lio_depot_health on the
+#**             depot
+#**             with no problems; if
+#**             $HT_IBP_DEPOT_DIR is also set (the RID's data directory on this host), osd_chksum (disk checksummed
+#**             allocations with a corrupted block are caught by a read right after the 1st block was verified, which
+#**             raises the RID's corrupt count and fails, after which the allocation is refused, and by validate, also in a partial last block)
 #**   toolbox   from the LStore build (BUILD_TESTS=ON): range_stack_test (the range lists lio_inspect keeps its bad
 #**             ranges in, merged and overlap only, bad input and an empty list), que_test (the que's order, bulk calls,
 #**             finished ques, TBX_QUE_BLOCK waits, how closedir stops its readdir thread, timed waits), pigeon_test
@@ -348,6 +384,18 @@ ibp() {
         echo "ibp_unit: $(timeout 60 "$p" "$HT_OUT" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
         grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
     fi
+    o=$HT_OUT/depot_unit.out
+    if p=$(ht_prog depot_unit); then
+        x=$HT_OUT/depot_unit.d; rm -rf "${x:?}"; mkdir -p "$x"
+        echo "depot_unit: $(timeout 60 "$p" "$x" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+        rm -rf "${x:?}"
+    fi
+    depot_health_fake
+    depot_iface
+    depot_alog
+    depot_alog_restart
+    depot_eject
 
     #** The IBP tools against a scratch depot.  They make and remove their own allocations
     [ -n "$HT_IBP_DEPOT" ] || { echo "IBP tools: SKIP (set HT_IBP_DEPOT=\"host port rid\" to a scratch depot to run them)"; return; }
@@ -378,6 +426,807 @@ ibp() {
     t ibp_tool_remove "$bin/ibp_tool" -c IBP_MANAGE IBP_DECR "$mcap" IBP_READCAP 30
     "$bin/ibp_tool" -c IBP_MANAGE IBP_PROBE "$mcap" 30 > "$HT_OUT/ibp_ibp_tool_probe2.out" 2>&1
     grep -aq "IBP_E_CAP_NOT_FOUND" "$HT_OUT/ibp_ibp_tool_probe2.out" && echo "ibp_tool remove: the allocation is gone" || echo "  WRONG: the allocation is still there after the remove: $(head -1 "$HT_OUT/ibp_ibp_tool_probe2.out")"
+
+    #** The depot's refusals of bad requests.  It makes and removes its own allocation
+    o=$HT_OUT/depot_req.out
+    if p=$(ht_prog depot_req); then
+        echo "depot_req: $(timeout 120 "$p" $h $port $rid > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+
+    depot_stats $h $port $rid
+    depot_hist $h $port $rid
+    depot_acl $h $port $rid
+    depot_copy $h $port $rid
+
+    #** lio_depot_health's I/O test on the depot, with small sizes so it takes a few seconds
+    o=$HT_OUT/depot_health.out
+    timeout 120 "$HT_LIO_BIN/lio_depot_health" --depot $h $port --quick --rounds 2 --size 64Ki --min-rid-size 1 --timeout 30 --time 60 --show-rids > "$o" 2>&1; rc=$?
+    nsan=$(grep -ac 'ERROR: AddressSanitizer' "$o")
+    x=$(grep -aoE "Finished all 2 rounds: [0-9]+" "$o" | awk '{print $NF}')
+    echo "lio_depot_health: rc=$rc sanitizer=$nsan $(grep -aE '^Problems:' "$o")"
+    grep -aqE "^Depots: 1 +Up: 1 " "$o" || echo "  WRONG: the depot isn't reported up: $(grep -aE '^Depots:' "$o")"
+    [ "${x:-0}" -ge 1 ] || echo "  WRONG: no RID finished its rounds: $(grep -aE '^RIDs tested:' "$o")"
+    grep -aE "^[^ ]+ +$rid +[0-9]" "$o" > /dev/null || echo "  WRONG: RID $rid has no times"
+
+    #** Disk checksums.  It corrupts its own allocations' files in the RID's data directory, so the depot has to be local
+    [ -n "$HT_IBP_DEPOT_DIR" ] || { echo "osd_chksum: SKIP (set HT_IBP_DEPOT_DIR to the RID's data directory on this host to run it)"; return; }
+    o=$HT_OUT/osd_chksum.out
+    if p=$(ht_prog osd_chksum); then
+        echo "osd_chksum: $(timeout 120 "$p" $h $port $rid "$HT_IBP_DEPOT_DIR" > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    fi
+}
+#** Internal commands are local only.  set_mode, get_corrupt and get_config are sent from another of this host's
+#** addresses, which the depot doesn't count as its own, and have to be refused, while the version still answers and
+#** the depot's own address is accepted.  A refused command gets just the one -43: the ACL is checked before the
+#** arguments are parsed, so a set_mode with a bad mode and an attach naming a 600 byte snap get no parse error and
+#** allocate nothing.  It assumes the depot's config doesn't name internal_rid_set_mode or internal_get_corrupt in
+#** [access_control].  The attach is for RID 0, which the attach parser always refuses, so even a depot that let
+#** other hosts attach couldn't act on it.  Detach isn't sent
+depot_acl() {
+    local h=$1 port=$2 rid=$3 o=$HT_OUT/depot_acl.out
+    python3 - "$h" "$port" "$rid" > "$o" 2>&1 <<'PYEOF'
+import socket, subprocess, sys
+h, port, rid = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+depot = socket.getaddrinfo(h, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+addrs = [l.split()[3].split("/")[0] for l in subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True).stdout.splitlines()]
+other = [a for a in addrs if (a != depot) and not a.startswith("127.")]
+if not other:
+    print("SKIP: no address on this host other than the depot's %s to send from" % depot); sys.exit(0)
+def cmd(src, c):
+    try:
+        s = socket.socket(); s.settimeout(10); s.bind((src, 0)); s.connect((depot, port)); s.sendall(c.encode())
+        r = s.recv(4096).decode(errors="replace"); s.close()
+        return r.split("\n")[0].split()[0] if r.strip() else "(closed)"
+    except Exception as e:
+        return "ERR(%s)" % e
+def replies(src, c):
+    #** Every status line until the depot closes the connection or goes quiet, without its -66 backoff notices
+    try:
+        s = socket.socket(); s.settimeout(1.5); s.bind((src, 0)); s.connect((depot, port)); s.sendall(c.encode())
+        buf = ""
+        try:
+            while True:
+                d = s.recv(4096)
+                if not d: break
+                buf += d.decode(errors="replace")
+        except socket.timeout:
+            pass
+        s.close()
+        return " ".join(l.split()[0] for l in buf.split("\n") if l.strip() and not l.startswith("-66")) or "(closed)"
+    except Exception as e:
+        return "ERR(%s)" % e
+nwrong = 0
+def want(what, got, ok):
+    global nwrong
+    print("%s %s: %s" % ("ok   " if got == ok else "WRONG", what, got if got == ok else "%s, wanted %s" % (got, ok)))
+    if got != ok: nwrong += 1
+src = other[0]
+print("depot %s, other address %s" % (depot, src))
+want("version from %s answers" % src, cmd(src, "1 4 5 10\n"), "1")
+want("set_mode from %s refused" % src, cmd(src, "1 90 %s 7 10\n" % rid), "-43")
+want("get_corrupt from %s refused" % src, cmd(src, "1 93 %s 10\n" % rid), "-43")
+want("get_config from %s refused" % src, cmd(src, "1 94 10\n"), "-43")
+want("set_mode with a bad mode from %s gets only -43" % src, replies(src, "1 90 %s 8 10\n" % rid), "-43")
+want("attach naming a 600 byte snap from %s gets only -43" % src, replies(src, "1 91 0 0 %s 10 0\n" % ("S" * 600)), "-43")
+want("set_mode from the depot's address accepted", cmd(depot, "1 90 %s 7 10\n" % rid), "1")
+want("get_corrupt from the depot's address accepted", cmd(depot, "1 93 %s 10\n" % rid), "1")
+print("RESULT: %s (%d wrong of 8)" % ("PASS" if nwrong == 0 else "FAIL", nwrong))
+PYEOF
+    echo "depot_acl: rc=$? $(grep -aE '^(RESULT|SKIP)' "$o")"
+    grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+}
+#** The stats status command (1 4 RID 4 start_time timeout), sent after depot_req so the depot has finished transfers.
+#** Since time 1 the reply has to be the depot's time, at least one transfer line (src dst start end nbytes id 1,
+#** start <= end <= now) and a blank line.  Asking for transfers newer than a time in the future gives just the time
+#** and the blank line, a start time of 0 is refused with -21, and the depot still answers a version request after
+#** Manage history records read back with get_alloc (internal_get_alloc, so the depot has to take local commands
+#** from here): an allocation with its read count raised by IBP_INCR has to show "read refs=2 write refs=0" (a new
+#** allocation has no write references), and a
+#** probe through the manage cap of an alias at 512-767 has to record the alias offset and size (512, 256)
+depot_hist() {
+    local h=$1 port=$2 rid=$3 o=$HT_OUT/depot_hist.out t=$HT_BUILD/src/ibp/ibp_tool g=$HT_BUILD/src/ibp-server/get_alloc mc mid aid r nw=0
+    : > "$o"
+    want() { echo "$([ "$2" = 1 ] && echo "ok   " || echo WRONG) $1: $3" >> "$o"; [ "$2" = 1 ] || nw=$((nw+1)); }
+    "$t" -c IBP_ALLOCATE $h $port $rid IBP_SOFT IBP_BYTEARRAY 600 4096 30 > "$o.alloc" 2>&1
+    mc=$(awk '/^Manage cap:/ {print $3}' "$o.alloc"); rm -f "$o.alloc"
+    if [ -z "$mc" ]; then
+        echo "depot_hist: RESULT: FAIL (the allocation failed)"; return
+    fi
+    mid=$(echo "$mc" | awk -F/ '{print $(NF-1)}')
+    "$t" -c IBP_MANAGE IBP_INCR "$mc" IBP_READCAP 30 > /dev/null 2>&1
+    r=$("$g" $h $port $rid $mid 2>&1 | grep -a "IBP_INCR" | head -1)
+    want "an IBP_INCR record shows the ref counts" $(echo "$r" | grep -q "\* read refs=2 write refs=0 \* 4096 \* - \* -" && echo 1 || echo 0) "$(echo "${r:-no IBP_INCR line}" | sed 's/.*IBP_MANAGE/IBP_MANAGE/' | tr -s ' ' | cut -c1-90)"
+    aid=$(python3 - "$h" "$port" "$mc" <<'PYEOF'
+import socket, sys
+h, port, cap = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def cmd(c):
+    s = socket.create_connection((h, port), timeout=10); s.sendall(c.encode()); r = s.recv(4096).decode(errors="replace"); s.close(); return r
+path = cap.split("://", 1)[1].split("/", 1)[1]
+r = cmd("1 14 %s %s 512 256 0 30\n" % (path.split("/")[0], path.split("/")[1]))     #** IBP_ALIAS_ALLOCATE at 512-767
+caps = [w for w in r.split() if w.endswith("/MANAGE")]
+if caps:
+    ap = caps[0].split("://", 1)[1].split("/", 1)[1]
+    cmd("1 15 %s %s 40 30\n" % (ap.split("/")[0], ap.split("/")[1]))              #** IBP_ALIAS_MANAGE IBP_PROBE
+    print(ap.split("/")[1])
+PYEOF
+)
+    if [ -n "$aid" ]; then
+        r=$("$g" $h $port $rid $aid 2>&1 | grep -a "IBP_ALIAS_MANAGE" | head -1)
+        want "an alias manage probe records the alias offset and size" $(echo "$r" | grep -q "IBP_PROBE *\* 512 \* 256 \*" && echo 1 || echo 0) "$(echo "${r:-no IBP_ALIAS_MANAGE line}" | sed 's/.*IBP_ALIAS_MANAGE/IBP_ALIAS_MANAGE/' | tr -s ' ' | cut -c1-90)"
+    else
+        want "an alias manage probe records the alias offset and size" 0 "the alias wasn't made"
+    fi
+    "$t" -c IBP_MANAGE IBP_DECR "$mc" IBP_READCAP 30 > /dev/null 2>&1
+    "$t" -c IBP_MANAGE IBP_DECR "$mc" IBP_READCAP 30 > /dev/null 2>&1
+    echo "depot_hist: RESULT: $([ $nw = 0 ] && echo PASS || echo FAIL) ($nw wrong of 2)"
+    grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+}
+depot_stats() {
+    local h=$1 port=$2 rid=$3 o=$HT_OUT/depot_stats.out
+    python3 - "$h" "$port" "$rid" > "$o" 2>&1 <<'PYEOF'
+import socket, sys, time
+h, port, rid = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def ask(c):
+    #** The whole reply: up to its ending blank line, or until the depot closes or goes quiet for 10 s
+    s = socket.create_connection((h, port), timeout=10); s.sendall(c.encode())
+    buf = b""
+    try:
+        while not buf.endswith(b"\n\n"):
+            d = s.recv(65536)
+            if not d: break
+            buf += d
+    except socket.timeout:
+        pass
+    s.close()
+    return buf.decode(errors="replace")
+def parse(r):
+    #** Returns (time, transfer lines, problem)
+    if not r.endswith("\n\n"): return (None, [], "no blank line at the end: %r" % r[-60:])
+    lines = r[:-2].split("\n")
+    try:
+        t = int(lines[0])
+    except ValueError:
+        return (None, [], "1st line isn't a time: %r" % lines[0][:60])
+    if abs(t - time.time()) > 300: return (t, [], "time %d is off by %d s" % (t, t - time.time()))
+    rows = []
+    for l in lines[1:]:
+        f = l.split()
+        if (len(f) != 7) or (f[6] != "1") or not all(x.lstrip("-").isdigit() for x in f[2:6]):
+            return (t, rows, "bad transfer line: %r" % l[:80])
+        if not (int(f[2]) <= int(f[3]) <= t + 5): return (t, rows, "bad times in %r" % l[:80])
+        rows.append(f)
+    return (t, rows, None)
+nwrong = 0
+def want(what, ok, got):
+    global nwrong
+    print("%s %s: %s" % ("ok   " if ok else "WRONG", what, got))
+    if not ok: nwrong += 1
+t, rows, bad = parse(ask("1 4 %s 4 1 30\n" % rid))
+want("stats since time 1 lists the finished transfers", (bad is None) and (len(rows) > 0), bad or "%d transfer lines" % len(rows))
+t, rows, bad = parse(ask("1 4 %s 4 %d 30\n" % (rid, int(time.time()) + 100000)))
+want("stats newer than a future time is just the time", (bad is None) and (len(rows) == 0), bad or "%d transfer lines" % len(rows))
+r = ask("1 4 %s 4 0 30\n" % rid).split("\n")[0].strip()
+want("stats with a start time of 0 is refused with -21", r == "-21", r or "(closed)")
+r = ask("1 4 5 10\n").split("\n")[0].split()
+want("the depot still answers a version request", (len(r) > 0) and (r[0] == "1"), " ".join(r[:2]) or "(closed)")
+print("RESULT: %s (%d wrong of 4)" % ("PASS" if nwrong == 0 else "FAIL", nwrong))
+PYEOF
+    echo "depot_stats: rc=$? $(grep -aE '^RESULT' "$o")"
+    grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+}
+#** Copies, aliases, RID modes and allocation locks, with 3 fake remote depots (one pauses 4 s mid-transfer, one sends
+#** each reply line in 2 pieces 0.3 s apart).  With $HT_IBP_DEPOT_DIR set the depot is on this host: its PID is found
+#** from its port for the open file checks.  get_version is also run against the splitting fake: the depot admin
+#** tools have to put the reply lines back together, print the version line and exit 0
+depot_copy() {
+    local h=$1 port=$2 rid=$3 o=$HT_OUT/depot_copy.out f0=$HT_OUT/fake_remote0.out f4=$HT_OUT/fake_remote4.out
+    local fs=$HT_OUT/fake_remote_split.out gv=$HT_OUT/get_version_split.out
+    local p fp0 fp4 fps p0 p4 ps i rc dpid="" extra=""
+    p=$(ht_prog depot_copy) || return
+    python3 "$HT_HOME/fake_remote.py" 0 > "$f0" 2>&1 < /dev/null & fp0=$!
+    python3 "$HT_HOME/fake_remote.py" 4 > "$f4" 2>&1 < /dev/null & fp4=$!
+    python3 "$HT_HOME/fake_remote.py" 0 0.3 > "$fs" 2>&1 < /dev/null & fps=$!
+    for i in $(seq 1 50); do grep -q PORT "$f0" && grep -q PORT "$f4" && grep -q PORT "$fs" && break; sleep 0.1; done
+    p0=$(awk '/^PORT/{print $2}' "$f0"); p4=$(awk '/^PORT/{print $2}' "$f4"); ps=$(awk '/^PORT/{print $2}' "$fs")
+    if [ -n "$HT_IBP_DEPOT_DIR" ]; then
+        dpid=$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+        [ -n "$dpid" ] && extra="$HT_IBP_DEPOT_DIR $dpid"
+    fi
+    if [ -z "$p0" ] || [ -z "$p4" ] || [ -z "$ps" ]; then
+        echo "depot_copy: WRONG: the fake remote depots didn't start"
+    else
+        echo "depot_copy: $(timeout 180 "$p" $h $port $rid $p0 $p4 $ps $extra > "$o" 2>&1; echo "rc=$? $(grep -aE 'RESULT|Sanitizer: ' "$o" | head -2 | tr '\n' ' ')")"
+        grep -aE "WRONG|SKIP" "$o" | head -${LINES_MAX:-3} | cut -c1-160
+        timeout 30 "$HT_BUILD/src/ibp-server/get_version" localhost $ps 5 > "$gv" 2>&1 < /dev/null; rc=$?
+        if [ $rc = 0 ] && grep -qx "fake_remote version" "$gv" && ! grep -qa "Sanitizer: " "$gv"; then
+            echo "get_version with split reply lines: rc=0 RESULT: PASS"
+        else
+            echo "get_version with split reply lines: rc=$rc RESULT: FAIL WRONG: $(tr '\n' '|' < "$gv" | cut -c1-120)"
+        fi
+    fi
+    kill $fp0 $fp4 $fps 2> /dev/null; wait $fp0 $fp4 $fps 2> /dev/null
+}
+#** A throwaway depot of its own (a 10 MB RID in $HT_OUT, a free port, a random password that's never printed) on 2
+#** interfaces: this host's address and another of its addresses.  Every interface is the depot's own, so get_config
+#** and set_mode sent from each address through its interface have to be accepted, and the depot has to exit 0 with
+#** no sanitizer report on SIGQUIT.  Its [access_control] sets ibp_load and ibp_write, which several commands share:
+#** get_config has to list each of them once.  The same RID on 0.0.0.0 has to accept get_config from each of this
+#** host's 2 addresses and 127.0.0.1 and exit 0 with no sanitizer report.  5 configs have to stop at startup with
+#** their messages: an interfaces list with no entries (";;"), an interface hostname that can't be resolved
+#** (nosuchhost.invalid), an [access_control] key that isn't a command name (ibp_read), a 2nd [access_control] group,
+#** and a key given twice (ibp_allocate).  Skipped when the host has only 1 address
+depot_iface() {
+    local x=$HT_OUT/depot_iface.d o=$HT_OUT/depot_iface.out a b port pw i up dp rc w="" srv=$HT_BUILD/src/ibp-server
+    a=$(getent ahostsv4 "$(hostname)" | awk 'NR==1 {print $1}')
+    b=$(ip -4 -o addr show | awk '{split($4, s, "/"); print s[1]}' | grep -v "^127\." | grep -vx "$a" | head -1)
+    [ -n "$a" ] && [ -n "$b" ] || { echo "depot_iface: SKIP (no 2nd address on this host)"; return; }
+    rm -rf "${x:?}"; mkdir -p "$x/dev" "$x/db"
+    "$srv/mkfs_resource" 9990 dir "$x/dev" "$x/db" 1 10 > "$x/mkfs.out" 2>&1 || { echo "depot_iface: WRONG: mkfs_resource failed: $(tail -1 "$x/mkfs.out")"; return; }
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])')
+    pw=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    mkconf() {   #** mkconf file interfaces [extra access_control lines] [extra server lines].  The RID is in $rd (default $x)
+        ( umask 077; cat > "$1" <<CONFEOF
+[server]
+soft_fail = 1
+threads = 64
+port = $port
+interfaces = $2
+password = $pw
+log_file = $x/ibp.log
+activity_file = $x/act.log
+rid_log = $x/rid.log
+monitor_fname = $x/mon
+monitor_enable = 0
+db_env_loc = local
+rid_eject_script = /bin/true
+rid_eject_tmp_path = $x
+${4:-}
+
+[access_control]
+default = open
+ibp_load = $a/32
+ibp_write = open
+${3:-}
+
+[resource 9990]
+rid = 9990
+max_duration = 2592000
+resource_type = dir
+device = ${rd:-$x}/dev
+n_partitions = 1
+mode = read,write,manage
+max_size = 10
+soft_size = 10
+hard_size = 10
+minfree_size = 10240
+preallocate = 0
+
+[db 9990]
+loc = ${rd:-$x}/db
+n_partitions = 1
+CONFEOF
+        ) }
+    mkconf "$x/ibp.conf" "$a:$port;$b:$port" "" "alloc_locks = 7"
+    (cd "$x" && exec "$srv/ibp_server" "$x/ibp.conf" > "$x/depot.out" 2>&1 < /dev/null) & dp=$!
+    up=no
+    for i in $(seq 1 240); do
+        ss -ltnH "sport = :$port" | grep -q "$a:$port" && ss -ltnH "sport = :$port" | grep -q "$b:$port" && { up=yes; break; }
+        kill -0 $dp 2> /dev/null || break; sleep 0.25
+    done
+    if [ $up = yes ]; then
+        python3 - "$a" "$b" "$port" > "$o" 2>&1 <<'PYEOF'
+import socket, sys
+a, b, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def full(src, c):
+    s = socket.socket(); s.settimeout(3); s.bind((src, 0)); s.connect((src, port)); s.sendall(c.encode()); buf = b""
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d: break
+            buf += d
+            if b"\nEND" in buf: break
+    except socket.timeout:
+        pass
+    s.close()
+    return buf.decode(errors="replace")
+def cmd(src, dst, c):
+    try:
+        s = socket.socket(); s.settimeout(10); s.bind((src, 0)); s.connect((dst, port)); s.sendall(c.encode())
+        r = s.recv(4096).decode(errors="replace"); s.close()
+        return r.split()[0] if r.strip() else "(closed)"
+    except Exception as e:
+        return "ERR(%s)" % e
+nwrong = 0
+for what, src, c in (("get_config", a, "1 94 10\n"), ("get_config", b, "1 94 10\n"), ("set_mode", a, "1 90 9990 7 10\n"), ("set_mode", b, "1 90 9990 7 10\n")):
+    got = cmd(src, src, c)
+    ok = (got == "1")
+    if not ok: nwrong += 1
+    print("%s %s from %s through %s:%d accepted: %s" % ("ok   " if ok else "WRONG", what, src, src, port, got if ok else got + ", wanted 1"))
+cfg = full(a, "1 94 10\n").split("\n")
+for key, val in (("ibp_load", a + "/32"), ("ibp_write", "open"), ("alloc_locks", "7"), ("eject_timeout", "35")):
+    n = sum(1 for l in cfg if l.replace(" ", "") == key + "=" + val)
+    if n != 1: nwrong += 1
+    print("%s get_config lists %s = %s once: %d time(s)" % ("ok   " if n == 1 else "WRONG", key, val, n))
+print("RESULT: %s (%d wrong of 8)" % ("PASS" if nwrong == 0 else "FAIL", nwrong))
+PYEOF
+        #** With alloc_locks = 7 an allocation has to be made, found by a probe and gone after its remove
+        local t=$HT_BUILD/src/ibp/ibp_tool mc np ng
+        "$t" -c IBP_ALLOCATE "$a" "$port" 9990 IBP_SOFT IBP_BYTEARRAY 600 4096 30 > "$x/alloc.out" 2>&1
+        mc=$(awk '/^Manage cap:/ {print $3}' "$x/alloc.out")
+        if [ -n "$mc" ]; then
+            "$t" -c IBP_MANAGE IBP_PROBE "$mc" 30 > "$x/probe.out" 2>&1; np=$(grep -ac "^Read ref count" "$x/probe.out")
+            "$t" -c IBP_MANAGE IBP_DECR "$mc" IBP_READCAP 30 > /dev/null 2>&1
+            "$t" -c IBP_MANAGE IBP_PROBE "$mc" 30 > "$x/probe.out" 2>&1; ng=$(grep -ac "IBP_E_CAP_NOT_FOUND" "$x/probe.out")
+        fi
+        if [ -n "$mc" ] && [ "$np" = 1 ] && [ "$ng" = 1 ]; then
+            echo "ok    allocate, probe and remove with alloc_locks = 7" >> "$o"
+        else
+            echo "WRONG allocate, probe and remove with alloc_locks = 7: cap ${mc:+made} probe found ${np:-0} gone ${ng:-0}" >> "$o"
+            w="$w allocate/probe/remove failed with alloc_locks = 7;"
+        fi
+        rm -f "$x/alloc.out" "$x/probe.out"
+
+        #** 70 clients that start the encryption handshake, take the depot's key and hang up, more than its 64
+        #** threads: each has to give its thread back, so a version request still has to be answered after
+        i=$(python3 - "$a" "$port" <<'PYEOF'
+import socket, sys, os
+a, port = sys.argv[1], int(sys.argv[2])
+nkey = 0
+for i in range(70):
+    try:
+        s = socket.socket(); s.settimeout(10); s.connect((a, port)); s.sendall(b"ENCYRPT:" + os.urandom(32))
+        if len(s.recv(64)) > 0: nkey += 1
+        s.close()
+    except Exception:
+        pass
+try:
+    s = socket.socket(); s.settimeout(10); s.connect((a, port)); s.sendall(b"1 4 5 10\n")
+    r = s.recv(256).decode(errors="replace"); s.close(); r = r.split()[0] if r.strip() else "(closed)"
+except Exception as e:
+    r = "ERR(%s)" % e
+print("%s %d" % (r, nkey))
+PYEOF
+)
+        if [ "${i%% *}" = 1 ]; then
+            echo "ok    a version request is answered after 70 aborted encryption handshakes (${i#* } got a key)" >> "$o"
+        else
+            echo "WRONG a version request after 70 aborted encryption handshakes got ${i%% *} (${i#* } got a key)" >> "$o"
+            w="$w after 70 aborted encryption handshakes a version request got ${i%% *};"
+        fi
+    else
+        echo "WRONG: the depot didn't listen on $a:$port and $b:$port" > "$o"
+    fi
+    kill -QUIT $dp 2> /dev/null; for i in $(seq 1 240); do kill -0 $dp 2> /dev/null || break; sleep 0.25; done
+    kill -0 $dp 2> /dev/null && { kill -KILL $dp; w="$w the depot didn't exit on SIGQUIT;"; }
+    wait $dp; rc=$?
+    [ $rc = 0 ] || w="$w exit $rc on SIGQUIT;"
+    grep -aq "ERROR: AddressSanitizer\|ERROR: LeakSanitizer" "$x/depot.out" && w="$w sanitizer: $(grep -a 'SUMMARY' "$x/depot.out" | head -1 | cut -c1-100);"
+
+    #** Configs that have to stop it at startup, all started at once: no interfaces, an interface hostname that
+    #** can't be resolved, an [access_control] key that isn't a command name, a 2nd [access_control] group and a key
+    #** given twice, and alloc_locks of 0 and -3.  Each has to exit with an error before the 60 s timeout, with its message in its output.  Each
+    #** has its own copy of the RID since the RIDs are mounted before the commands' ACLs are checked, and they use
+    #** another port so the 0.0.0.0 depot below can run at the same time
+    local bad="nointerfaces nohost badkey twogroups dupkey zerolocks neglocks" pids="" bpid m rd p2
+    p2=$(python3 -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])')
+    for i in $bad; do mkdir -p "$x/$i"; cp -a "$x/dev" "$x/db" "$x/$i/"; done
+    rd=$x/nointerfaces; mkconf "$x/nointerfaces.conf" ";;"
+    rd=$x/nohost; mkconf "$x/nohost.conf" "nosuchhost.invalid:$p2"
+    rd=$x/badkey; mkconf "$x/badkey.conf" "$a:$p2" "ibp_read = local"
+    rd=$x/twogroups; mkconf "$x/twogroups.conf" "$a:$p2" "ibp_allocate = local"; printf '\n[access_control]\ndefault = open\n' >> "$x/twogroups.conf"
+    rd=$x/dupkey; mkconf "$x/dupkey.conf" "$a:$p2" $'ibp_allocate = local\nibp_allocate = open'
+    rd=$x/zerolocks; mkconf "$x/zerolocks.conf" "$a:$p2" "" "alloc_locks = 0"
+    rd=$x/neglocks; mkconf "$x/neglocks.conf" "$a:$p2" "" "alloc_locks = -3"
+    rd=""
+    for i in $bad; do
+        ( (timeout 60 "$srv/ibp_server" "$x/$i.conf" > "$x/depot_$i.out" 2>&1 < /dev/null; echo $? > "$x/depot_$i.rc") 2> /dev/null ) & pids="$pids $!"
+    done
+
+    #** On 0.0.0.0 it listens on every address, so each of this host's addresses and 127.0.0.1 are its own:
+    #** get_config sent from each through itself has to be accepted, caps it makes have to name this host, and it
+    #** has to exit 0 with no sanitizer report
+    mkconf "$x/any.conf" "0.0.0.0:$port"
+    (cd "$x" && exec "$srv/ibp_server" "$x/any.conf" > "$x/depot_any.out" 2>&1 < /dev/null) & dp=$!
+    up=no
+    for i in $(seq 1 240); do
+        ss -ltnH "sport = :$port" | grep -q "0.0.0.0:$port" && { up=yes; break; }
+        kill -0 $dp 2> /dev/null || break; sleep 0.25
+    done
+    if [ $up = yes ]; then
+        for m in "$a" "$b" 127.0.0.1; do
+            i=$(python3 - "$m" "$port" <<'PYEOF'
+import socket, sys
+try:
+    s = socket.socket(); s.settimeout(10); s.bind((sys.argv[1], 0)); s.connect((sys.argv[1], int(sys.argv[2]))); s.sendall(b"1 94 10\n")
+    r = s.recv(64).decode(errors="replace"); s.close(); print(r.split()[0] if r.strip() else "(closed)")
+except Exception as e:
+    print("ERR(%s)" % e)
+PYEOF
+)
+            echo "$([ "$i" = 1 ] && echo "ok   " || echo WRONG) get_config from $m through 0.0.0.0:$port accepted: $i" >> "$o"
+            [ "$i" = 1 ] || w="$w the 0.0.0.0 depot refused get_config from $m ($i);"
+        done
+
+        #** Caps from it have to name this host, not 0.0.0.0, through either address
+        for m in "$a" 127.0.0.1; do
+            "$HT_BUILD/src/ibp/ibp_tool" -c IBP_ALLOCATE "$m" "$port" 9990 IBP_SOFT IBP_BYTEARRAY 600 4096 30 > "$x/alloc.out" 2>&1
+            i=$(awk '/^Manage cap:/ {print $3}' "$x/alloc.out")
+            [ -n "$i" ] && "$HT_BUILD/src/ibp/ibp_tool" -c IBP_MANAGE IBP_DECR "$i" IBP_READCAP 30 > /dev/null 2>&1
+            i=$(echo "$i" | sed -E 's|^ibp://([^/]*)/.*|\1|')
+            echo "$([ "$i" = "$(hostname):$port" ] && echo "ok   " || echo WRONG) caps from the 0.0.0.0 depot through $m name $(hostname):$port: ${i:-no cap}" >> "$o"
+            [ "$i" = "$(hostname):$port" ] || w="$w caps from the 0.0.0.0 depot through $m name ${i:-no cap}, not $(hostname):$port;"
+        done
+        rm -f "$x/alloc.out"
+    else
+        w="$w the 0.0.0.0 depot didn't listen;"
+    fi
+    kill -QUIT $dp 2> /dev/null; for i in $(seq 1 240); do kill -0 $dp 2> /dev/null || break; sleep 0.25; done
+    kill -0 $dp 2> /dev/null && { kill -KILL $dp; w="$w the 0.0.0.0 depot didn't exit on SIGQUIT;"; }
+    wait $dp; i=$?
+    [ $i = 0 ] || w="$w the 0.0.0.0 depot exited $i on SIGQUIT;"
+    grep -aq "ERROR: AddressSanitizer\|ERROR: LeakSanitizer" "$x/depot_any.out" && w="$w the 0.0.0.0 depot had a sanitizer report;"
+    rm -f "$x/any.conf"
+
+    for bpid in $pids; do wait $bpid; done
+    for i in $bad; do
+        case $i in
+            nointerfaces) m="No interfaces";;
+            nohost) m="Can't resolve the interface hostname nosuchhost.invalid";;
+            badkey) m="key ibp_read isn't a command name";;
+            twogroups) m="The config has 2 \[access_control\] groups";;
+            dupkey) m="key ibp_allocate is given 2 times";;
+            zerolocks) m="alloc_locks=0.  It must be at least 1.";;
+            neglocks) m="alloc_locks=-3.  It must be at least 1.";;
+        esac
+        bpid=$(cat "$x/depot_$i.rc" 2> /dev/null)
+        if [ "$bpid" = 0 ] || [ "$bpid" = 124 ] || [ -z "$bpid" ] || ! grep -aq "$m" "$x/depot_$i.out"; then
+            w="$w the $i config didn't stop the depot at startup with \"$m\" (exit ${bpid:-none});"
+        fi
+        rm -f "$x/$i.conf"
+    done
+    echo "depot_iface: depot exit=$rc $(grep -aE '^(RESULT|WRONG)' "$o" | head -1)"
+    grep -a WRONG "$o" | head -${LINES_MAX:-3} | cut -c1-160
+    [ -n "$w" ] && echo "  WRONG:$w"
+    rm -f "$x/ibp.conf" "$x/ibp0.conf"
+}
+#** Activity log reopened after a crash: a throwaway depot (own 10 MB RID, free port, random password that's never
+#** printed, own activity log) runs with threads = 3 and is killed with SIGKILL, so its log is left marked bad with
+#** room for 6 threads.  Restarted with threads = 200 it has to size the log for its own 400 threads: 40 connections
+#** held open at once all have to be answered, it has to exit 0 on SIGQUIT with no sanitizer report, and print_alog
+#** has to read open records with max_id 6 and then 400 with no errors
+depot_alog_restart() {
+    local x=$HT_OUT/depot_alog_restart.d srv=$HT_BUILD/src/ibp-server a port pw t dp i r w="" nw=0
+    a=$(getent ahostsv4 "$(hostname)" | awk 'NR==1 {print $1}')
+    [ -n "$a" ] || { echo "depot_alog_restart: SKIP (can't find this host's address)"; return; }
+    rm -rf "${x:?}"; mkdir -p "$x/dev" "$x/db"
+    "$srv/mkfs_resource" 9992 dir "$x/dev" "$x/db" 1 10 > "$x/mkfs.out" 2>&1 || { echo "depot_alog_restart: WRONG: mkfs_resource failed: $(tail -1 "$x/mkfs.out")"; return; }
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])')
+    pw=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    for t in 3 200; do
+        ( umask 077; cat > "$x/ibp$t.conf" <<CONFEOF
+[server]
+soft_fail = 1
+threads = $t
+port = $port
+interfaces = $a:$port
+password = $pw
+log_file = $x/ibp.log
+activity_file = $x/act.log
+rid_log = $x/rid.log
+monitor_enable = 0
+db_env_loc = local
+rid_eject_script = /bin/true
+rid_eject_tmp_path = $x
+
+[access_control]
+default = open
+
+[resource 9992]
+rid = 9992
+max_duration = 2592000
+resource_type = dir
+device = $x/dev
+n_partitions = 1
+mode = read,write,manage
+max_size = 10
+soft_size = 10
+hard_size = 10
+minfree_size = 10240
+preallocate = 0
+
+[db 9992]
+loc = $x/db
+n_partitions = 1
+CONFEOF
+        )
+    done
+    want() { echo "$([ "$2" = 1 ] && echo "ok   " || echo WRONG) $1: $3" >> "$x/result.out"; [ "$2" = 1 ] || nw=$((nw+1)); }
+    up() { for i in $(seq 1 240); do ss -ltnH "sport = :$port" | grep -q ":$port" && return 0; kill -0 $1 2> /dev/null || return 1; sleep 0.25; done; return 1; }
+    : > "$x/result.out"
+
+    #** 1st run with 3 threads, killed so the log is left marked bad
+    (cd "$x" && exec "$srv/ibp_server" "$x/ibp3.conf" > "$x/depot3.out" 2>&1 < /dev/null) & dp=$!
+    up $dp
+    r=$(python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10); s.sendall(b"1 4 5 10\n"); print(s.recv(64).split()[0].decode()); s.close()' "$a" "$port" 2>&1 | tail -1)
+    want "the threads = 3 depot answers a version request" $([ "$r" = 1 ] && echo 1 || echo 0) "$r"
+    kill -KILL $dp 2> /dev/null; wait $dp 2> /dev/null
+    for i in $(seq 1 40); do ss -ltnH "sport = :$port" | grep -q ":$port" || break; sleep 0.25; done
+
+    #** Restarted with 200 threads, 40 connections held open at once
+    (cd "$x" && exec "$srv/ibp_server" "$x/ibp200.conf" > "$x/depot200.out" 2>&1 < /dev/null) & dp=$!
+    up $dp
+    r=$(python3 - "$a" "$port" 2>&1 <<'PYEOF'
+import socket, sys
+socks, ok = [], 0
+for i in range(40):
+    try:
+        s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10); s.sendall(b"1 4 5 10\n")
+        if s.recv(64).split()[0] == b"1": ok += 1
+        socks.append(s)                      #** Kept open so each holds its own thread slot
+    except Exception:
+        pass
+for s in socks: s.close()
+print(ok)
+PYEOF
+)
+    r=$(echo "$r" | tail -1)
+    want "after the restart with 200 threads 40 open connections are answered" $([ "$r" = 40 ] && echo 1 || echo 0) "$r of 40"
+    kill -0 $dp 2> /dev/null || w="$w the threads = 200 depot died;"
+    kill -QUIT $dp 2> /dev/null; for i in $(seq 1 240); do kill -0 $dp 2> /dev/null || break; sleep 0.25; done
+    kill -0 $dp 2> /dev/null && { kill -KILL $dp; w="$w the threads = 200 depot didn't exit on SIGQUIT;"; }
+    wait $dp; i=$?
+    [ $i = 0 ] || w="$w the threads = 200 depot exited $i;"
+    grep -aq "ERROR: AddressSanitizer" "$x/depot200.out" && w="$w the threads = 200 depot had a sanitizer report: $(grep -a 'SUMMARY' "$x/depot200.out" | head -1 | cut -c1-100);"
+
+    #** The log has to read back: the 1st run's open record, then the restart's with its own size
+    "$srv/print_alog" "$x/act.log" > "$x/print.out" 2>&1; i=$?
+    r=$(grep -a "CMD:OPEN" "$x/print.out" | sed 's/.*max_id=\([0-9]*\).*/\1/' | tr '\n' ' ' | sed 's/ $//')
+    want "print_alog reads open records with max_id 6 then 400" $([ "$r" = "6 400" ] && [ $i = 0 ] && echo 1 || echo 0) "max_id ${r:-none}, rc=$i"
+    r=$(grep -aciE "error|invalid" "$x/print.out")
+    want "print_alog reports no errors" $([ "$r" = 0 ] && echo 1 || echo 0) "$r error lines"
+    [ $nw = 0 ] || w="$w $nw wrong;"
+    echo "depot_alog_restart: $([ -z "$w" ] && echo "RESULT: PASS (0 wrong of 4)" || echo "RESULT: FAIL WRONG:$w")"
+    grep -a WRONG "$x/result.out" | head -${LINES_MAX:-3} | cut -c1-160
+    rm -f "$x/ibp3.conf" "$x/ibp200.conf"
+}
+
+#** depot_eject: a throwaway depot (own RID 9993, free port, random password never printed, own activity log) checks
+#** its RID every second.  Its data directory is made read-only so the check fails, and the RID has to be ejected:
+#** unmounted, the eject script run with the RID listed as bad, and the depot has to exit 0 on SIGQUIT.  Meanwhile a
+#** 2nd depot (own RID 9994) on the same port can't bind and has to exit 1.
+depot_eject() {
+    local x=$HT_OUT/depot_eject.d srv=$HT_BUILD/src/ibp-server a port pw dp bp i r w="" nw=0 n
+    a=$(getent ahostsv4 "$(hostname)" | awk 'NR==1 {print $1}')
+    [ -n "$a" ] || { echo "depot_eject: SKIP (can't find this host's address)"; return; }
+    [ "$(id -u)" != 0 ] || { echo "depot_eject: SKIP (as root a read-only directory doesn't make the check fail)"; return; }
+    chmod -R u+w "$x" 2> /dev/null; rm -rf "${x:?}"
+    for n in 9993 9994; do
+        mkdir -p "$x/dev$n" "$x/db$n"
+        "$srv/mkfs_resource" $n dir "$x/dev$n" "$x/db$n" 1 10 > "$x/mkfs$n.out" 2>&1 || { echo "depot_eject: WRONG: mkfs_resource failed: $(tail -1 "$x/mkfs$n.out")"; return; }
+    done
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])')
+    pw=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    printf '#!/bin/sh\ncp "$1" %s/eject_list\n' "$x" > "$x/eject.sh"; chmod 700 "$x/eject.sh"
+    for n in 9993 9994; do
+        ( umask 077; cat > "$x/ibp$n.conf" <<CONFEOF
+[server]
+soft_fail = 1
+threads = 16
+port = $port
+interfaces = $a:$port
+password = $pw
+log_file = $x/ibp$n.log
+log_level = 5
+activity_file = $x/act$n.log
+rid_log = $x/rid$n.log
+monitor_enable = 0
+db_env_loc = local
+rid_check_interval = 1
+eject_timeout = 1
+rid_eject_script = $x/eject.sh
+rid_eject_tmp_path = $x
+
+[access_control]
+default = open
+
+[resource $n]
+rid = $n
+max_duration = 2592000
+resource_type = dir
+device = $x/dev$n
+n_partitions = 1
+mode = read,write,manage
+max_size = 10
+soft_size = 10
+hard_size = 10
+minfree_size = 10240
+preallocate = 0
+
+[db $n]
+loc = $x/db$n
+n_partitions = 1
+CONFEOF
+        )
+    done
+    want() { echo "$([ "$2" = 1 ] && echo "ok   " || echo WRONG) $1: $3" >> "$x/result.out"; [ "$2" = 1 ] || nw=$((nw+1)); }
+    : > "$x/result.out"
+
+    (cd "$x" && exec "$srv/ibp_server" "$x/ibp9993.conf" > "$x/depot9993.out" 2>&1 < /dev/null) & dp=$!
+    for i in $(seq 1 240); do ss -ltnH "sport = :$port" | grep -q ":$port" && break; kill -0 $dp 2> /dev/null || break; sleep 0.25; done
+    kill -0 $dp 2> /dev/null || { echo "depot_eject: WRONG: the depot didn't start: $(tail -1 "$x/depot9993.out")"; return; }
+
+    #** The 2nd depot runs while the 1st ejects its RID
+    (cd "$x" && exec timeout 60 "$srv/ibp_server" "$x/ibp9994.conf" > "$x/depot9994.out" 2>&1 < /dev/null) & bp=$!
+    find "$x/dev9993" -type d -exec chmod a-w {} +   #** The health check can't make its test file any more
+    for i in $(seq 1 240); do [ -s "$x/eject_list" ] && break; kill -0 $dp 2> /dev/null || break; sleep 0.25; done
+    chmod -R u+w "$x/dev9993"
+    wait $bp; i=$?
+    r=$(grep -ac "ERROR binding" "$x/depot9994.out")
+    want "a 2nd depot on the same port exits 1 with the bind error" $([ $i = 1 ] && [ "$r" -ge 1 ] && echo 1 || echo 0) "exit $i, $r bind error lines"
+
+    r=$(grep -a "|9993|DETACH|" "$x/rid9993.log" 2> /dev/null | head -1 | cut -d'|' -f4)
+    want "the failed RID is unmounted" $([ "$r" = SUCCESS ] && echo 1 || echo 0) "DETACH ${r:-not in the rid log}"
+    r=$([ -f "$x/eject_list" ] && tr '\n' ' ' < "$x/eject_list")
+    want "the eject script gets the RID listed as bad" $(echo "$r" | grep -q "^1|0|1 9993|$x/dev9993|.*|1 "'$' && echo 1 || echo 0) "${r:-the script never ran}"
+
+    kill -QUIT $dp 2> /dev/null; for i in $(seq 1 120); do kill -0 $dp 2> /dev/null || break; sleep 0.25; done
+    if kill -0 $dp 2> /dev/null; then kill -KILL $dp; r="still running 30 s after SIGQUIT"; else r=""; fi
+    wait $dp; i=$?
+    grep -aq "ERROR: AddressSanitizer" "$x/depot9993.out" "$x/depot9994.out" && w="$w a depot had a sanitizer report: $(grep -ah 'SUMMARY' "$x"/depot999*.out | head -1 | cut -c1-100);"
+    want "the depot exits 0 on SIGQUIT after the eject" $([ -z "$r" ] && [ $i = 0 ] && echo 1 || echo 0) "${r:-exit $i}"
+    [ $nw = 0 ] || w="$w $nw wrong;"
+    echo "depot_eject: $([ -z "$w" ] && echo "RESULT: PASS (0 wrong of 4)" || echo "RESULT: FAIL WRONG:$w")"
+    grep -a WRONG "$x/result.out" | head -${LINES_MAX:-3} | cut -c1-160
+    rm -f "$x/ibp9993.conf" "$x/ibp9994.conf"
+}
+#** Activity log transfers to a fake log server (fake_alog.py).  3 throwaway depots run at once, each with its own
+#** 10 MB RID in $HT_OUT, a free port, a random password that's never printed, a 1 MB activity log limit and its
+#** own fake log server: one that acks the header and the data (ok, on 0.0.0.0, so the header has to name this
+#** host), one that reads the data and closes without an ack (noack), and one that closes right after the header
+#** (closehdr).  Pings fill each depot's log until it
+#** rotates and sends it.  The ok depot has to report success and remove the sent file, the other 2 have to report
+#** the failure and keep it, and each depot has to exit 0 on SIGQUIT with no sanitizer report
+depot_alog() {
+    local x=$HT_OUT/depot_alog.d srv=$HT_BUILD/src/ibp-server a m d i n pw w="" fps="" ok
+    local -A port fport dpid
+    a=$(getent ahostsv4 "$(hostname)" | awk 'NR==1 {print $1}')
+    [ -n "$a" ] || { echo "depot_alog: SKIP (can't find this host's address)"; return; }
+    rm -rf "${x:?}"; mkdir -p "$x"
+    pw=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    for m in ok noack closehdr; do
+        d=$x/$m; mkdir -p "$d/dev" "$d/db"
+        "$srv/mkfs_resource" 9991 dir "$d/dev" "$d/db" 1 10 > "$d/mkfs.out" 2>&1 || { echo "depot_alog: WRONG: mkfs_resource failed: $(tail -1 "$d/mkfs.out")"; return; }
+        python3 "$HT_HOME/fake_alog.py" $m "$a" > "$d/fake.out" 2>&1 < /dev/null & fps="$fps $!"
+        port[$m]=$(python3 -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])')
+    done
+    for m in ok noack closehdr; do
+        d=$x/$m
+        for i in $(seq 1 50); do grep -q '^PORT' "$d/fake.out" && break; sleep 0.1; done
+        fport[$m]=$(awk '/^PORT/ {print $2}' "$d/fake.out")
+        [ -n "${fport[$m]}" ] || { echo "depot_alog: WRONG: the $m fake log server didn't start"; kill $fps 2> /dev/null; wait $fps 2> /dev/null; return; }
+        ( umask 077; cat > "$d/ibp.conf" <<CONFEOF
+[server]
+soft_fail = 1
+threads = 64
+port = ${port[$m]}
+interfaces = $([ $m = ok ] && echo 0.0.0.0 || echo $a):${port[$m]}
+password = $pw
+log_file = $d/ibp.log
+log_level = 10
+activity_file = $d/act.log
+activity_maxsize = 1
+activity_host = $a
+activity_port = ${fport[$m]}
+activity_max_history = 4
+rid_log = $d/rid.log
+monitor_enable = 0
+db_env_loc = local
+rid_eject_script = /bin/true
+rid_eject_tmp_path = $d
+
+[access_control]
+default = open
+
+[resource 9991]
+rid = 9991
+max_duration = 2592000
+resource_type = dir
+device = $d/dev
+n_partitions = 1
+mode = read,write,manage
+max_size = 10
+soft_size = 10
+hard_size = 10
+minfree_size = 10240
+preallocate = 0
+
+[db 9991]
+loc = $d/db
+n_partitions = 1
+CONFEOF
+        )
+        (cd "$d" && exec "$srv/ibp_server" "$d/ibp.conf" > "$d/depot.out" 2>&1 < /dev/null) & dpid[$m]=$!
+    done
+    for m in ok noack closehdr; do
+        for i in $(seq 1 240); do ss -ltnH "sport = :${port[$m]}" | grep -q ":${port[$m]}" && break; kill -0 ${dpid[$m]} 2> /dev/null || break; sleep 0.25; done
+    done
+
+    #** Ping each depot until its fake server reports the transfer (DONE), at most 180 s
+    python3 - "$a" "$x" "${port[ok]}" "${port[noack]}" "${port[closehdr]}" > "$x/pings.out" 2>&1 <<'PYEOF'
+import socket, sys, time, threading
+a, x, ports = sys.argv[1], sys.argv[2], dict(zip(("ok", "noack", "closehdr"), map(int, sys.argv[3:6])))
+end = time.time() + 180; count = {m: 0 for m in ports}
+def done(m):
+    try: return "DONE" in open("%s/%s/fake.out" % (x, m)).read()
+    except OSError: return False
+def flood(m):
+    while (time.time() < end) and not done(m):
+        try:
+            s = socket.socket(); s.settimeout(5); s.connect((a, ports[m])); s.sendall(b"1 38 10\n"); s.recv(64); s.close(); count[m] += 1
+        except Exception:
+            time.sleep(0.05)
+ts = [threading.Thread(target=flood, args=(m,)) for m in ports for i in range(3)]
+[t.start() for t in ts]; [t.join() for t in ts]
+print(" ".join("%s=%d" % (m, count[m]) for m in ports))
+PYEOF
+    for m in ok noack closehdr; do
+        d=$x/$m
+        for i in $(seq 1 120); do grep -aq "_send_alog_thread: err=" "$d/ibp.log" 2> /dev/null && break; sleep 0.25; done
+        i=$(grep -a "_send_alog_thread: err=" "$d/ibp.log" | head -1 | sed 's/.*err=\([-0-9]*\).*/\1/')
+        n=$(ls "$d" | grep -c '^act\.log\.')
+        if [ "$m" = ok ]; then
+            ok=$([ "$i" = 0 ] && [ "$n" = 0 ] && echo yes)
+            echo "$([ -n "$ok" ] && echo "ok   " || echo WRONG) $m: transfer acked, depot err=${i:-none}, sent files left $n (wanted err=0, 0 left)" >> "$x/result.out"
+            #** It's on 0.0.0.0, so the log's header has to name this host
+            if grep -aq "header='$(hostname) " "$d/fake.out"; then
+                echo "ok    $m: the 0.0.0.0 depot's log header names $(hostname)" >> "$x/result.out"
+            else
+                echo "WRONG $m: the 0.0.0.0 depot's log header: $(grep -a 'header=' "$d/fake.out" | head -1 | cut -c1-80)" >> "$x/result.out"; ok=""
+            fi
+        else
+            ok=$([ -n "$i" ] && [ "$i" != 0 ] && [ "$n" = 1 ] && echo yes)
+            echo "$([ -n "$ok" ] && echo "ok   " || echo WRONG) $m: $(grep -a DONE "$d/fake.out" | head -1 | cut -c6-60), depot err=${i:-none}, files left $n (wanted an error, 1 left)" >> "$x/result.out"
+        fi
+        [ -n "$ok" ] || w="$w $m;"
+        kill -QUIT ${dpid[$m]} 2> /dev/null; for i in $(seq 1 240); do kill -0 ${dpid[$m]} 2> /dev/null || break; sleep 0.25; done
+        kill -0 ${dpid[$m]} 2> /dev/null && { kill -KILL ${dpid[$m]}; w="$w the $m depot didn't exit on SIGQUIT;"; }
+        wait ${dpid[$m]}; i=$?
+        [ $i = 0 ] || w="$w the $m depot exited $i;"
+        grep -aq "ERROR: AddressSanitizer" "$d/depot.out" && w="$w the $m depot had a sanitizer report;"
+        rm -f "$d/ibp.conf"
+    done
+    kill $fps 2> /dev/null; wait $fps 2> /dev/null
+    echo "depot_alog: $([ -z "$w" ] && echo "RESULT: PASS" || echo "RESULT: FAIL WRONG:$w") (pings $(cat "$x/pings.out"))"
+    grep -a WRONG "$x/result.out" | head -${LINES_MAX:-3} | cut -c1-160
+}
+#** lio_depot_health against 2 fake depots, with no real depot needed: one with good, hung and missing RIDs and one
+#** that never answers.  The tool has to report each problem and finish within its timeouts
+depot_health_fake() {
+    local o=$HT_OUT/depot_health_fake.out f1=$HT_OUT/fake_depot1.out f2=$HT_OUT/fake_depot2.out fp1 fp2 p1 p2 i s rc w=""
+    python3 "$HT_HOME/fake_depot.py" 0 1001,1002,1003,1004,1005 1002,1004 1003 > "$f1" 2>&1 < /dev/null & fp1=$!
+    python3 "$HT_HOME/fake_depot.py" 0 2001 "" "" hangall > "$f2" 2>&1 < /dev/null & fp2=$!
+    for i in $(seq 1 100); do grep -q '^PORT' "$f1" && grep -q '^PORT' "$f2" && break; sleep 0.1; done
+    p1=$(awk '/^PORT/ {print $2}' "$f1"); p2=$(awk '/^PORT/ {print $2}' "$f2")
+    if [ -z "$p1" ] || [ -z "$p2" ]; then
+        echo "lio_depot_health fake depots: WRONG: the fake depots didn't start: $(head -1 "$f1") $(head -1 "$f2")"
+        kill $fp1 $fp2 2> /dev/null; wait $fp1 $fp2 2> /dev/null; return
+    fi
+    s=$SECONDS
+    timeout 120 "$HT_LIO_BIN/lio_depot_health" --depot localhost $p1 --depot localhost $p2 --quick --timeout 5 > "$o" 2>&1; rc=$?
+    s=$((SECONDS - s))
+    kill $fp1 $fp2 2> /dev/null; wait $fp1 $fp2 2> /dev/null
+    grep -aqE "^Depots: 2 +Up: 1 +Not responding: 1" "$o" || w="$w  WRONG: the depot counts: $(grep -aE '^Depots:' "$o")\n"
+    grep -aqE "^ +DOWN +localhost:$p2 is not responding" "$o" || w="$w  WRONG: the depot that never answers isn't DOWN\n"
+    for i in 1002 1004; do
+        grep -aA1 -E "FAILED +localhost:$p1 RID $i\$" "$o" | grep -aq "space inquiry failed" || w="$w  WRONG: the hung RID $i isn't reported\n"
+    done
+    grep -aA1 -E "FAILED +localhost:$p1 RID 1003\$" "$o" | grep -aq "doesn't have this RID" || w="$w  WRONG: the missing RID 1003 isn't reported\n"
+    grep -aqE "RID (1001|1005)\$" "$o" && w="$w  WRONG: a good RID is reported\n"
+    [ $s -le 30 ] || w="$w  WRONG: it took ${s}s with a 5 s timeout\n"
+    echo "lio_depot_health fake depots: rc=$rc sanitizer=$(grep -ac 'ERROR: AddressSanitizer' "$o") $(grep -aE '^Problems:' "$o" | awk '{print $1, $2}') in ${s}s"
+    printf "%b" "$w" | head -${LINES_MAX:-3}
 }
 toolbox() {
     echo "=== toolbox code on its own"

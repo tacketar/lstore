@@ -49,13 +49,25 @@ readline_loops() {
     grep -qF 'server_ns_readline_raw(ns, &(buffer[offset])' "$HT_BIN/depot_loop.inc" || { echo "Can't find read_command()'s loop in $s" > "$HT_OUT/build_ns_test.out"; return 1; }
 }
 
+#** depot_unit tests the depot's range checks on their own.  _bad_range() and _bad_total() from
+#** src/ibp-server/parse_commands.c and _alias_shift() from handle_commands.c are copied to $HT_BIN/depot_ranges.inc
+#** for depot_unit.c to include
+depot_ranges() {
+    local p=$HT_ROOT/src/ibp-server/parse_commands.c h=$HT_ROOT/src/ibp-server/handle_commands.c d=$HT_BIN/depot_ranges.inc f
+    : > "$d"
+    for f in "$p:_bad_range" "$p:_bad_total" "$h:_alias_shift"; do
+        awk -v fn="${f#*:}" '$0 ~ "^static int " fn "\\(" {p = 1} p {print} p && /^}$/ {exit}' "${f%%:*}" >> "$d"
+        grep -q "^static int ${f#*:}(" "$d" || { echo "Can't find ${f#*:}() in ${f%%:*}" > "$HT_OUT/build_depot_unit.out"; return 1; }
+    done
+}
+
 names=("$@"); [ ${#names[@]} -eq 0 ] && names=($(cd "$HT_HOME/c" && ls *.c | sed 's/\.c$//'))
 nbad=0
 for n in "${names[@]}"; do
     n=${n%.c}; src=$HT_HOME/c/$n.c
     [ -f "$src" ] || { echo "No $src"; nbad=$((nbad+1)); continue; }
     lfs="-D_FILE_OFFSET_BITS=64"; [[ "$PLAIN" == *" $n "* ]] && lfs=""
-    xinc=""; xlib=""; xsrc=""
+    xinc=""; xlib=""; xsrc=""; xfirst=""
     if [ "$n" = crypt_unit ]; then
         crypt_code || { nbad=$((nbad+1)); echo "FAILED $n:"; cat "$HT_OUT/build_$n.out"; continue; }
         xinc="-I$HT_BIN $(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
@@ -97,6 +109,19 @@ for n in "${names[@]}"; do
         xinc="-I$HT_ROOT/src/ibp -I$HT_BUILD/src/ibp $(grep -oE -- '-D(ENABLE_TBX_TYPE_MALLOC_PROFILE|LSTORE_HACK_EXPORT)' "$HT_BUILD/src/ibp/CMakeFiles/ibp.dir/flags.make" 2>/dev/null | sort -u | tr '\n' ' ')"
         xsrc="$HT_ROOT/src/ibp/config.c $HT_ROOT/src/ibp/types.c $HT_ROOT/src/ibp/io_wrapper.c $HT_ROOT/src/ibp/iovec_sync.c $HT_ROOT/src/ibp/ibp_version.c"
     fi
+    #** depot_unit includes src/ibp-server/activity_log.c and the range helpers, and links the depot library.  The
+    #** envelope routines activity_log.c calls aren't exported, so they're compiled next to it.  It needs the depot
+    #** library's export and memory tracking defines, if it has them.  The depot library is linked first.  Its RID
+    #** routines are named ibps_*() so they don't clash with libibp's ibp_*() ones.  server_ns_read_block() and
+    #** server_ns_write_block() are renamed to depot_unit's stubs so the envelope checks can make reads fail and the
+    #** stats checks can capture send_stats()'s reply.  transfer_stats.c is compiled next to it so its send_stats()
+    #** uses the stub.
+    if [ "$n" = depot_unit ]; then
+        depot_ranges || { nbad=$((nbad+1)); echo "FAILED $n:"; cat "$HT_OUT/build_$n.out"; continue; }
+        xinc="-I$HT_BIN -I$HT_ROOT/src/ibp-server -I$HT_BUILD/src/ibp-server -Dserver_ns_read_block=du_ns_read_block -Dserver_ns_write_block=du_ns_write_block $(grep -oE -- '-D(ENABLE_TBX_TYPE_MALLOC_PROFILE|LSTORE_HACK_EXPORT)' "$HT_BUILD/src/ibp-server/CMakeFiles/ibpserver.dir/flags.make" 2>/dev/null | sort -u | tr '\n' ' ')"
+        xsrc="$HT_ROOT/src/ibp-server/envelope.c $HT_ROOT/src/ibp-server/envelope_net.c $HT_ROOT/src/ibp-server/transfer_stats.c"
+        xfirst="$HT_BUILD/src/ibp-server/libibpserver.so -Wl,-rpath,$HT_BUILD/src/ibp-server"
+    fi
     #** core_os_test frees strings liblio made, so it needs the memory tracking define, if liblio has it
     if [ "$n" = core_os_test ]; then
         xinc="$(grep -o -- '-DENABLE_TBX_TYPE_MALLOC_PROFILE' "$HT_BUILD/src/lio/CMakeFiles/lio.dir/flags.make" 2>/dev/null | head -1)"
@@ -109,7 +134,7 @@ for n in "${names[@]}"; do
         [ $ok -eq 1 ] && { gcc $CFLAGS $lfs $EXTRA $INC $xinc -c "$x" -o "$o" >> "$HT_OUT/build_$n.out" 2>&1 || ok=0; }
     done
     if [ $ok -eq 1 ] && \
-       gcc $SAN -g -rdynamic $objs -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
+       gcc $SAN -g -rdynamic $objs -o "$HT_BIN/$n" -Wl,-rpath,$RPATH $xfirst $LIBS $xlib -lapr-1 -laprutil-1 -lpthread -lm -ldl >> "$HT_OUT/build_$n.out" 2>&1; then
         rm -f $objs; echo "built $n"
     else
         nbad=$((nbad+1)); echo "FAILED $n:"; grep -E "error|undefined" "$HT_OUT/build_$n.out" | head -5
